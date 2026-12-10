@@ -436,6 +436,33 @@ fn ctrl_break_interrupts_doctor_even_when_ctrl_c_is_ignored() {
 }
 
 #[test]
+fn git_and_dokimasia_variables_never_reach_a_probe() {
+    let probe = common::probe_exe().display().to_string();
+    let config = format!(
+        "schema = 1\n\
+         [[toolchain]]\nname = \"git-dir\"\nprobe = [{probe:?}, \"env\", \"GIT_DIR\"]\nmatches = \"^<unset>$\"\n\
+         [[toolchain]]\nname = \"home\"\nprobe = [{probe:?}, \"env\", \"DOKIMASIA_HOME\"]\nmatches = \"^<unset>$\"\n"
+    );
+    let bench = Bench::new("reserved-env", ".", &config);
+    let json = bench.home.join("envelope.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_dokimasia"))
+        .arg("--json")
+        .arg(&json)
+        .arg("doctor")
+        .current_dir(&bench.project)
+        .env("DOKIMASIA_HOME", &bench.home)
+        .env("GIT_DIR", bench.top.join("elsewhere.git"))
+        .output()
+        .unwrap();
+    assert!(output.status.code().is_some());
+    let envelope: Value = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
+    for name in ["toolchain git-dir", "toolchain home"] {
+        let check = check_named(&envelope, name);
+        assert_eq!(check["ok"], true, "{check}");
+    }
+}
+
+#[test]
 fn doctor_reports_invalid_configs_and_keeps_checking() {
     let bench = Bench::new("doctor-invalid", ".", "schema = 1\nbogus = 1\n");
     fs::write(

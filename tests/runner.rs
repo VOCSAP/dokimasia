@@ -252,6 +252,27 @@ fn line_break_argument_to_a_cmd_is_refused_before_spawn() {
 }
 
 #[test]
+fn relative_program_path_resolves_against_the_spec_cwd() {
+    let dir = scratch("relative-program");
+    fs::create_dir(dir.join("bin")).unwrap();
+    let name = format!("probe_child{}", std::env::consts::EXE_SUFFIX);
+    fs::copy(probe_exe(), dir.join("bin").join(&name)).unwrap();
+    let relative = format!("bin/{name}");
+    let mut spec = spec(
+        &[std::ffi::OsStr::new(&relative), std::ffi::OsStr::new("cwd")],
+        &dir,
+        None,
+    );
+    spec.output = Output::Capture { limit: 4096 };
+    let result = run(&spec, &Cancel::new());
+    assert_eq!(result.outcome, Outcome::Exited { code: 0 });
+    assert_eq!(
+        PathBuf::from(String::from_utf8_lossy(&result.stdout).trim()),
+        dir
+    );
+}
+
+#[test]
 fn capture_keeps_stdout_and_stderr_apart() {
     let dir = scratch("capture");
     let mut spec = probe_spec(&["both-streams"], &dir, None);

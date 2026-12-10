@@ -265,6 +265,22 @@ fn validate(c: &Config) -> Result<(), Failure> {
     if let Some(pin) = &c.pin {
         semver::Version::parse(pin).map_err(|e| usage(format!("pin = {pin:?}: {e}")))?;
     }
+    let step_env = c
+        .gate
+        .iter()
+        .flat_map(|g| &g.steps)
+        .flat_map(|s| s.env.keys());
+    if let Some(key) = c
+        .env
+        .set
+        .keys()
+        .chain(step_env)
+        .find(|key| crate::runner::reserved(key))
+    {
+        return Err(usage(format!(
+            "env {key}: GIT_* and DOKIMASIA_* variables cannot be set by the project"
+        )));
+    }
     if c.env.purge_prefixes.iter().any(String::is_empty) {
         return Err(usage(
             "env.purge_prefixes: an empty prefix would purge every variable",
@@ -698,6 +714,14 @@ redirect = [{ match = "\\breplay\\.ts\\b", message = "Use the gate." }]
              [gate]\nsteps = [{ name = \"build\", argv = [\"t\"] }]",
         );
         assert!(parse(text.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn reserved_variables_cannot_be_set_by_the_config() {
+        assert!(reason(&with("[env]\nset = { GIT_X = \"1\" }")).contains("GIT_X"));
+        let step =
+            "[gate]\nsteps = [{ name = \"s\", argv = [\"t\"], env = { DOKIMASIA_HOME = \"x\" } }]";
+        assert!(reason(&with(step)).contains("DOKIMASIA_HOME"));
     }
 
     #[test]

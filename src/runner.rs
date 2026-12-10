@@ -23,8 +23,21 @@ pub struct EnvPolicy {
     pub set: Vec<(OsString, OsString)>,
 }
 
+/// Never inherited by a child, whatever the policy: they point git at another repository or
+/// index, or dokimasia at another state directory.
+pub const RESERVED_PREFIXES: [&str; 2] = ["GIT_", "DOKIMASIA_"];
+
+/// Whether `key` starts with a reserved prefix, in any letter case.
+pub fn reserved(key: &str) -> bool {
+    RESERVED_PREFIXES.iter().any(|prefix| {
+        key.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
+}
+
 impl EnvPolicy {
-    /// The child environment built from `parent`: inherited minus purged keys, then `set`.
+    /// The child environment built from `parent`: inherited minus reserved and purged keys,
+    /// then `set`. Only the caller's own `set` may carry a reserved key.
     pub fn resolve(
         &self,
         parent: impl IntoIterator<Item = (OsString, OsString)>,
@@ -32,7 +45,7 @@ impl EnvPolicy {
         let mut env: Vec<(OsString, OsString)> = if self.inherit {
             parent
                 .into_iter()
-                .filter(|(key, _)| !self.purged(key))
+                .filter(|(key, _)| !reserved(&key.to_string_lossy()) && !self.purged(key))
                 .collect()
         } else {
             Vec::new()
@@ -206,14 +219,18 @@ mod interrupt {
 
 /// Resolves `name` over PATH x PATHEXT. Windows `Command` only appends `.exe`, so a bare
 /// `npm` (an extensionless shell script next to `npm.cmd`) would otherwise not be found.
+/// A path with a directory part is made absolute against `cwd`, the directory the child
+/// starts in, and only that file is accepted.
 pub fn resolve_program(
     name: &OsStr,
+    cwd: &Path,
     path: Option<&OsStr>,
     pathext: Option<&OsStr>,
 ) -> Option<PathBuf> {
     let candidate = Path::new(name);
     if candidate.is_absolute() || candidate.components().count() > 1 {
-        return candidate.is_file().then(|| candidate.to_path_buf());
+        let absolute = std::path::absolute(cwd.join(candidate)).ok()?;
+        return absolute.is_file().then_some(absolute);
     }
     let name_text = name.to_string_lossy();
     let extensions: Vec<String> = if cfg!(windows) {
@@ -341,8 +358,12 @@ pub fn run(spec: &Spec, cancel: &Cancel) -> Run {
         return failed("empty argv".to_string());
     };
     let env = spec.env.resolve(std::env::vars_os());
-    let Some(resolved) = resolve_program(program, lookup(&env, "PATH"), lookup(&env, "PATHEXT"))
-    else {
+    let Some(resolved) = resolve_program(
+        program,
+        &spec.cwd,
+        lookup(&env, "PATH"),
+        lookup(&env, "PATHEXT"),
+    ) else {
         return failed(format!("program not found: {}", program.to_string_lossy()));
     };
     if is_batch(&resolved)
@@ -655,6 +676,7 @@ mod tests {
         for path in [".", "", ";."] {
             let found = resolve_program(
                 OsStr::new("Cargo.toml"),
+                Path::new("."),
                 Some(OsStr::new(path)),
                 Some(OsStr::new(".TOML")),
             );

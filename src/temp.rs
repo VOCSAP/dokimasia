@@ -46,11 +46,14 @@ struct Provider {
 impl WorkDir {
     /// Provider commands run through the shared runner under `env`, each bounded by `timeout`.
     /// The folder is set in `state.work_dir` and the state written before this returns.
+    /// A folder under `refuse_under` is refused before anything is written: a provider folder
+    /// there is left to its owner, neither used nor removed.
     pub fn create(
         provider: Option<&ScratchProvider>,
         fallback_root: &Path,
         env: &EnvPolicy,
         timeout: Duration,
+        refuse_under: Option<&Path>,
         run: &RunFiles,
         state: &mut RunState,
     ) -> Result<WorkDir, Failure> {
@@ -61,20 +64,42 @@ impl WorkDir {
                     env: env.clone(),
                     timeout,
                 };
-                (provider_create(&provider)?, Origin::Provider(provider))
+                let path = provider_create(&provider)?;
+                refuse_inside(&path, refuse_under)?;
+                (path, Origin::Provider(provider))
             }
-            None => (fallback_create(fallback_root)?, Origin::Fallback),
+            None => {
+                refuse_inside(fallback_root, refuse_under)?;
+                (fallback_create(fallback_root)?, Origin::Fallback)
+            }
         };
         WorkDir::start(path, origin, run, state)
     }
 
-    /// An existing directory given by the caller; every finalization reports it `kept`.
-    pub fn adopt(path: &Path, run: &RunFiles, state: &mut RunState) -> Result<WorkDir, Failure> {
+    /// An existing directory given by the caller; every finalization reports it `kept`. Its
+    /// `repo`, `tmp` or `logs`, when present, must not be a link or junction: the run would
+    /// write through it.
+    pub fn adopt(
+        path: &Path,
+        refuse_under: Option<&Path>,
+        run: &RunFiles,
+        state: &mut RunState,
+    ) -> Result<WorkDir, Failure> {
         if !path.is_dir() {
             return Err(Failure::new(
                 ExitCode::Usage,
                 format!("{}: not a directory", path.display()),
             ));
+        }
+        refuse_inside(path, refuse_under)?;
+        for name in ["repo", "tmp", "logs"] {
+            let entry = path.join(name);
+            if fs::symlink_metadata(&entry).is_ok_and(|meta| is_link(&meta)) {
+                return Err(Failure::new(
+                    ExitCode::Usage,
+                    format!("{}: a link or junction, refused", entry.display()),
+                ));
+            }
         }
         WorkDir::start(path.to_path_buf(), Origin::Caller, run, state)
     }
@@ -186,6 +211,58 @@ impl Drop for WorkDir {
             self.record(&cleanup);
         }
     }
+}
+
+/// Any reparse point on Windows (symbolic link, junction, mount point), a symbolic link elsewhere.
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// `path` with links followed as far as it exists, the missing rest appended unchanged.
+fn resolved(path: &Path) -> PathBuf {
+    let mut existing = path;
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(canonical) = fs::canonicalize(existing) {
+            return rest
+                .iter()
+                .rev()
+                .fold(canonical, |acc, part| acc.join(part));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+fn refuse_inside(path: &Path, root: Option<&Path>) -> Result<(), Failure> {
+    let Some(root) = root else {
+        return Ok(());
+    };
+    if resolved(path).starts_with(resolved(root)) {
+        return Err(Failure::new(
+            ExitCode::Usage,
+            format!(
+                "{}: a work directory inside the source {} is refused",
+                path.display(),
+                root.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn display(path: &Path) -> String {

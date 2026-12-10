@@ -33,7 +33,7 @@ fn create(
     timeout: Duration,
 ) -> Result<WorkDir, Failure> {
     let (files, mut state) = run_state("run");
-    WorkDir::create(provider, root, env, timeout, &files, &mut state)
+    WorkDir::create(provider, root, env, timeout, None, &files, &mut state)
 }
 
 fn recorded(files: &RunFiles) -> Cleanup {
@@ -216,6 +216,7 @@ fn work_dir_is_in_the_run_state_as_soon_as_it_exists() {
         &root,
         &inherit(),
         LIMIT,
+        None,
         &files,
         &mut state,
     )
@@ -240,6 +241,7 @@ fn a_work_dir_dropped_by_a_panic_records_its_cleanup() {
                 &root,
                 &inherit(),
                 LIMIT,
+                None,
                 &files,
                 &mut state,
             )
@@ -262,6 +264,7 @@ fn finish_records_the_cleanup_it_returns() {
         &root,
         &inherit(),
         LIMIT,
+        None,
         &files,
         &mut state,
     )
@@ -280,6 +283,7 @@ fn a_stale_state_write_keeps_the_recorded_cleanup() {
         &root,
         &inherit(),
         LIMIT,
+        None,
         &files,
         &mut state,
     )
@@ -299,6 +303,7 @@ fn keep_leaves_the_work_dir_and_reports_it_kept() {
         &root,
         &inherit(),
         LIMIT,
+        None,
         &files,
         &mut state,
     )
@@ -315,7 +320,7 @@ fn keep_leaves_the_work_dir_and_reports_it_kept() {
 fn an_adopted_work_dir_is_recorded_and_always_kept() {
     let given = scratch("given");
     let (files, mut state) = run_state("adopted");
-    let work = WorkDir::adopt(&given, &files, &mut state).unwrap();
+    let work = WorkDir::adopt(&given, None, &files, &mut state).unwrap();
     assert_eq!(state.work_dir.as_deref(), given.to_str());
     assert_eq!(
         state::read_state(&files).unwrap().work_dir.as_deref(),
@@ -328,7 +333,7 @@ fn an_adopted_work_dir_is_recorded_and_always_kept() {
 
     let (files, mut state) = run_state("adopted-dropped");
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        let _work = WorkDir::adopt(&given, &files, &mut state).unwrap();
+        let _work = WorkDir::adopt(&given, None, &files, &mut state).unwrap();
         panic!("step crashed");
     }));
     assert!(outcome.is_err());
@@ -336,11 +341,103 @@ fn an_adopted_work_dir_is_recorded_and_always_kept() {
     assert!(given.is_dir(), "an adopted work dir was removed");
 }
 
+#[cfg(windows)]
+#[test]
+fn adopt_refuses_a_linked_repo_tmp_or_logs() {
+    for name in ["repo", "tmp", "logs"] {
+        let given = scratch("adopt-link");
+        let target = scratch("adopt-link-target");
+        let link = given.join(name);
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{name}: mklink failed");
+        let (files, mut state) = run_state("adopt-link");
+        let refused = WorkDir::adopt(&given, None, &files, &mut state);
+        fs::remove_dir(&link).unwrap();
+        let failure = refused.expect_err(name);
+        assert_eq!(failure.code, ExitCode::Usage, "{name}: {}", failure.reason);
+    }
+}
+
+#[test]
+fn a_work_dir_inside_the_source_is_refused_before_anything_is_written() {
+    let (provider, source) = provider("remove");
+    let (files, mut state) = run_state("inside-provider");
+    let failure = WorkDir::create(
+        Some(&provider),
+        &source,
+        &inherit(),
+        LIMIT,
+        Some(&source),
+        &files,
+        &mut state,
+    )
+    .unwrap_err();
+    assert_eq!(failure.code, ExitCode::Usage, "{}", failure.reason);
+    assert!(state.work_dir.is_none());
+    assert!(!files.state().exists());
+    let created: Vec<PathBuf> = fs::read_dir(&source)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.file_name().is_some_and(|n| n != "trash"))
+        .collect();
+    assert_eq!(created.len(), 1, "{created:?}");
+    assert!(
+        !created[0].join("tmp").exists(),
+        "tmp created inside the source"
+    );
+
+    let fallback = source.join("work");
+    let (files, mut state) = run_state("inside-fallback");
+    let failure = WorkDir::create(
+        None,
+        &fallback,
+        &inherit(),
+        LIMIT,
+        Some(&source),
+        &files,
+        &mut state,
+    )
+    .unwrap_err();
+    assert_eq!(failure.code, ExitCode::Usage);
+    assert!(!fallback.exists());
+
+    let given = source.join("given");
+    fs::create_dir(&given).unwrap();
+    let (files, mut state) = run_state("inside-adopted");
+    let failure = WorkDir::adopt(&given, Some(&source), &files, &mut state).unwrap_err();
+    assert_eq!(failure.code, ExitCode::Usage);
+    assert!(!given.join("tmp").exists());
+    assert!(!files.state().exists());
+}
+
+#[test]
+fn a_work_dir_outside_the_source_is_accepted() {
+    let (provider, root) = provider("remove");
+    let source = scratch("source");
+    let (files, mut state) = run_state("outside");
+    let work = WorkDir::create(
+        Some(&provider),
+        &root,
+        &inherit(),
+        LIMIT,
+        Some(&source),
+        &files,
+        &mut state,
+    )
+    .unwrap();
+    assert!(work.tmp_dir().is_dir());
+}
+
 #[test]
 fn adopting_a_missing_directory_is_a_usage_error() {
     let (files, mut state) = run_state("adopt-missing");
     let missing = scratch("adopt-missing").join("absent");
-    let failure = WorkDir::adopt(&missing, &files, &mut state).unwrap_err();
+    let failure = WorkDir::adopt(&missing, None, &files, &mut state).unwrap_err();
     assert_eq!(failure.code, ExitCode::Usage);
     assert!(!missing.exists());
 }

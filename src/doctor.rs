@@ -221,7 +221,7 @@ fn confined(root: &Path, file: &str) -> Result<PathBuf, String> {
     }
 }
 
-/// The child environment the project's `[env]` section asks for.
+/// The child environment the project's `[env]` section asks for, without any reserved key.
 pub fn env_policy(section: &config::EnvSection) -> runner::EnvPolicy {
     runner::EnvPolicy {
         inherit: true,
@@ -230,6 +230,7 @@ pub fn env_policy(section: &config::EnvSection) -> runner::EnvPolicy {
         set: section
             .set
             .iter()
+            .filter(|(key, _)| !runner::reserved(key))
             .map(|(key, value)| (OsString::from(key), OsString::from(value)))
             .collect(),
     }
@@ -279,9 +280,11 @@ impl Probe for SystemProbe {
         Err(format!("{:?} ({})", run.outcome, self.keep_log(name, &run)))
     }
 
+    /// A relative path resolves against the temp dir, where scratch provider commands run.
     fn locate(&self, program: &str) -> Result<PathBuf, String> {
         runner::resolve_program(
             OsStr::new(program),
+            &std::env::temp_dir(),
             std::env::var_os("PATH").as_deref(),
             std::env::var_os("PATHEXT").as_deref(),
         )
