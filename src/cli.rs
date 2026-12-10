@@ -10,7 +10,7 @@ use crate::config::{self, Config};
 use crate::contract::{self, Cleanup, Envelope, ExitCode, Failure, Project, TOOL_VERSION, Verdict};
 use crate::git_source::Source;
 use crate::runner::Cancel;
-use crate::{doctor, lot, schema, state, user_config};
+use crate::{doctor, gate, lot, schema, state, user_config};
 
 #[derive(Debug, Parser)]
 #[command(name = "dokimasia", version, about, disable_help_subcommand = true)]
@@ -28,6 +28,8 @@ pub enum Command {
     /// Freeze or check a named set of files.
     #[command(subcommand)]
     Lot(LotCommand),
+    /// Run the gate in a disposable clone, or read back a run with `gate status <run_id>`.
+    Gate(GateArgs),
     /// Print the JSON Schema of a command result or of the config file.
     Schema { target: String },
     /// Check the toolchain and prerequisites.
@@ -53,12 +55,53 @@ pub enum LotCommand {
     },
 }
 
+/// Exactly one of `--manifest`, `--files` and `--no-lot`; checked by `gate_request` so the
+/// refusal still writes its `--json` envelope.
+#[derive(Debug, clap::Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct GateArgs {
+    #[command(subcommand)]
+    pub status: Option<GateCommand>,
+    /// Commit to test; HEAD of the checkout by default.
+    #[arg(long)]
+    pub base: Option<String>,
+    /// Lot frozen with `lot freeze`.
+    #[arg(long, value_name = "LOT")]
+    pub manifest: Option<String>,
+    /// Files of the checkout to overlay, frozen now.
+    #[arg(long, num_args = 1.., value_name = "FILE")]
+    pub files: Vec<PathBuf>,
+    /// Test the base alone.
+    #[arg(long)]
+    pub no_lot: bool,
+    #[arg(long, value_enum, default_value_t = gate::BaselineMode::RerunFailing)]
+    pub baseline: gate::BaselineMode,
+    /// Keep the work directory.
+    #[arg(long)]
+    pub keep: bool,
+    /// Wait up to this many seconds for another gate to finish.
+    #[arg(long, value_name = "SECONDS")]
+    pub wait: Option<u64>,
+    /// Existing directory to work in; it is never removed.
+    #[arg(long, value_name = "DIR")]
+    pub work: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GateCommand {
+    /// Current state or final summary of a run.
+    Status { run_id: String },
+}
+
 pub const AGENT_HELP: &str = "\
 dokimasia: deterministic verification runs; every command prints at most 20 lines.
 
 Usage
   dokimasia lot freeze <name> <file>... [--from-diff]  freeze md5 + size of a lot
   dokimasia lot check <name>                          compare the lot to its freeze
+  dokimasia gate (--manifest <lot> | --files <f>... | --no-lot) [--base <sha>]
+                 [--keep] [--wait <s>] [--work <dir>]  run the gate in a disposable clone
+  dokimasia gate status <run_id>                      state or final summary of a run
   dokimasia doctor                                    toolchain, CLI version, gh
   dokimasia schema <target>                           JSON Schema (config, lot, lot-check, gate, ...)
   dokimasia help --agent                              this reference
@@ -81,6 +124,7 @@ Files
   lots       lots/<project-id>.<name>.json
   results    lot and doctor write their envelope only where --json points;
              a failed command still writes it, with verdict error and reason
+  runs       gate writes runs/<run_id>.verdict.json, .summary.txt, then .done
 
 Rules
   --from-diff reads git status and ls-files; it never diffs the worktree.
@@ -202,6 +246,25 @@ fn execute(
                 outcome,
             )
         }
+        Command::Gate(args) => {
+            if let Some(GateCommand::Status { run_id }) = &args.status {
+                return gate::status(run_id, cli.json.as_deref());
+            }
+            let request = gate_request(args)?;
+            let opened = open_project(&cwd, project)?;
+            gate::run(
+                gate::Gated {
+                    root: &opened.root,
+                    config: &opened.config,
+                    project: &opened.project,
+                },
+                &cwd,
+                request,
+                cli.json.as_deref(),
+                started,
+                cancel,
+            )
+        }
         Command::Lot(command) => {
             let opened = open_project(&cwd, project)?;
             let store = lot::Store {
@@ -277,6 +340,28 @@ fn freeze(
     }
     let created_at = state::rfc3339_utc(SystemTime::now());
     lot::freeze(store, &opened.root, &base, name, &all, &tracked, created_at)
+}
+
+fn gate_request(args: GateArgs) -> Result<gate::Request, Failure> {
+    let lot = match (args.manifest, args.files.is_empty(), args.no_lot) {
+        (Some(name), true, false) => gate::LotRequest::Manifest(name),
+        (None, false, false) => gate::LotRequest::Files(args.files),
+        (None, true, true) => gate::LotRequest::None,
+        _ => {
+            return Err(Failure::new(
+                ExitCode::Usage,
+                "gate: give exactly one of --manifest, --files and --no-lot",
+            ));
+        }
+    };
+    Ok(gate::Request {
+        base: args.base,
+        lot,
+        baseline: args.baseline,
+        keep: args.keep,
+        wait: args.wait,
+        work: args.work,
+    })
 }
 
 fn open_config(path: &Path) -> Result<Opened, Failure> {
@@ -387,13 +472,14 @@ fn kind(command: &Command) -> &'static str {
     match command {
         Command::Lot(LotCommand::Freeze { .. }) => "lot-freeze",
         Command::Lot(LotCommand::Check { .. }) => "lot-check",
+        Command::Gate(_) => gate::KIND,
         Command::Schema { .. } => "schema",
         Command::Doctor => "doctor",
         Command::Help { .. } => "help",
     }
 }
 
-fn verdict(code: ExitCode) -> Verdict {
+pub(crate) fn verdict(code: ExitCode) -> Verdict {
     match code {
         ExitCode::Green => Verdict::Green,
         ExitCode::Red => Verdict::Red,

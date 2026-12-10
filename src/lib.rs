@@ -2,6 +2,7 @@ pub mod cli;
 pub mod config;
 pub mod contract;
 pub mod doctor;
+pub mod gate;
 pub mod git_source;
 pub mod lot;
 pub mod runner;

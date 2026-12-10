@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use crate::config::Config;
 use crate::contract::{Envelope, ExitCode, Failure, schema_id};
 use crate::doctor::Report;
+use crate::gate::GateResult;
 use crate::lot::{LotCheckResult, LotManifest};
 use crate::user_config::UserConfig;
 
@@ -32,7 +33,8 @@ pub fn schema_for(target: &str) -> Result<Value, Failure> {
         "lot-freeze" => envelope::<LotManifest>(target),
         "lot-check" => envelope::<LotCheckResult>(target),
         "doctor" => envelope::<Report>(target),
-        "gate" | "mutate" | "affected" | "ci" => envelope::<Value>(target),
+        "gate" => envelope::<GateResult>(target),
+        "mutate" | "affected" | "ci" => envelope::<Value>(target),
         other => {
             return Err(Failure::new(
                 ExitCode::Usage,

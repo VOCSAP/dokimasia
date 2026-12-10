@@ -115,6 +115,7 @@ fn main() {
                 .expect("stdout");
         }
         "exit" => std::process::exit(rest[0].parse().expect("exit code")),
+        "write" => fs::write(&rest[0], &rest[1]).expect("write"),
         "tree" => {
             let pidfile = PathBuf::from(&rest[0]);
             record(&pidfile);
