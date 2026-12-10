@@ -1,17 +1,391 @@
-use crate::contract::Failure;
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+use schemars::JsonSchema;
+use serde::Serialize;
+
+use crate::config::{self, Config};
+use crate::contract::{ExitCode, TOOL_VERSION};
+use crate::runner;
+use crate::user_config::{self, Scratch};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Check {
     pub name: String,
     pub ok: bool,
     pub detail: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Report {
     pub checks: Vec<Check>,
 }
 
-pub fn run() -> Result<Report, Failure> {
-    Err(Failure::not_implemented("doctor"))
+impl Report {
+    pub fn exit_code(&self) -> ExitCode {
+        if self.checks.iter().all(|c| c.ok) {
+            ExitCode::Green
+        } else {
+            ExitCode::Environment
+        }
+    }
+
+    pub fn summary(&self) -> Vec<String> {
+        self.checks
+            .iter()
+            .map(|c| {
+                format!(
+                    "{} {:<22} {}",
+                    if c.ok { "ok  " } else { "FAIL" },
+                    c.name,
+                    c.detail
+                )
+            })
+            .collect()
+    }
+}
+
+/// What doctor needs from the machine, injectable for tests.
+pub trait Probe {
+    /// Trimmed standard output of `argv` run in `cwd`.
+    fn output(&self, argv: &[String], cwd: &Path) -> Result<String, String>;
+    fn locate(&self, program: &str) -> Result<PathBuf, String>;
+}
+
+pub struct Project<'a> {
+    pub root: &'a Path,
+    pub config: &'a Config,
+}
+
+/// Where the scratch provider comes from.
+pub enum UserSource {
+    Loaded(user_config::Loaded),
+    /// No user config file at this path.
+    Absent(PathBuf),
+    /// The state directory itself could not be resolved.
+    Unavailable(String),
+}
+
+/// `project` is `None` when no config was found; that is itself a failed check.
+pub fn run(project: Option<&Project>, user: &UserSource, probe: &dyn Probe) -> Report {
+    let mut checks = Vec::new();
+    match project {
+        None => checks.push(check(
+            "config",
+            false,
+            format!("no {} found", config::FILE_NAME),
+        )),
+        Some(p) => {
+            checks.push(check(
+                "config",
+                true,
+                p.root.join(config::FILE_NAME).display().to_string(),
+            ));
+            checks.push(match config::check_version(p.config, TOOL_VERSION) {
+                Ok(()) => check("version", true, format!("CLI {TOOL_VERSION}")),
+                Err(f) => check("version", false, f.reason),
+            });
+            for t in &p.config.toolchain {
+                checks.push(toolchain(p.root, t, probe));
+            }
+        }
+    }
+    checks.push(located("gh", "gh", probe));
+    scratch_provider(user, probe, &mut checks);
+    Report { checks }
+}
+
+fn scratch_provider(user: &UserSource, probe: &dyn Probe, checks: &mut Vec<Check>) {
+    const NONE: &str = "none: work directories will be left and reported";
+    let (path, scratch) = match user {
+        UserSource::Unavailable(reason) => {
+            checks.push(check(
+                "scratch provider",
+                false,
+                format!("state directory: {reason}"),
+            ));
+            return;
+        }
+        UserSource::Absent(path) => (path, None),
+        UserSource::Loaded(l) => (
+            &l.path,
+            l.config.scratch.as_ref().and_then(Scratch::commands),
+        ),
+    };
+    let Some((create, remove)) = scratch else {
+        checks.push(check(
+            "scratch provider",
+            true,
+            format!("{NONE} (set [scratch] in {})", path.display()),
+        ));
+        return;
+    };
+    checks.push(check(
+        "scratch provider",
+        true,
+        format!("user config {}", path.display()),
+    ));
+    checks.push(located("scratch create", &create[0], probe));
+    checks.push(located("scratch remove", &remove[0], probe));
+}
+
+fn check(name: &str, ok: bool, detail: impl Into<String>) -> Check {
+    Check {
+        name: name.to_string(),
+        ok,
+        detail: detail.into(),
+    }
+}
+
+fn located(name: &str, program: &str, probe: &dyn Probe) -> Check {
+    match probe.locate(program) {
+        Ok(path) => check(name, true, path.display().to_string()),
+        Err(e) => check(name, false, format!("{program}: {e}")),
+    }
+}
+
+fn toolchain(root: &Path, t: &config::Toolchain, probe: &dyn Probe) -> Check {
+    let name = format!("toolchain {}", t.name);
+    let got = match probe.output(&t.probe, root) {
+        Ok(out) => out,
+        Err(e) => return check(&name, false, format!("{}: {e}", t.probe.join(" "))),
+    };
+    if let Some(file) = &t.equals_file {
+        return match fs::read_to_string(root.join(file)) {
+            Ok(want) if want.trim() == got => check(&name, true, got),
+            Ok(want) => check(
+                &name,
+                false,
+                format!("expected {} ({file}), got {got}", want.trim()),
+            ),
+            Err(e) => check(&name, false, format!("{file}: {e}")),
+        };
+    }
+    let pattern = t.matches.as_deref().unwrap_or_default();
+    match regex::Regex::new(pattern) {
+        Ok(re) if re.is_match(&got) => check(&name, true, got),
+        Ok(_) => check(&name, false, format!("{got} does not match {pattern:?}")),
+        Err(e) => check(&name, false, e.to_string()),
+    }
+}
+
+/// Runs probes through the shared runner; their output is read back from `log`, which
+/// holds stdout and stderr together.
+pub struct SystemProbe {
+    pub log: PathBuf,
+}
+
+impl Probe for SystemProbe {
+    fn output(&self, argv: &[String], cwd: &Path) -> Result<String, String> {
+        if let Some(dir) = self.log.parent() {
+            fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let spec = runner::Spec {
+            argv: argv.iter().map(OsString::from).collect(),
+            cwd: cwd.to_path_buf(),
+            env: runner::EnvPolicy {
+                inherit: true,
+                ..Default::default()
+            },
+            timeout: Some(Duration::from_secs(30)),
+            log: Some(self.log.clone()),
+        };
+        let run = runner::run(&spec, &runner::Cancel::new());
+        if run.outcome != (runner::Outcome::Exited { code: 0 }) {
+            return Err(format!("{:?}", run.outcome));
+        }
+        fs::read(&self.log)
+            .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
+            .map_err(|e| e.to_string())
+    }
+
+    fn locate(&self, program: &str) -> Result<PathBuf, String> {
+        runner::resolve_program(
+            OsStr::new(program),
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os("PATHEXT").as_deref(),
+        )
+        .ok_or_else(|| "not found on PATH".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct FakeProbe {
+        outputs: HashMap<String, Result<String, String>>,
+        missing: Vec<&'static str>,
+    }
+
+    impl Probe for FakeProbe {
+        fn output(&self, argv: &[String], _cwd: &Path) -> Result<String, String> {
+            self.outputs
+                .get(&argv.join(" "))
+                .cloned()
+                .unwrap_or(Err("not found".into()))
+        }
+
+        fn locate(&self, program: &str) -> Result<PathBuf, String> {
+            if self.missing.contains(&program) {
+                Err("not on PATH".into())
+            } else {
+                Ok(PathBuf::from(format!("/bin/{program}")))
+            }
+        }
+    }
+
+    fn fake(outputs: &[(&str, &str)], missing: Vec<&'static str>) -> FakeProbe {
+        FakeProbe {
+            outputs: outputs
+                .iter()
+                .map(|(k, v)| (k.to_string(), Ok(v.to_string())))
+                .collect(),
+            missing,
+        }
+    }
+
+    fn config(extra: &str) -> Config {
+        config::parse(format!("schema = 1\n{extra}").as_bytes()).unwrap()
+    }
+
+    fn by_name<'a>(r: &'a Report, name: &str) -> &'a Check {
+        r.checks.iter().find(|c| c.name == name).unwrap()
+    }
+
+    #[test]
+    fn missing_config_fails_but_still_checks_gh() {
+        let r = run(None, &absent(), &fake(&[], vec![]));
+        assert!(!by_name(&r, "config").ok);
+        assert!(by_name(&r, "gh").ok);
+        assert_eq!(r.exit_code(), ExitCode::Environment);
+    }
+
+    #[test]
+    fn toolchain_probe_is_compared_to_the_pinned_file() {
+        let root = std::env::temp_dir().join(format!("dokimasia-doctor-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(".tool-version"), "1.3.13\n").unwrap();
+        let c = config(
+            "toolchain = [{ name = \"tool\", probe = [\"tool\", \"--version\"], equals_file = \".tool-version\" }]",
+        );
+        let project = Project {
+            root: &root,
+            config: &c,
+        };
+        let good = run(
+            Some(&project),
+            &absent(),
+            &fake(&[("tool --version", "1.3.13")], vec![]),
+        );
+        let bad = run(
+            Some(&project),
+            &absent(),
+            &fake(&[("tool --version", "1.4.5")], vec![]),
+        );
+        fs::remove_file(root.join(".tool-version")).unwrap();
+        fs::remove_dir(&root).unwrap();
+        assert!(by_name(&good, "toolchain tool").ok);
+        assert_eq!(good.exit_code(), ExitCode::Green);
+        let failed = by_name(&bad, "toolchain tool");
+        assert!(!failed.ok);
+        assert_eq!(failed.detail, "expected 1.3.13 (.tool-version), got 1.4.5");
+    }
+
+    #[test]
+    fn toolchain_probe_is_matched_against_its_pattern() {
+        let c = config(
+            "toolchain = [{ name = \"node\", probe = [\"node\", \"-v\"], matches = \"^v24\\\\.\" }]",
+        );
+        let project = Project {
+            root: Path::new("/path/to/project"),
+            config: &c,
+        };
+        assert!(
+            by_name(
+                &run(
+                    Some(&project),
+                    &absent(),
+                    &fake(&[("node -v", "v24.1.0")], vec![])
+                ),
+                "toolchain node"
+            )
+            .ok
+        );
+        assert!(
+            !by_name(
+                &run(
+                    Some(&project),
+                    &absent(),
+                    &fake(&[("node -v", "v22.0.0")], vec![])
+                ),
+                "toolchain node"
+            )
+            .ok
+        );
+    }
+
+    fn absent() -> UserSource {
+        UserSource::Absent(PathBuf::from("/state/config.toml"))
+    }
+
+    fn user_provider() -> UserSource {
+        let text = "[scratch]\ncreate = [\"scratch-tool\", \"new\"]\nremove = [\"scratch-tool\", \"drop\"]";
+        UserSource::Loaded(user_config::Loaded {
+            path: PathBuf::from("/state/config.toml"),
+            config: user_config::parse(text.as_bytes()).unwrap(),
+        })
+    }
+
+    #[test]
+    fn scratch_provider_from_the_user_config_is_named_and_its_programs_resolved() {
+        let found = run(None, &user_provider(), &fake(&[], vec![]));
+        assert_eq!(
+            by_name(&found, "scratch provider").detail,
+            "user config /state/config.toml"
+        );
+        assert!(by_name(&found, "scratch create").ok);
+        let missing = run(None, &user_provider(), &fake(&[], vec!["scratch-tool"]));
+        assert!(!by_name(&missing, "scratch create").ok);
+        assert!(!by_name(&missing, "scratch remove").ok);
+    }
+
+    #[test]
+    fn no_scratch_provider_is_reported_as_left_work_directories() {
+        let r = run(None, &absent(), &fake(&[], vec![]));
+        let provider = by_name(&r, "scratch provider");
+        assert!(provider.ok);
+        assert!(
+            provider
+                .detail
+                .starts_with("none: work directories will be left and reported")
+        );
+        assert!(provider.detail.contains("/state/config.toml"));
+        assert!(r.checks.iter().all(|c| c.name != "scratch create"));
+    }
+
+    #[test]
+    fn unresolvable_state_directory_fails_the_provider_check() {
+        let r = run(
+            None,
+            &UserSource::Unavailable("no home".into()),
+            &fake(&[], vec![]),
+        );
+        assert!(!by_name(&r, "scratch provider").ok);
+    }
+
+    #[test]
+    fn version_outside_requires_fails_the_report() {
+        let c = config("requires = \">=9\"");
+        let project = Project {
+            root: Path::new("/path/to/project"),
+            config: &c,
+        };
+        let r = run(Some(&project), &absent(), &fake(&[], vec![]));
+        assert!(!by_name(&r, "version").ok);
+        assert_eq!(r.exit_code(), ExitCode::Environment);
+    }
 }

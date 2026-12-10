@@ -1,12 +1,18 @@
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime};
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use serde::Serialize;
 
-use crate::contract::{ExitCode, Failure};
-use crate::{doctor, lot, schema};
+use crate::config::{self, Config};
+use crate::contract::{self, Cleanup, Envelope, ExitCode, Failure, Project, TOOL_VERSION, Verdict};
+use crate::git_source::Source;
+use crate::{doctor, lot, schema, state, user_config};
 
 #[derive(Debug, Parser)]
-#[command(name = "dokimasia", version, about)]
+#[command(name = "dokimasia", version, about, disable_help_subcommand = true)]
 pub struct Cli {
     /// Also write the full JSON result to this file.
     #[arg(long, global = true, value_name = "FILE")]
@@ -25,27 +31,351 @@ pub enum Command {
     Schema { target: String },
     /// Check the toolchain and prerequisites.
     Doctor,
+    /// Print help; `--agent` prints the short reference meant for coding agents.
+    Help {
+        #[arg(long)]
+        agent: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum LotCommand {
     Freeze {
         name: String,
-        #[arg(required = true)]
         files: Vec<PathBuf>,
+        /// Add the files changed against HEAD and the untracked ones.
+        #[arg(long)]
+        from_diff: bool,
     },
     Check {
         name: String,
     },
 }
 
+pub const AGENT_HELP: &str = "\
+dokimasia: deterministic verification runs; every command prints at most 20 lines.
+
+Usage
+  dokimasia lot freeze <name> <file>... [--from-diff]  freeze md5 + size of a lot
+  dokimasia lot check <name>                          compare the lot to its freeze
+  dokimasia doctor                                    toolchain, CLI version, gh
+  dokimasia schema <target>                           JSON Schema (config, lot, lot-check, gate, ...)
+  dokimasia help --agent                              this reference
+  --json <file>   also write the full JSON envelope (atomic write)
+
+Exit codes
+  0  green: lot identical, all checks passed
+  1  red: failing test or step, surviving mutant
+  2  usage or invalid config; unknown lot
+  3  environment: toolchain, requires/pin, gh
+  4  integrity: lot drift, non-conforming restore
+  5  busy: lock held, CI still running
+  6  nothing to read: no CI run
+  130 interrupted, children killed by PID
+
+Files
+  config     dokimasia.toml, searched from the cwd upward
+  user       $DOKIMASIA_HOME/config.toml: machine-local [scratch] create/remove
+  state      $DOKIMASIA_HOME, else the local data dir; flat files only
+  lots       lots/<project-id>.<name>.json
+  verdicts   runs/<run_id>.verdict.json, runs/<run_id>.summary.txt
+
+Rules
+  --from-diff reads git status and ls-files; it never diffs the worktree.
+  A lot freeze records modified, new and deleted files; check reports
+  changed, missing and reappeared files.
+";
+
+/// What a command produced: summary lines for stdout, the envelope result, the exit code.
+struct Outcome<R> {
+    lines: Vec<String>,
+    result: R,
+    code: ExitCode,
+}
+
+struct Opened {
+    root: PathBuf,
+    config: Config,
+    project: Project,
+}
+
 pub fn run(cli: Cli) -> Result<ExitCode, Failure> {
+    let started = (SystemTime::now(), Instant::now());
+    let cwd = std::env::current_dir()
+        .map_err(|e| Failure::new(ExitCode::Environment, format!("current directory: {e}")))?;
     match cli.command {
-        Command::Lot(LotCommand::Freeze { name, files }) => {
-            lot::freeze(&name, &files).map(|_| ExitCode::Green)
+        Command::Help { agent } => {
+            if agent {
+                print!("{AGENT_HELP}");
+            } else {
+                Cli::command().print_long_help().ok();
+            }
+            Ok(ExitCode::Green)
         }
-        Command::Lot(LotCommand::Check { name }) => lot::check(&name).map(|_| ExitCode::Green),
-        Command::Schema { target } => schema::schema_for(&target).map(|_| ExitCode::Green),
-        Command::Doctor => doctor::run().map(|_| ExitCode::Green),
+        Command::Schema { target } => {
+            let schema = schema::schema_for(&target)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&schema).unwrap_or_default()
+            );
+            Ok(ExitCode::Green)
+        }
+        Command::Doctor => {
+            let opened = match config::discover(&cwd) {
+                Ok(path) => Some(open_config(&path)?),
+                Err(_) => None,
+            };
+            let project = opened.as_ref().map(|o| doctor::Project {
+                root: &o.root,
+                config: &o.config,
+            });
+            let run_id = state::new_run_id("doctor", started.0);
+            let home = state::home();
+            let user = match &home {
+                Ok(home) => match user_config::load(home)? {
+                    Some(loaded) => doctor::UserSource::Loaded(loaded),
+                    None => doctor::UserSource::Absent(user_config::path(home)),
+                },
+                Err(f) => doctor::UserSource::Unavailable(f.reason.clone()),
+            };
+            let runs = match &home {
+                Ok(home) => state::runs_dir(home),
+                Err(_) => std::env::temp_dir(),
+            };
+            let probe = doctor::SystemProbe {
+                log: state::RunFiles::new(&runs, &run_id).step_log("probe"),
+            };
+            let report = doctor::run(project.as_ref(), &user, &probe);
+            let code = report.exit_code();
+            let outcome = Outcome {
+                lines: report.summary(),
+                result: report,
+                code,
+            };
+            finish(
+                cli.json.as_deref(),
+                "doctor",
+                run_id,
+                opened.map(|o| o.project),
+                started,
+                outcome,
+            )
+        }
+        Command::Lot(command) => {
+            let opened = open_project(&cwd)?;
+            let store = lot::Store {
+                dir: state::home()?.join("lots"),
+                project_id: opened.project.id.clone(),
+            };
+            match command {
+                LotCommand::Freeze {
+                    name,
+                    files,
+                    from_diff,
+                } => {
+                    let manifest = freeze(&opened, &store, &cwd, &name, &files, from_diff)?;
+                    let outcome = Outcome {
+                        lines: vec![lot::freeze_summary(&manifest)],
+                        result: manifest,
+                        code: ExitCode::Green,
+                    };
+                    finish(
+                        cli.json.as_deref(),
+                        "lot-freeze",
+                        state::new_run_id("lot-freeze", started.0),
+                        Some(opened.project),
+                        started,
+                        outcome,
+                    )
+                }
+                LotCommand::Check { name } => {
+                    let head = Source::open(&opened.root)?.rev_parse("HEAD")?;
+                    let result = lot::check(&store, &opened.root, &head, &name)?;
+                    let outcome = Outcome {
+                        lines: lot::check_summary(&result),
+                        code: result.exit_code(),
+                        result,
+                    };
+                    finish(
+                        cli.json.as_deref(),
+                        "lot-check",
+                        state::new_run_id("lot-check", started.0),
+                        Some(opened.project),
+                        started,
+                        outcome,
+                    )
+                }
+            }
+        }
+    }
+}
+
+fn freeze(
+    opened: &Opened,
+    store: &lot::Store,
+    cwd: &Path,
+    name: &str,
+    files: &[PathBuf],
+    from_diff: bool,
+) -> Result<lot::LotManifest, Failure> {
+    if files.is_empty() && !from_diff {
+        return Err(Failure::new(
+            ExitCode::Usage,
+            "lot freeze: give files or --from-diff",
+        ));
+    }
+    let source = Source::open(&opened.root)?;
+    let base = source.rev_parse("HEAD")?;
+    let prefix = lot::project_prefix(&source, &opened.root)?;
+    let tracked: HashSet<PathBuf> = lot::under_prefix(source.tracked_files()?, &prefix)
+        .into_iter()
+        .collect();
+    let mut all: Vec<PathBuf> = files.iter().map(|f| cwd.join(f)).collect();
+    if from_diff {
+        all.extend(lot::from_diff(&source, &prefix)?);
+    }
+    let created_at = state::rfc3339_utc(SystemTime::now());
+    lot::freeze(store, &opened.root, &base, name, &all, &tracked, created_at)
+}
+
+fn open_config(path: &Path) -> Result<Opened, Failure> {
+    let bytes = fs::read(path)
+        .map_err(|e| Failure::new(ExitCode::Usage, format!("{}: {e}", path.display())))?;
+    let config = config::parse(&bytes)
+        .map_err(|f| Failure::new(f.code, format!("{}: {}", path.display(), f.reason)))?;
+    let root = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let project = Project {
+        root: root.display().to_string(),
+        id: config::project_id(&root),
+        config_md5: config::md5_hex(&bytes),
+    };
+    Ok(Opened {
+        root,
+        config,
+        project,
+    })
+}
+
+/// Config found, valid, and compatible with this CLI.
+fn open_project(cwd: &Path) -> Result<Opened, Failure> {
+    let opened = open_config(&config::discover(cwd)?)?;
+    config::check_version(&opened.config, TOOL_VERSION)?;
+    Ok(opened)
+}
+
+fn finish<R: Serialize>(
+    json: Option<&Path>,
+    kind: &str,
+    run_id: String,
+    project: Option<Project>,
+    started: (SystemTime, Instant),
+    outcome: Outcome<R>,
+) -> Result<ExitCode, Failure> {
+    for line in &outcome.lines {
+        println!("{line}");
+    }
+    if let Some(path) = json {
+        let envelope = Envelope {
+            schema: contract::schema_id(kind),
+            tool_version: TOOL_VERSION.to_string(),
+            run_id,
+            project: project.unwrap_or(Project {
+                root: String::new(),
+                id: String::new(),
+                config_md5: String::new(),
+            }),
+            started_at: state::rfc3339_utc(started.0),
+            ended_at: state::rfc3339_utc(SystemTime::now()),
+            duration_s: started.1.elapsed().as_secs_f64(),
+            exit_code: outcome.code,
+            verdict: verdict(outcome.code),
+            reason: None,
+            result: outcome.result,
+            cleanup: Cleanup::none(),
+            warnings: vec![],
+        };
+        contract::write_json_atomic(path, &envelope)
+            .map_err(|e| Failure::new(ExitCode::Environment, format!("{}: {e}", path.display())))?;
+    }
+    Ok(outcome.code)
+}
+
+fn verdict(code: ExitCode) -> Verdict {
+    match code {
+        ExitCode::Green => Verdict::Green,
+        ExitCode::Red => Verdict::Red,
+        ExitCode::Busy => Verdict::Pending,
+        _ => Verdict::Error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_help_fits_in_forty_lines() {
+        let lines = AGENT_HELP.lines().count();
+        assert!(lines <= 40, "{lines} lines");
+    }
+
+    #[test]
+    fn agent_help_lists_every_contract_exit_code() {
+        for code in [0, 1, 2, 3, 4, 5, 6, 130] {
+            assert!(
+                AGENT_HELP
+                    .lines()
+                    .any(|l| l.trim_start().starts_with(&format!("{code} "))),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_definition_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn help_agent_and_lot_freeze_from_diff_parse() {
+        let help = Cli::try_parse_from(["dokimasia", "help", "--agent"]).unwrap();
+        assert!(matches!(help.command, Command::Help { agent: true }));
+        let freeze =
+            Cli::try_parse_from(["dokimasia", "lot", "freeze", "a", "--from-diff"]).unwrap();
+        assert!(matches!(
+            freeze.command,
+            Command::Lot(LotCommand::Freeze { from_diff: true, ref files, .. }) if files.is_empty()
+        ));
+    }
+
+    #[test]
+    fn freeze_without_files_or_from_diff_is_a_usage_error() {
+        let opened = open_config_from_text("schema = 1");
+        let store = lot::Store {
+            dir: PathBuf::from("/state/lots"),
+            project_id: "p".into(),
+        };
+        let err = freeze(&opened, &store, Path::new("/path"), "a", &[], false).unwrap_err();
+        assert_eq!(err.code, ExitCode::Usage);
+    }
+
+    fn open_config_from_text(text: &str) -> Opened {
+        let config = config::parse(text.as_bytes()).unwrap();
+        Opened {
+            root: PathBuf::from("/path/to/project"),
+            config,
+            project: Project {
+                root: String::new(),
+                id: "p".into(),
+                config_md5: String::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn verdict_follows_the_exit_code() {
+        assert_eq!(verdict(ExitCode::Green), Verdict::Green);
+        assert_eq!(verdict(ExitCode::Integrity), Verdict::Error);
+        assert_eq!(verdict(ExitCode::Busy), Verdict::Pending);
     }
 }
