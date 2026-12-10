@@ -86,6 +86,50 @@ fn main() {
             fs::create_dir_all(&dir).expect("scratch dir");
             println!("{}", dir.display());
         }
+        "scratch-create-unless-path" => {
+            if env::var_os("PATH").is_some() {
+                eprintln!("PATH leaked into the provider");
+                std::process::exit(9);
+            }
+            let dir = Path::new(&rest[0]).join(unique("scratch"));
+            fs::create_dir_all(&dir).expect("scratch dir");
+            println!("{}", dir.display());
+        }
+        "scratch-create-chatty" => {
+            let dir = Path::new(&rest[0]).join(unique("scratch"));
+            fs::create_dir_all(&dir).expect("scratch dir");
+            println!("{}", dir.display());
+            println!("created by the test provider");
+        }
+        "both-streams" => {
+            println!("from stdout");
+            eprintln!("from stderr");
+        }
+        "env-or-fail" => {
+            if env::var_os(&rest[0]).is_some() {
+                std::process::exit(1);
+            }
+            println!("clean");
+        }
+        "nested" => {
+            let inner = dokimasia::runner::Spec {
+                argv: vec![
+                    env::current_exe().expect("exe").into_os_string(),
+                    "tree".into(),
+                    rest[0].clone().into(),
+                    rest[1].clone().into(),
+                ],
+                cwd: env::current_dir().expect("cwd"),
+                env: dokimasia::runner::EnvPolicy {
+                    inherit: true,
+                    ..Default::default()
+                },
+                timeout: Some(Duration::from_secs(3)),
+                output: dokimasia::runner::Output::Discard,
+            };
+            let run = dokimasia::runner::run(&inner, &dokimasia::runner::Cancel::new());
+            println!("{:?}", run.outcome);
+        }
         "scratch-remove" => {
             let trash = Path::new(&rest[0]);
             let target = Path::new(&rest[1]);

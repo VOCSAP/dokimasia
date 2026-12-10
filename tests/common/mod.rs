@@ -63,7 +63,7 @@ pub fn survivors(pids: &[(u32, u64)]) -> Vec<u32> {
     loop {
         let alive: Vec<u32> = pids
             .iter()
-            .filter(|(pid, created)| dokimasia::state::process_alive(*pid, *created))
+            .filter(|(pid, created)| dokimasia::state::process_alive(*pid, Some(*created)))
             .map(|(pid, _)| *pid)
             .collect();
         if alive.is_empty() || Instant::now() > deadline {

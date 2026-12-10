@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::{probe_exe, scratch, survivors, wait_for_pids};
-use dokimasia::runner::{Cancel, EnvPolicy, LOG_LIMIT, Outcome, Spec, run};
+use dokimasia::runner::{Cancel, EnvPolicy, LOG_LIMIT, Outcome, Output, Spec, run};
 
 fn spec(argv: &[&std::ffi::OsStr], cwd: &Path, log: Option<PathBuf>) -> Spec {
     Spec {
@@ -17,7 +17,7 @@ fn spec(argv: &[&std::ffi::OsStr], cwd: &Path, log: Option<PathBuf>) -> Spec {
             ..EnvPolicy::default()
         },
         timeout: None,
-        log,
+        output: log.map_or(Output::Discard, Output::Log),
     }
 }
 
@@ -249,4 +249,51 @@ fn line_break_argument_to_a_cmd_is_refused_before_spawn() {
         matches!(result.outcome, Outcome::SpawnFailed { reason } if reason.contains("line break"))
     );
     assert!(!log.exists());
+}
+
+#[test]
+fn capture_keeps_stdout_and_stderr_apart() {
+    let dir = scratch("capture");
+    let mut spec = probe_spec(&["both-streams"], &dir, None);
+    spec.output = Output::Capture { limit: 1024 };
+    let result = run(&spec, &Cancel::new());
+    assert_eq!(
+        String::from_utf8_lossy(&result.stdout).trim(),
+        "from stdout"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&result.stderr).trim(),
+        "from stderr"
+    );
+    assert!(!result.capture_truncated);
+}
+
+#[test]
+fn capture_past_its_limit_is_flagged() {
+    let dir = scratch("capture-limit");
+    let mut spec = probe_spec(&["print", "5000"], &dir, None);
+    spec.output = Output::Capture { limit: 1000 };
+    let result = run(&spec, &Cancel::new());
+    assert_eq!(result.stdout.len(), 1000);
+    assert!(result.capture_truncated);
+}
+
+/// The inner runner creates its Job Object while it already runs inside the outer one.
+#[cfg(windows)]
+#[test]
+fn runner_inside_a_job_confines_its_own_tree() {
+    let dir = scratch("nested");
+    for (mode, expected) in [("exit", "Exited { code: 0 }"), ("stay", "TimedOut")] {
+        let pidfile = dir.join(format!("{mode}.pids"));
+        let mut spec = probe_spec(&["nested", pidfile.to_str().unwrap(), mode], &dir, None);
+        spec.output = Output::Capture { limit: 1024 };
+        spec.timeout = Some(Duration::from_secs(30));
+        let result = run(&spec, &Cancel::new());
+        assert_eq!(result.outcome, Outcome::Exited { code: 0 }, "{mode}");
+        assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), expected);
+        assert!(result.duration < BOUNDED, "{mode}: {:?}", result.duration);
+        let pids = wait_for_pids(&pidfile, 2);
+        assert_eq!(pids.len(), 2, "{mode}");
+        assert_eq!(survivors(&pids), Vec::<u32>::new(), "{mode}");
+    }
 }

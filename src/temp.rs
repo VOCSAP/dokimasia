@@ -1,11 +1,10 @@
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::contract::{Cleanup, CleanupStatus, ExitCode, Failure};
-use crate::runner;
+use crate::runner::{self, Cancel, EnvPolicy, Outcome as RunOutcome, Output, Run, Spec};
 
 /// External tool that owns disposable folders. `create` prints the new folder path on stdout;
 /// `remove` receives the folder path as its last argument.
@@ -21,22 +20,38 @@ pub struct ScratchProvider {
 #[derive(Debug)]
 pub struct WorkDir {
     path: PathBuf,
-    provider: Option<ScratchProvider>,
+    provider: Option<Provider>,
     finished: bool,
 }
 
+/// A provider with the environment and time limit its commands run under.
+#[derive(Debug, Clone)]
+struct Provider {
+    commands: ScratchProvider,
+    env: EnvPolicy,
+    timeout: Duration,
+}
+
 impl WorkDir {
+    /// Provider commands run through the shared runner under `env`, each bounded by `timeout`.
     pub fn create(
         provider: Option<&ScratchProvider>,
         fallback_root: &Path,
+        env: &EnvPolicy,
+        timeout: Duration,
     ) -> Result<WorkDir, Failure> {
-        let path = match provider {
+        let provider = provider.map(|commands| Provider {
+            commands: commands.clone(),
+            env: env.clone(),
+            timeout,
+        });
+        let path = match &provider {
             Some(provider) => provider_create(provider)?,
             None => fallback_create(fallback_root)?,
         };
         let work = WorkDir {
             path,
-            provider: provider.cloned(),
+            provider,
             finished: false,
         };
         fs::create_dir(work.tmp_dir()).map_err(|e| {
@@ -107,40 +122,41 @@ fn first_line(bytes: &[u8]) -> String {
         .to_string()
 }
 
-fn invoke(argv: &[OsString], extra: Option<&Path>) -> Result<Output, String> {
-    let (program, args) = argv.split_first().ok_or("empty provider argv")?;
-    let resolved = runner::resolve_program(
-        program,
-        std::env::var_os("PATH").as_deref(),
-        std::env::var_os("PATHEXT").as_deref(),
-    )
-    .ok_or_else(|| format!("provider program not found: {}", program.to_string_lossy()))?;
-    let mut command = Command::new(resolved);
-    command.args(args).stdin(Stdio::null());
-    if let Some(path) = extra {
-        command.arg(path);
+/// Provider output is a path or an error line; anything longer is truncated.
+const PROVIDER_OUTPUT_LIMIT: usize = 64 * 1024;
+
+/// Runs a provider command; `Err` carries why it did not exit 0.
+fn invoke(provider: &Provider, argv: &[OsString], extra: Option<&Path>) -> Result<Run, String> {
+    let mut argv = argv.to_vec();
+    argv.extend(extra.map(|path| path.as_os_str().to_os_string()));
+    let spec = Spec {
+        argv,
+        cwd: std::env::temp_dir(),
+        env: provider.env.clone(),
+        timeout: Some(provider.timeout),
+        output: Output::Capture {
+            limit: PROVIDER_OUTPUT_LIMIT,
+        },
+    };
+    let run = runner::run(&spec, &Cancel::new());
+    match &run.outcome {
+        RunOutcome::Exited { code: 0 } => Ok(run),
+        RunOutcome::Exited { code } => Err(format!("exit {code}: {}", first_line(&run.stderr))),
+        RunOutcome::TimedOut => Err(format!("timed out after {:?}", provider.timeout)),
+        RunOutcome::Interrupted => Err("interrupted".to_string()),
+        RunOutcome::SpawnFailed { reason } => Err(reason.clone()),
     }
-    command
-        .output()
-        .map_err(|e| format!("provider failed to start: {e}"))
 }
 
-fn provider_create(provider: &ScratchProvider) -> Result<PathBuf, Failure> {
+fn provider_create(provider: &Provider) -> Result<PathBuf, Failure> {
     let refused = |reason: String| {
         Failure::new(
             ExitCode::Environment,
             format!("scratch provider create: {reason}"),
         )
     };
-    let output = invoke(&provider.create, None).map_err(refused)?;
-    if !output.status.success() {
-        return Err(refused(format!(
-            "exit {:?}: {}",
-            output.status.code(),
-            first_line(&output.stderr)
-        )));
-    }
-    let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    let run = invoke(provider, &provider.commands.create, None).map_err(refused)?;
+    let path = PathBuf::from(first_line(&run.stdout));
     if !path.is_dir() {
         return Err(refused(format!(
             "printed {:?}, which is not a directory",
@@ -150,26 +166,24 @@ fn provider_create(provider: &ScratchProvider) -> Result<PathBuf, Failure> {
     Ok(path)
 }
 
-fn provider_remove(provider: &ScratchProvider, path: &Path) -> Cleanup {
+fn provider_remove(provider: &Provider, path: &Path) -> Cleanup {
     let left = |reason: String| Cleanup {
         work_dir: Some(display(path)),
         status: CleanupStatus::Left,
         reason: Some(reason),
-        operator_command: Some(operator_command(&provider.remove, path)),
+        operator_command: Some(operator_command(&provider.commands.remove, path)),
     };
-    match invoke(&provider.remove, Some(path)) {
-        Err(reason) => left(reason),
-        Ok(output) if output.status.success() && !path.exists() => Cleanup {
+    match invoke(provider, &provider.commands.remove, Some(path)) {
+        Err(reason) => left(format!("scratch provider remove: {reason}")),
+        Ok(_) if path.exists() => {
+            left("scratch provider remove: the directory is still there".to_string())
+        }
+        Ok(_) => Cleanup {
             work_dir: Some(display(path)),
             status: CleanupStatus::Removed,
             reason: None,
             operator_command: None,
         },
-        Ok(output) => left(format!(
-            "scratch provider remove exit {:?}: {}",
-            output.status.code(),
-            first_line(&output.stderr)
-        )),
     }
 }
 

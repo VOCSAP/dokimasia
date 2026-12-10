@@ -79,8 +79,18 @@ pub struct Spec {
     pub cwd: PathBuf,
     pub env: EnvPolicy,
     pub timeout: Option<Duration>,
-    /// Combined stdout and stderr, truncated at `LOG_LIMIT`; `None` discards the output.
-    pub log: Option<PathBuf>,
+    pub output: Output,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Output {
+    Discard,
+    /// Combined stdout and stderr in one file, truncated at `LOG_LIMIT`.
+    Log(PathBuf),
+    /// stdout and stderr kept apart in memory, each truncated at `limit` bytes.
+    Capture {
+        limit: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +118,10 @@ pub struct Run {
     pub duration: Duration,
     pub log_truncated: bool,
     pub pid: Option<u32>,
+    /// Filled by `Output::Capture` only.
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub capture_truncated: bool,
 }
 
 /// Shared cancellation flag; cancelling kills the whole process tree of a running step.
@@ -155,7 +169,9 @@ pub fn resolve_program(
     let has_extension = extensions
         .iter()
         .any(|ext| lower.ends_with(&ext.to_ascii_lowercase()));
-    for dir in std::env::split_paths(path?) {
+    // A relative or empty entry would resolve against the current directory: a program
+    // planted in the checkout could then shadow a tool.
+    for dir in std::env::split_paths(path?).filter(|dir| dir.is_absolute()) {
         if has_extension || !cfg!(windows) {
             let direct = dir.join(name);
             if direct.is_file() {
@@ -179,26 +195,59 @@ fn is_batch(program: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
 }
 
-struct LogSink {
-    file: File,
+enum Target {
+    File(File),
+    Memory(Vec<u8>),
+}
+
+/// Bounded destination of one or both output streams; the excess is drained and dropped so
+/// the child never blocks on a full pipe.
+struct Sink {
+    target: Target,
+    limit: u64,
     written: u64,
     truncated: bool,
 }
 
-impl LogSink {
+impl Sink {
+    fn new(target: Target, limit: u64) -> Arc<Mutex<Sink>> {
+        Arc::new(Mutex::new(Sink {
+            target,
+            limit,
+            written: 0,
+            truncated: false,
+        }))
+    }
+
     fn push(&mut self, bytes: &[u8]) {
-        let room = LOG_LIMIT.saturating_sub(self.written) as usize;
+        let room = self.limit.saturating_sub(self.written) as usize;
         let kept = bytes.len().min(room);
-        if kept > 0 && self.file.write_all(&bytes[..kept]).is_ok() {
+        let stored = match &mut self.target {
+            Target::File(file) => file.write_all(&bytes[..kept]).is_ok(),
+            Target::Memory(buffer) => {
+                buffer.extend_from_slice(&bytes[..kept]);
+                true
+            }
+        };
+        if stored {
             self.written += kept as u64;
         }
         if kept < bytes.len() {
             self.truncated = true;
         }
     }
+
+    fn finish(sink: Arc<Mutex<Sink>>) -> (Vec<u8>, bool) {
+        let mut sink = sink.lock().unwrap_or_else(|e| e.into_inner());
+        let truncated = sink.truncated;
+        match std::mem::replace(&mut sink.target, Target::Memory(Vec::new())) {
+            Target::Memory(buffer) => (buffer, truncated),
+            Target::File(_) => (Vec::new(), truncated),
+        }
+    }
 }
 
-fn pump(mut source: impl Read + Send + 'static, sink: Arc<Mutex<LogSink>>) -> JoinHandle<()> {
+fn pump(mut source: impl Read + Send + 'static, sink: Arc<Mutex<Sink>>) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut buffer = [0u8; 8192];
         loop {
@@ -222,6 +271,9 @@ pub fn run(spec: &Spec, cancel: &Cancel) -> Run {
         duration: started.elapsed(),
         log_truncated: false,
         pid: None,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        capture_truncated: false,
     };
     let Some((program, args)) = spec.argv.split_first() else {
         return failed("empty argv".to_string());
@@ -246,18 +298,21 @@ pub fn run(spec: &Spec, cancel: &Cancel) -> Run {
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null());
-    let sink = match &spec.log {
-        Some(path) => match File::create(path) {
-            Ok(file) => Some(Arc::new(Mutex::new(LogSink {
-                file,
-                written: 0,
-                truncated: false,
-            }))),
+    let (out_sink, err_sink) = match &spec.output {
+        Output::Discard => (None, None),
+        Output::Log(path) => match File::create(path) {
+            Ok(file) => {
+                let log = Sink::new(Target::File(file), LOG_LIMIT);
+                (Some(Arc::clone(&log)), Some(log))
+            }
             Err(e) => return failed(format!("cannot create log {}: {e}", path.display())),
         },
-        None => None,
+        Output::Capture { limit } => (
+            Some(Sink::new(Target::Memory(Vec::new()), *limit as u64)),
+            Some(Sink::new(Target::Memory(Vec::new()), *limit as u64)),
+        ),
     };
-    if sink.is_some() {
+    if out_sink.is_some() {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
     } else {
         command.stdout(Stdio::null()).stderr(Stdio::null());
@@ -269,12 +324,12 @@ pub fn run(spec: &Spec, cancel: &Cancel) -> Run {
     };
     let pid = confined.child.id();
     let mut readers = Vec::new();
-    if let Some(sink) = &sink {
+    if let (Some(out_sink), Some(err_sink)) = (&out_sink, &err_sink) {
         if let Some(out) = confined.child.stdout.take() {
-            readers.push(pump(out, Arc::clone(sink)));
+            readers.push(pump(out, Arc::clone(out_sink)));
         }
         if let Some(err) = confined.child.stderr.take() {
-            readers.push(pump(err, Arc::clone(sink)));
+            readers.push(pump(err, Arc::clone(err_sink)));
         }
     }
 
@@ -308,13 +363,17 @@ pub fn run(spec: &Spec, cancel: &Cancel) -> Run {
     for reader in readers {
         let _ = reader.join();
     }
-    let log_truncated =
-        sink.is_some_and(|sink| sink.lock().unwrap_or_else(|e| e.into_inner()).truncated);
+    let (stdout, out_truncated) = out_sink.map(Sink::finish).unwrap_or_default();
+    let (stderr, err_truncated) = err_sink.map(Sink::finish).unwrap_or_default();
+    let is_log = matches!(spec.output, Output::Log(_));
     Run {
         outcome,
         duration: started.elapsed(),
-        log_truncated,
+        log_truncated: is_log && (out_truncated || err_truncated),
         pid: Some(pid),
+        stdout,
+        stderr,
+        capture_truncated: !is_log && (out_truncated || err_truncated),
     }
 }
 
@@ -472,6 +531,9 @@ mod confine {
             self.kill_group();
         }
 
+        /// After a normal exit the leader is already reaped, since std offers no wait that
+        /// leaves it a zombie. The group id stays reserved while a member lives; once the
+        /// group is empty the id may be reused, and this kill could then reach a newer group.
         pub fn close(&mut self) {
             if self.group_open {
                 self.kill_group();
@@ -526,6 +588,19 @@ mod tests {
     }
 
     #[test]
+    fn empty_and_relative_path_entries_are_ignored() {
+        // Unit tests run from the package root, which holds Cargo.toml.
+        for path in [".", "", ";."] {
+            let found = resolve_program(
+                OsStr::new("Cargo.toml"),
+                Some(OsStr::new(path)),
+                Some(OsStr::new(".TOML")),
+            );
+            assert_eq!(found, None, "PATH {path:?} resolved {found:?}");
+        }
+    }
+
+    #[test]
     fn env_policy_without_inherit_keeps_only_set() {
         let policy = EnvPolicy {
             inherit: false,
@@ -571,7 +646,7 @@ mod tests {
             cwd: std::env::temp_dir(),
             env: EnvPolicy::default(),
             timeout: None,
-            log: None,
+            output: Output::Discard,
         };
         assert!(matches!(
             run(&spec, &Cancel::new()).outcome,

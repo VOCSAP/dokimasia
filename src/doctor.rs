@@ -1,6 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use schemars::JsonSchema;
@@ -177,7 +177,11 @@ fn toolchain(root: &Path, t: &config::Toolchain, probe: &dyn Probe) -> Check {
         Err(e) => return check(&name, false, format!("{}: {e}", t.probe.join(" "))),
     };
     if let Some(file) = &t.equals_file {
-        return match fs::read_to_string(root.join(file)) {
+        let path = match confined(root, file) {
+            Ok(path) => path,
+            Err(e) => return check(&name, false, e),
+        };
+        return match fs::read_to_string(path) {
             Ok(want) if want.trim() == got => check(&name, true, got),
             Ok(want) => check(
                 &name,
@@ -195,34 +199,81 @@ fn toolchain(root: &Path, t: &config::Toolchain, probe: &dyn Probe) -> Check {
     }
 }
 
-/// Runs probes through the shared runner; their output is read back from `log`, which
-/// holds stdout and stderr together.
+/// `equals_file` resolved inside the project: no absolute path, no `..`, and the canonical
+/// path (symlinks followed) must stay under the canonical root.
+fn confined(root: &Path, file: &str) -> Result<PathBuf, String> {
+    let relative = Path::new(file);
+    let plain = relative
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    if relative.is_absolute() || !plain {
+        return Err(format!(
+            "{file}: must be a relative path inside the project"
+        ));
+    }
+    let root = fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let path = fs::canonicalize(root.join(relative)).map_err(|e| format!("{file}: {e}"))?;
+    if path.starts_with(&root) {
+        Ok(path)
+    } else {
+        Err(format!("{file}: resolves outside the project"))
+    }
+}
+
+/// The child environment the project's `[env]` section asks for.
+pub fn env_policy(section: &config::EnvSection) -> runner::EnvPolicy {
+    runner::EnvPolicy {
+        inherit: true,
+        purge_prefixes: section.purge_prefixes.clone(),
+        purge_exact: section.purge_exact.clone(),
+        set: section
+            .set
+            .iter()
+            .map(|(key, value)| (OsString::from(key), OsString::from(value)))
+            .collect(),
+    }
+}
+
+/// Probe output is a version line; anything longer is truncated.
+const PROBE_OUTPUT_LIMIT: usize = 64 * 1024;
+
+/// Runs probes through the shared runner under the project's environment policy and reads
+/// stdout only. `log` receives stdout and stderr of a failed probe; a green probe writes none.
 pub struct SystemProbe {
     pub log: PathBuf,
+    pub env: runner::EnvPolicy,
+}
+
+impl SystemProbe {
+    fn keep_log(&self, run: &runner::Run) -> String {
+        let written = self
+            .log
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| fs::write(&self.log, [run.stdout.as_slice(), &run.stderr].concat()));
+        match written {
+            Ok(()) => format!("log {}", self.log.display()),
+            Err(e) => format!("log not written: {e}"),
+        }
+    }
 }
 
 impl Probe for SystemProbe {
     fn output(&self, argv: &[String], cwd: &Path) -> Result<String, String> {
-        if let Some(dir) = self.log.parent() {
-            fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
         let spec = runner::Spec {
             argv: argv.iter().map(OsString::from).collect(),
             cwd: cwd.to_path_buf(),
-            env: runner::EnvPolicy {
-                inherit: true,
-                ..Default::default()
-            },
+            env: self.env.clone(),
             timeout: Some(Duration::from_secs(30)),
-            log: Some(self.log.clone()),
+            output: runner::Output::Capture {
+                limit: PROBE_OUTPUT_LIMIT,
+            },
         };
         let run = runner::run(&spec, &runner::Cancel::new());
-        if run.outcome != (runner::Outcome::Exited { code: 0 }) {
-            return Err(format!("{:?}", run.outcome));
+        if run.outcome == (runner::Outcome::Exited { code: 0 }) {
+            return Ok(String::from_utf8_lossy(&run.stdout).trim().to_string());
         }
-        fs::read(&self.log)
-            .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
-            .map_err(|e| e.to_string())
+        Err(format!("{:?} ({})", run.outcome, self.keep_log(&run)))
     }
 
     fn locate(&self, program: &str) -> Result<PathBuf, String> {

@@ -158,6 +158,12 @@ fn execute(cli: Cli, started: (SystemTime, Instant)) -> Result<ExitCode, Failure
             };
             let probe = doctor::SystemProbe {
                 log: state::RunFiles::new(&runs, &run_id).step_log("probe"),
+                env: opened
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .map(|o| doctor::env_policy(&o.config.env))
+                    .unwrap_or_default(),
             };
             let report = doctor::run(
                 project.as_ref().map(Option::as_ref).map_err(|r| *r),

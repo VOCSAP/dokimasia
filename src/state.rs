@@ -145,7 +145,8 @@ pub struct RunState {
     pub run_id: String,
     pub kind: String,
     pub pid: u32,
-    pub process_created: u64,
+    /// `None` when the creation time could not be read: liveness then rests on the PID alone.
+    pub process_created: Option<u64>,
     pub started_at: String,
     pub started_unix_s: u64,
     pub project: Project,
@@ -164,7 +165,7 @@ impl RunState {
             run_id: run_id.to_string(),
             kind: kind.to_string(),
             pid,
-            process_created: process_created(pid).unwrap_or(0),
+            process_created: process_created(pid),
             started_at: rfc3339_utc(started),
             started_unix_s: started
                 .duration_since(UNIX_EPOCH)
@@ -200,11 +201,13 @@ pub fn mark_done(files: &RunFiles) -> io::Result<()> {
 pub enum Reconciled {
     Finished,
     Running,
-    /// The instance is gone without `.done`: an `error` verdict was written in its place.
+    /// The instance is gone without `.done`. If it wrote no verdict, an `error` verdict was
+    /// written in its place; a verdict it did write is kept as is.
     Disappeared,
 }
 
-/// Never waits for a `.done` that a dead process cannot write, and never invents a green.
+/// Never waits for a `.done` that a dead process cannot write, never invents a green, and
+/// never rewrites a verdict: a crash between the verdict and `.done` keeps the real result.
 pub fn reconcile(files: &RunFiles) -> Result<Reconciled, Failure> {
     if files.done().exists() {
         return Ok(Reconciled::Finished);
@@ -217,6 +220,9 @@ pub fn reconcile(files: &RunFiles) -> Result<Reconciled, Failure> {
     })?;
     if process_alive(state.pid, state.process_created) {
         return Ok(Reconciled::Running);
+    }
+    if files.verdict().exists() {
+        return Ok(Reconciled::Disappeared);
     }
     let now = SystemTime::now();
     let now_s = now
@@ -276,8 +282,8 @@ mod process {
         Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
     }
 
-    /// Creation time and liveness of `pid`, or `None` when no such process can be opened.
-    pub fn probe(pid: u32) -> Option<(u64, bool)> {
+    /// Creation time (if readable) and liveness of `pid`, or `None` when it cannot be opened.
+    pub fn probe(pid: u32) -> Option<(Option<u64>, bool)> {
         // SAFETY: a failed OpenProcess returns null and is checked; the handle is closed once.
         unsafe {
             let handle = OpenProcess(
@@ -288,10 +294,12 @@ mod process {
             if handle.is_null() {
                 return None;
             }
-            let result =
-                created(handle).map(|time| (time, WaitForSingleObject(handle, 0) == WAIT_TIMEOUT));
+            let result = (
+                created(handle),
+                WaitForSingleObject(handle, 0) == WAIT_TIMEOUT,
+            );
             CloseHandle(handle);
-            result
+            Some(result)
         }
     }
 }
@@ -299,22 +307,29 @@ mod process {
 #[cfg(not(windows))]
 mod process {
     /// No creation time without platform calls: identity falls back to the PID alone.
-    pub fn probe(pid: u32) -> Option<(u64, bool)> {
+    pub fn probe(pid: u32) -> Option<(Option<u64>, bool)> {
         std::path::Path::new("/proc")
             .join(pid.to_string())
             .exists()
-            .then_some((0, true))
+            .then_some((None, true))
     }
 }
 
 /// Opaque creation-time stamp of a live process; compares only with values from this function.
 pub fn process_created(pid: u32) -> Option<u64> {
-    process::probe(pid).map(|(created, _)| created)
+    process::probe(pid).and_then(|(created, _)| created)
 }
 
-/// True when `pid` runs AND was created at `created`, so a reused PID is not mistaken for it.
-pub fn process_alive(pid: u32, created: u64) -> bool {
-    process::probe(pid).is_some_and(|(actual, running)| running && actual == created)
+/// True when `pid` runs and, where both creation times are known, they match, so a reused
+/// PID is not mistaken for it. An unreadable creation time counts as unknown, not as dead.
+pub fn process_alive(pid: u32, created: Option<u64>) -> bool {
+    process::probe(pid).is_some_and(|(actual, running)| {
+        running
+            && match (created, actual) {
+                (Some(expected), Some(actual)) => expected == actual,
+                _ => true,
+            }
+    })
 }
 
 #[cfg(test)]
@@ -364,10 +379,11 @@ mod tests {
     #[test]
     fn current_process_is_alive_and_a_wrong_creation_time_is_not() {
         let pid = std::process::id();
-        let created = process_created(pid).expect("own process");
-        assert!(process_alive(pid, created));
+        assert!(process_alive(pid, None));
         if cfg!(windows) {
-            assert!(!process_alive(pid, created.wrapping_add(1)));
+            let created = process_created(pid).expect("own process");
+            assert!(process_alive(pid, Some(created)));
+            assert!(!process_alive(pid, Some(created.wrapping_add(1))));
         }
     }
 }

@@ -158,3 +158,27 @@ fn unknown_revision_is_a_usage_failure() {
         2
     );
 }
+
+#[test]
+fn a_staged_rename_reports_its_source_as_changed() {
+    let repo = stale_repo();
+    git(&repo, &["mv", "c.txt", "renamed.txt"]);
+    let source = Source::open(&repo).unwrap();
+    let mut changed = source.changed_files().unwrap();
+    changed.sort();
+    assert_eq!(
+        changed,
+        [PathBuf::from("c.txt"), PathBuf::from("renamed.txt")]
+    );
+}
+
+#[test]
+fn a_revision_shaped_like_an_option_never_reaches_git() {
+    let repo = stale_repo();
+    let source = Source::open(&repo).unwrap();
+    let planted = repo.join("planted.txt");
+    let option = format!("--output={}", planted.display());
+    assert!(source.cat_file(&option, "a.txt").is_err());
+    assert!(source.diff_trees(&option, "HEAD").is_err());
+    assert!(!planted.exists());
+}

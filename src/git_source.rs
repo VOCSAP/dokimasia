@@ -1,9 +1,9 @@
-use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use crate::contract::{ExitCode, Failure};
-use crate::runner;
+use crate::runner::{self, Cancel, EnvPolicy, Outcome, Output, Spec};
 
 /// Read-only view of the source checkout. Only commands measured to leave `.git/index`
 /// untouched: `git diff` against the index or worktree rewrites it even with
@@ -60,8 +60,10 @@ impl Source {
         git(&self.root, &["ls-files", "-z"]).map(|out| split_nul(&out))
     }
 
+    /// `rev` is resolved first, so a value starting with `-` can never reach git as an option.
     pub fn cat_file(&self, rev: &str, path: &str) -> Result<Vec<u8>, Failure> {
-        git(&self.root, &["cat-file", "blob", &format!("{rev}:{path}")])
+        let sha = self.rev_parse(rev)?;
+        git(&self.root, &["cat-file", "blob", &format!("{sha}:{path}")])
     }
 
     /// Tracked paths that differ from HEAD in the index or the worktree.
@@ -82,6 +84,7 @@ impl Source {
     }
 
     pub fn diff_trees(&self, from: &str, to: &str) -> Result<Vec<PathBuf>, Failure> {
+        let (from, to) = (self.rev_parse(from)?, self.rev_parse(to)?);
         git(
             &self.root,
             &[
@@ -90,43 +93,63 @@ impl Source {
                 "--name-only",
                 "-z",
                 "--no-commit-id",
-                from,
-                to,
+                &from,
+                &to,
             ],
         )
         .map(|out| split_nul(&out))
     }
 }
 
+pub const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// A listing past this size is refused rather than silently cut.
+const GIT_OUTPUT_LIMIT: usize = 256 * 1024 * 1024;
+
+/// Every inherited `GIT_*` variable is dropped: `GIT_DIR`, `GIT_INDEX_FILE` or
+/// `GIT_WORK_TREE` from a calling hook would point the read at another repository or index.
 fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>, Failure> {
-    let program = runner::resolve_program(
-        OsStr::new("git"),
-        std::env::var_os("PATH").as_deref(),
-        std::env::var_os("PATHEXT").as_deref(),
-    )
-    .ok_or_else(|| Failure::new(ExitCode::Environment, "git not found on PATH"))?;
-    let output = Command::new(program)
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .current_dir(std::env::temp_dir())
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| Failure::new(ExitCode::Environment, format!("git failed to start: {e}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let first = stderr
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or("")
-            .trim();
-        return Err(Failure::new(
+    let mut argv: Vec<OsString> = vec!["git".into(), "-C".into(), repo.as_os_str().into()];
+    argv.extend(args.iter().map(OsString::from));
+    let spec = Spec {
+        argv,
+        cwd: std::env::temp_dir(),
+        env: EnvPolicy {
+            inherit: true,
+            purge_prefixes: vec!["GIT_".to_string()],
+            purge_exact: Vec::new(),
+            set: vec![("GIT_OPTIONAL_LOCKS".into(), "0".into())],
+        },
+        timeout: Some(GIT_TIMEOUT),
+        output: Output::Capture {
+            limit: GIT_OUTPUT_LIMIT,
+        },
+    };
+    let run = runner::run(&spec, &Cancel::new());
+    let failed = |detail: String| {
+        Failure::new(
             ExitCode::Environment,
-            format!("git {}: {first}", args.join(" ")),
-        ));
+            format!("git {}: {detail}", args.join(" ")),
+        )
+    };
+    match run.outcome {
+        Outcome::Exited { code: 0 } if run.capture_truncated => {
+            Err(failed(format!("output exceeds {GIT_OUTPUT_LIMIT} bytes")))
+        }
+        Outcome::Exited { code: 0 } => Ok(run.stdout),
+        Outcome::Exited { .. } => {
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            let first = stderr
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("")
+                .trim();
+            Err(failed(first.to_string()))
+        }
+        Outcome::TimedOut => Err(failed(format!("timed out after {GIT_TIMEOUT:?}"))),
+        Outcome::Interrupted => Err(failed("interrupted".to_string())),
+        Outcome::SpawnFailed { reason } => Err(failed(reason)),
     }
-    Ok(output.stdout)
 }
 
 fn split_nul(bytes: &[u8]) -> Vec<PathBuf> {
@@ -137,8 +160,9 @@ fn split_nul(bytes: &[u8]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Entries are `XY path\0`; for a rename or copy (`R`/`C` in X) the next entry is the
-/// source path and is skipped.
+/// Entries are `XY path\0`; a rename or copy (`R`/`C` in X or Y) is followed by its source
+/// path. The source of a rename differs from HEAD (it is gone), so it is reported; the
+/// source of a copy is unchanged and skipped.
 fn parse_porcelain(bytes: &[u8]) -> Vec<PathBuf> {
     let mut entries = bytes.split(|&b| b == 0).filter(|entry| !entry.is_empty());
     let mut paths = Vec::new();
@@ -149,7 +173,12 @@ fn parse_porcelain(bytes: &[u8]) -> Vec<PathBuf> {
         paths.push(PathBuf::from(
             String::from_utf8_lossy(&entry[3..]).into_owned(),
         ));
-        if matches!(entry[0], b'R' | b'C') {
+        let status = &entry[..2];
+        if status.contains(&b'R') {
+            if let Some(source) = entries.next() {
+                paths.push(PathBuf::from(String::from_utf8_lossy(source).into_owned()));
+            }
+        } else if status.contains(&b'C') {
             entries.next();
         }
     }
@@ -160,16 +189,32 @@ fn parse_porcelain(bytes: &[u8]) -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
+    fn paths(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
     #[test]
-    fn porcelain_skips_the_source_path_of_a_rename() {
+    fn porcelain_reports_both_sides_of_a_staged_rename() {
         let raw = b" M c.txt\0R  new name.txt\0old name.txt\0A  added.txt\0";
         assert_eq!(
             parse_porcelain(raw),
-            [
-                PathBuf::from("c.txt"),
-                PathBuf::from("new name.txt"),
-                PathBuf::from("added.txt")
-            ]
+            paths(&["c.txt", "new name.txt", "old name.txt", "added.txt"])
+        );
+    }
+
+    #[test]
+    fn porcelain_reports_both_sides_of_a_worktree_rename() {
+        assert_eq!(
+            parse_porcelain(b" R new.txt\0old.txt\0"),
+            paths(&["new.txt", "old.txt"])
+        );
+    }
+
+    #[test]
+    fn porcelain_keeps_only_the_target_of_a_copy() {
+        assert_eq!(
+            parse_porcelain(b"C  copy.txt\0source.txt\0 C copy2.txt\0source2.txt\0"),
+            paths(&["copy.txt", "copy2.txt"])
         );
     }
 

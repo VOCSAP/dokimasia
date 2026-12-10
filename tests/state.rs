@@ -75,3 +75,50 @@ fn unknown_run_is_a_usage_failure() {
     let files = RunFiles::new(&runs_dir(&scratch("unknown")), "20261210T120000-gate-ffff");
     assert_eq!(reconcile(&files).unwrap_err().code.code(), 2);
 }
+
+#[test]
+fn a_verdict_written_before_the_crash_is_never_rewritten() {
+    let files = RunFiles::new(&runs_dir(&scratch("kept")), "20261210T120000-gate-0a1f");
+    let mut state = started(&files);
+    state.pid = u32::MAX;
+    write_state(&files, &state).unwrap();
+    fs::write(files.verdict(), b"{\"verdict\":\"red\"}").unwrap();
+
+    assert_eq!(reconcile(&files).unwrap(), Reconciled::Disappeared);
+    assert_eq!(fs::read(files.verdict()).unwrap(), b"{\"verdict\":\"red\"}");
+}
+
+#[test]
+fn unknown_creation_time_of_a_live_process_means_running() {
+    let files = RunFiles::new(
+        &runs_dir(&scratch("unknown-created")),
+        "20261210T120000-gate-0a20",
+    );
+    let mut state = started(&files);
+    state.process_created = None;
+    write_state(&files, &state).unwrap();
+    assert_eq!(reconcile(&files).unwrap(), Reconciled::Running);
+}
+
+#[test]
+fn a_real_process_killed_mid_run_is_reconciled_to_disappeared() {
+    let dir = scratch("killed");
+    let mut child = std::process::Command::new(common::probe_exe())
+        .arg("leaf")
+        .arg(dir.join("leaf.pids"))
+        .spawn()
+        .unwrap();
+    let files = RunFiles::new(&runs_dir(&dir), "20261210T120000-gate-0a21");
+    let mut state = started(&files);
+    state.pid = child.id();
+    state.process_created = dokimasia::state::process_created(child.id());
+    write_state(&files, &state).unwrap();
+    assert_eq!(reconcile(&files).unwrap(), Reconciled::Running);
+
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(reconcile(&files).unwrap(), Reconciled::Disappeared);
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(files.verdict()).unwrap()).unwrap();
+    assert_eq!(verdict["reason"], PROCESS_DISAPPEARED);
+}
