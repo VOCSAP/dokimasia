@@ -369,6 +369,52 @@ fn doctor_keeps_one_log_per_failed_toolchain() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn ctrl_c_stops_doctor_kills_its_probe_tree_and_exits_130() {
+    use std::os::windows::process::CommandExt;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let probe = common::probe_exe();
+    let top = scratch("ctrl-c");
+    let pidfile = top.join("tree.pids");
+    let config = format!(
+        "schema = 1\n[[toolchain]]\nname = \"slow\"\nprobe = [{:?}, \"tree\", {:?}, \"stay\"]\nmatches = \"x\"\n",
+        probe.display().to_string(),
+        pidfile.display().to_string(),
+    );
+    let bench = Bench::new("ctrl-c-doctor", ".", &config);
+    let json = bench.home.join("envelope.json");
+    let started = Instant::now();
+    // Its own hidden console: the Ctrl-C reaches the helper and dokimasia, not this test.
+    let output = Command::new(&probe)
+        .arg("ctrl-c")
+        .arg(&pidfile)
+        .arg("2")
+        .arg(env!("CARGO_BIN_EXE_dokimasia"))
+        .arg("--json")
+        .arg(&json)
+        .arg("doctor")
+        .current_dir(&bench.project)
+        .env("DOKIMASIA_HOME", &bench.home)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .unwrap();
+    let code = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    assert_eq!(code, "130", "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "the interrupt did not stop the probe: {:?}",
+        started.elapsed()
+    );
+    let pids = common::read_pids(&pidfile);
+    assert_eq!(pids.len(), 2, "probe root and grandchild recorded");
+    assert_eq!(common::survivors(&pids), Vec::<u32>::new());
+    let envelope: Value = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
+    assert_eq!(envelope["exit_code"], 130, "{envelope}");
+}
+
 #[test]
 fn doctor_reports_invalid_configs_and_keeps_checking() {
     let bench = Bench::new("doctor-invalid", ".", "schema = 1\nbogus = 1\n");

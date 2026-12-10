@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::contract::{Cleanup, CleanupStatus, ExitCode, Failure};
 use crate::runner::{self, Cancel, EnvPolicy, Outcome as RunOutcome, Output, Run, Spec};
+use crate::state::{self, RunFiles, RunState};
 
 /// External tool that owns disposable folders. `create` prints the new folder path on stdout;
 /// `remove` receives the folder path as its last argument.
@@ -16,12 +17,22 @@ pub struct ScratchProvider {
 
 /// A disposable work directory. Removal goes through the provider only, never through a
 /// recursive delete of our own: without a provider the folder is kept and reported `left`.
-/// Dropping an unfinished `WorkDir`, including during a panic, still attempts the removal.
+/// Every finalization records its `Cleanup` in the run state file. Dropping an unfinished
+/// `WorkDir`, including during a panic, still attempts the removal and records it.
 #[derive(Debug)]
 pub struct WorkDir {
     path: PathBuf,
-    provider: Option<Provider>,
+    origin: Origin,
+    run: RunFiles,
     finished: bool,
+}
+
+#[derive(Debug)]
+enum Origin {
+    Provider(Provider),
+    Fallback,
+    /// Given by the caller: never removed.
+    Caller,
 }
 
 /// A provider with the environment and time limit its commands run under.
@@ -34,27 +45,60 @@ struct Provider {
 
 impl WorkDir {
     /// Provider commands run through the shared runner under `env`, each bounded by `timeout`.
+    /// The folder is set in `state.work_dir` and the state written before this returns.
     pub fn create(
         provider: Option<&ScratchProvider>,
         fallback_root: &Path,
         env: &EnvPolicy,
         timeout: Duration,
+        run: &RunFiles,
+        state: &mut RunState,
     ) -> Result<WorkDir, Failure> {
-        let provider = provider.map(|commands| Provider {
-            commands: commands.clone(),
-            env: env.clone(),
-            timeout,
-        });
-        let path = match &provider {
-            Some(provider) => provider_create(provider)?,
-            None => fallback_create(fallback_root)?,
+        let (path, origin) = match provider {
+            Some(commands) => {
+                let provider = Provider {
+                    commands: commands.clone(),
+                    env: env.clone(),
+                    timeout,
+                };
+                (provider_create(&provider)?, Origin::Provider(provider))
+            }
+            None => (fallback_create(fallback_root)?, Origin::Fallback),
         };
+        WorkDir::start(path, origin, run, state)
+    }
+
+    /// An existing directory given by the caller; every finalization reports it `kept`.
+    pub fn adopt(path: &Path, run: &RunFiles, state: &mut RunState) -> Result<WorkDir, Failure> {
+        if !path.is_dir() {
+            return Err(Failure::new(
+                ExitCode::Usage,
+                format!("{}: not a directory", path.display()),
+            ));
+        }
+        WorkDir::start(path.to_path_buf(), Origin::Caller, run, state)
+    }
+
+    fn start(
+        path: PathBuf,
+        origin: Origin,
+        run: &RunFiles,
+        state: &mut RunState,
+    ) -> Result<WorkDir, Failure> {
         let work = WorkDir {
             path,
-            provider,
+            origin,
+            run: run.clone(),
             finished: false,
         };
-        fs::create_dir(work.tmp_dir()).map_err(|e| {
+        state.work_dir = Some(display(&work.path));
+        state::write_state(run, state).map_err(|e| {
+            Failure::new(
+                ExitCode::Environment,
+                format!("cannot write the run state: {e}"),
+            )
+        })?;
+        fs::create_dir_all(work.tmp_dir()).map_err(|e| {
             Failure::new(
                 ExitCode::Environment,
                 format!("cannot create {}: {e}", work.tmp_dir().display()),
@@ -82,13 +126,46 @@ impl WorkDir {
 
     pub fn finish(mut self) -> Cleanup {
         self.finished = true;
-        self.release()
+        let cleanup = self.release();
+        self.record(&cleanup);
+        cleanup
+    }
+
+    /// Finalizes without removal: the folder stays, reported `kept`.
+    pub fn keep(mut self) -> Cleanup {
+        self.finished = true;
+        let cleanup = self.kept();
+        self.record(&cleanup);
+        cleanup
+    }
+
+    fn kept(&self) -> Cleanup {
+        let operator_command = match &self.origin {
+            Origin::Provider(provider) => {
+                Some(operator_command(&provider.commands.remove, &self.path))
+            }
+            Origin::Fallback | Origin::Caller => None,
+        };
+        Cleanup {
+            work_dir: Some(display(&self.path)),
+            status: CleanupStatus::Kept,
+            reason: None,
+            operator_command,
+        }
+    }
+
+    /// Best effort: `finish` and `keep` also hand the result to their caller for the verdict.
+    fn record(&self, cleanup: &Cleanup) {
+        if let Ok(mut state) = state::read_state(&self.run) {
+            state.cleanup = Some(cleanup.clone());
+            let _ = state::write_state(&self.run, &state);
+        }
     }
 
     fn release(&self) -> Cleanup {
-        match &self.provider {
-            Some(provider) => provider_remove(provider, &self.path),
-            None => Cleanup {
+        match &self.origin {
+            Origin::Provider(provider) => provider_remove(provider, &self.path),
+            Origin::Fallback => Cleanup {
                 work_dir: Some(display(&self.path)),
                 status: CleanupStatus::Left,
                 reason: Some(
@@ -96,6 +173,7 @@ impl WorkDir {
                 ),
                 operator_command: None,
             },
+            Origin::Caller => self.kept(),
         }
     }
 }
@@ -104,7 +182,8 @@ impl Drop for WorkDir {
     fn drop(&mut self) {
         if !self.finished {
             self.finished = true;
-            let _ = self.release();
+            let cleanup = self.release();
+            self.record(&cleanup);
         }
     }
 }

@@ -34,6 +34,44 @@ fn unique(prefix: &str) -> String {
     format!("{prefix}-{}-{nanos:x}", std::process::id())
 }
 
+/// Runs `command` on this console, waits until `pidfile` lists `count` processes, sends a real
+/// Ctrl-C to the console and prints the command's exit code. This process survives the event.
+#[cfg(windows)]
+fn ctrl_c(pidfile: &Path, count: usize, command: &[String]) {
+    use std::process::Stdio;
+    use windows_sys::Win32::System::Console::{
+        CTRL_C_EVENT, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler,
+    };
+
+    unsafe extern "system" fn swallow(_: u32) -> i32 {
+        1
+    }
+    // SAFETY: a null handler with FALSE clears an inherited "ignore Ctrl-C" flag, which the
+    // command would otherwise inherit; the added handler only returns TRUE.
+    unsafe {
+        SetConsoleCtrlHandler(None, 0);
+        SetConsoleCtrlHandler(Some(swallow), 1);
+    }
+    let mut child = Command::new(&command[0])
+        .args(&command[1..])
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("command");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while lines(pidfile) < count && Instant::now() < deadline {
+        sleep(Duration::from_millis(10));
+    }
+    // SAFETY: group 0 is every process attached to this console.
+    if unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) } == 0 {
+        eprintln!(
+            "GenerateConsoleCtrlEvent failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let status = child.wait().expect("wait");
+    println!("{}", status.code().unwrap_or(-1));
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let rest = &args[1..];
@@ -135,6 +173,12 @@ fn main() {
             let target = Path::new(&rest[1]);
             fs::rename(target, trash.join(unique("trashed"))).expect("move to trash");
         }
+        #[cfg(windows)]
+        "ctrl-c" => ctrl_c(
+            Path::new(&rest[0]),
+            rest[1].parse().expect("pid count"),
+            &rest[2..],
+        ),
         "scratch-refuse" => {
             eprintln!("refused: folder busy");
             std::process::exit(1);

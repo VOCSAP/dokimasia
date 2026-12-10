@@ -9,6 +9,7 @@ use serde::Serialize;
 use crate::config::{self, Config};
 use crate::contract::{self, Cleanup, Envelope, ExitCode, Failure, Project, TOOL_VERSION, Verdict};
 use crate::git_source::Source;
+use crate::runner::Cancel;
 use crate::{doctor, lot, schema, state, user_config};
 
 #[derive(Debug, Parser)]
@@ -104,18 +105,23 @@ pub fn run(cli: Cli) -> Result<ExitCode, Failure> {
     let json = cli.json.clone();
     let kind = kind(&cli.command);
     let mut project = None;
-    execute(cli, started, &mut project).inspect_err(|failure| {
-        if let Some(path) = &json {
-            write_failure(path, kind, project.clone(), started, failure);
-        }
-    })
+    Cancel::on_console_interrupt()
+        .map_err(|e| Failure::new(ExitCode::Environment, e))
+        .and_then(|cancel| execute(cli, started, &mut project, &cancel))
+        .inspect_err(|failure| {
+            if let Some(path) = &json {
+                write_failure(path, kind, project.clone(), started, failure);
+            }
+        })
 }
 
 /// `project` is set as soon as the config is open, for the envelope of a later failure.
+/// A command that finds `cancel` raised at its end exits `Interrupted`.
 fn execute(
     cli: Cli,
     started: (SystemTime, Instant),
     project: &mut Option<Project>,
+    cancel: &Cancel,
 ) -> Result<ExitCode, Failure> {
     let cwd = std::env::current_dir()
         .map_err(|e| Failure::new(ExitCode::Environment, format!("current directory: {e}")))?;
@@ -164,6 +170,7 @@ fn execute(
             };
             let probe = doctor::SystemProbe {
                 logs: state::RunFiles::new(&runs, &run_id),
+                cancel: cancel.clone(),
                 env: opened
                     .as_ref()
                     .ok()
@@ -176,7 +183,11 @@ fn execute(
                 &user,
                 &probe,
             );
-            let code = report.exit_code();
+            let code = if cancel.is_cancelled() {
+                ExitCode::Interrupted
+            } else {
+                report.exit_code()
+            };
             let outcome = Outcome {
                 lines: report.summary(),
                 result: report,

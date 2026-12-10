@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -139,6 +139,64 @@ impl Cancel {
 
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::SeqCst)
+    }
+
+    /// The flag a console Ctrl-C or Ctrl-Break raises instead of ending the process, so the
+    /// command can stop its children and exit 130. Every call returns the same flag. Outside
+    /// Windows nothing raises it yet.
+    pub fn on_console_interrupt() -> Result<Cancel, String> {
+        let cancel = INTERRUPT.get_or_init(Cancel::new).clone();
+        interrupt::install()?;
+        Ok(cancel)
+    }
+}
+
+static INTERRUPT: OnceLock<Cancel> = OnceLock::new();
+
+#[cfg(windows)]
+mod interrupt {
+    use std::sync::OnceLock;
+
+    use windows_sys::Win32::System::Console::{
+        CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler,
+    };
+    use windows_sys::core::BOOL;
+
+    use super::INTERRUPT;
+
+    static INSTALLED: OnceLock<Result<(), String>> = OnceLock::new();
+
+    unsafe extern "system" fn handler(event: u32) -> BOOL {
+        match (event, INTERRUPT.get()) {
+            (CTRL_C_EVENT | CTRL_BREAK_EVENT, Some(cancel)) => {
+                cancel.cancel();
+                1
+            }
+            _ => 0,
+        }
+    }
+
+    pub fn install() -> Result<(), String> {
+        INSTALLED
+            .get_or_init(|| {
+                // SAFETY: `handler` is a plain function that lives as long as the process.
+                if unsafe { SetConsoleCtrlHandler(Some(handler), 1) } == 0 {
+                    Err(format!(
+                        "SetConsoleCtrlHandler failed: {}",
+                        std::io::Error::last_os_error()
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+            .clone()
+    }
+}
+
+#[cfg(not(windows))]
+mod interrupt {
+    pub fn install() -> Result<(), String> {
+        Ok(())
     }
 }
 

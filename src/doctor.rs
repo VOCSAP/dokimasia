@@ -244,6 +244,7 @@ const PROBE_OUTPUT_LIMIT: usize = 64 * 1024;
 pub struct SystemProbe {
     pub logs: RunFiles,
     pub env: runner::EnvPolicy,
+    pub cancel: runner::Cancel,
 }
 
 impl SystemProbe {
@@ -271,7 +272,7 @@ impl Probe for SystemProbe {
                 limit: PROBE_OUTPUT_LIMIT,
             },
         };
-        let run = runner::run(&spec, &runner::Cancel::new());
+        let run = runner::run(&spec, &self.cancel);
         if run.outcome == (runner::Outcome::Exited { code: 0 }) {
             return Ok(String::from_utf8_lossy(&run.stdout).trim().to_string());
         }

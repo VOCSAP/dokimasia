@@ -3,16 +3,45 @@ mod common;
 use std::ffi::OsString;
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use common::{probe_exe, scratch, survivors, wait_for_pids};
-use dokimasia::contract::{CleanupStatus, ExitCode};
+use dokimasia::contract::{Cleanup, CleanupStatus, ExitCode, Failure, Project};
 use dokimasia::runner::{self, Cancel, EnvPolicy, Outcome, Output, Spec};
+use dokimasia::state::{self, RunFiles, RunState};
 use dokimasia::temp::{ScratchProvider, WorkDir};
 
 const LIMIT: Duration = Duration::from_secs(30);
+
+fn run_state(name: &str) -> (RunFiles, RunState) {
+    let files = RunFiles::new(&scratch(name).join("runs"), "run");
+    let project = Project {
+        root: String::new(),
+        id: String::new(),
+        config_md5: String::new(),
+    };
+    let state = RunState::for_current_process("run", "gate", project, SystemTime::now());
+    (files, state)
+}
+
+fn create(
+    provider: Option<&ScratchProvider>,
+    root: &Path,
+    env: &EnvPolicy,
+    timeout: Duration,
+) -> Result<WorkDir, Failure> {
+    let (files, mut state) = run_state("run");
+    WorkDir::create(provider, root, env, timeout, &files, &mut state)
+}
+
+fn recorded(files: &RunFiles) -> Cleanup {
+    state::read_state(files)
+        .unwrap()
+        .cleanup
+        .expect("cleanup recorded in the run state")
+}
 
 fn inherit() -> EnvPolicy {
     EnvPolicy {
@@ -35,8 +64,7 @@ fn a_hanging_provider_is_cut_by_its_timeout_with_its_tree() {
         remove: argv(&[probe.as_os_str(), "scratch-refuse".as_ref()]),
     };
     let started = Instant::now();
-    let failure =
-        WorkDir::create(Some(&provider), &dir, &inherit(), Duration::from_secs(2)).unwrap_err();
+    let failure = create(Some(&provider), &dir, &inherit(), Duration::from_secs(2)).unwrap_err();
     assert!(
         started.elapsed() < Duration::from_secs(20),
         "provider ran {:?}",
@@ -61,7 +89,7 @@ fn provider_commands_get_the_purged_environment() {
     };
     let mut env = inherit();
     env.purge_prefixes = vec!["PAT".into()];
-    let work = WorkDir::create(Some(&provider), &dir, &env, LIMIT);
+    let work = create(Some(&provider), &dir, &env, LIMIT);
     assert!(work.is_ok(), "provider saw PATH: {:?}", work.err());
 }
 
@@ -84,7 +112,7 @@ fn run_in(work: &WorkDir, args: &[&str], timeout: Option<Duration>) -> Outcome {
 #[test]
 fn work_dir_is_removed_after_a_step_timed_out_inside_it() {
     let (provider, root) = provider("remove");
-    let work = WorkDir::create(Some(&provider), &root, &inherit(), LIMIT).unwrap();
+    let work = create(Some(&provider), &root, &inherit(), LIMIT).unwrap();
     let path = work.path().to_path_buf();
     let pidfile = work.tmp_dir().join("tree.pids");
     let outcome = run_in(
@@ -106,7 +134,7 @@ fn work_dir_is_removed_after_a_step_timed_out_inside_it() {
 #[test]
 fn work_dir_is_removed_after_a_failed_step() {
     let (provider, root) = provider("remove");
-    let work = WorkDir::create(Some(&provider), &root, &inherit(), LIMIT).unwrap();
+    let work = create(Some(&provider), &root, &inherit(), LIMIT).unwrap();
     let path = work.path().to_path_buf();
     assert_eq!(
         run_in(&work, &["exit", "1"], None),
@@ -128,7 +156,7 @@ fn provider_path_is_the_first_line_of_its_output() {
         ]),
         remove: argv(&[probe.as_os_str(), "scratch-refuse".as_ref()]),
     };
-    let work = WorkDir::create(Some(&provider), &dir, &inherit(), LIMIT).unwrap();
+    let work = create(Some(&provider), &dir, &inherit(), LIMIT).unwrap();
     assert!(work.path().starts_with(&dir));
 }
 
@@ -156,7 +184,7 @@ fn provider(remove_mode: &str) -> (ScratchProvider, PathBuf) {
 #[test]
 fn provider_removes_the_work_dir_on_finish() {
     let (provider, root) = provider("remove");
-    let work = WorkDir::create(Some(&provider), &root, &inherit(), LIMIT).unwrap();
+    let work = create(Some(&provider), &root, &inherit(), LIMIT).unwrap();
     let path = work.path().to_path_buf();
     fs::write(work.tmp_dir().join("left-by-a-step.txt"), b"x").unwrap();
     let cleanup = work.finish();
@@ -170,7 +198,7 @@ fn finalizer_removes_the_work_dir_after_a_panic() {
     let (provider, root) = provider("remove");
     let mut seen = None;
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        let work = WorkDir::create(Some(&provider), &root, &inherit(), LIMIT).unwrap();
+        let work = create(Some(&provider), &root, &inherit(), LIMIT).unwrap();
         seen = Some(work.path().to_path_buf());
         panic!("step crashed");
     }));
@@ -180,9 +208,128 @@ fn finalizer_removes_the_work_dir_after_a_panic() {
 }
 
 #[test]
+fn work_dir_is_in_the_run_state_as_soon_as_it_exists() {
+    let (provider, root) = provider("refuse");
+    let (files, mut state) = run_state("created");
+    let work = WorkDir::create(
+        Some(&provider),
+        &root,
+        &inherit(),
+        LIMIT,
+        &files,
+        &mut state,
+    )
+    .unwrap();
+    let path = work.path().to_str().unwrap().to_string();
+    assert_eq!(state.work_dir.as_deref(), Some(path.as_str()));
+    let written = state::read_state(&files).unwrap();
+    assert_eq!(written.work_dir.as_deref(), Some(path.as_str()));
+}
+
+#[test]
+fn a_work_dir_dropped_by_a_panic_records_its_cleanup() {
+    for (mode, status) in [
+        ("remove", CleanupStatus::Removed),
+        ("refuse", CleanupStatus::Left),
+    ] {
+        let (provider, root) = provider(mode);
+        let (files, mut state) = run_state("dropped");
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let _work = WorkDir::create(
+                Some(&provider),
+                &root,
+                &inherit(),
+                LIMIT,
+                &files,
+                &mut state,
+            )
+            .unwrap();
+            panic!("step crashed");
+        }));
+        assert!(outcome.is_err());
+        let cleanup = recorded(&files);
+        assert_eq!(cleanup.status, status, "{mode}: {:?}", cleanup.reason);
+        assert_eq!(cleanup.work_dir, state.work_dir, "{mode}");
+    }
+}
+
+#[test]
+fn finish_records_the_cleanup_it_returns() {
+    let (provider, root) = provider("remove");
+    let (files, mut state) = run_state("finished");
+    let work = WorkDir::create(
+        Some(&provider),
+        &root,
+        &inherit(),
+        LIMIT,
+        &files,
+        &mut state,
+    )
+    .unwrap();
+    let cleanup = work.finish();
+    assert_eq!(cleanup.status, CleanupStatus::Removed);
+    assert_eq!(recorded(&files), cleanup);
+}
+
+#[test]
+fn keep_leaves_the_work_dir_and_reports_it_kept() {
+    let (provider, root) = provider("remove");
+    let (files, mut state) = run_state("kept");
+    let work = WorkDir::create(
+        Some(&provider),
+        &root,
+        &inherit(),
+        LIMIT,
+        &files,
+        &mut state,
+    )
+    .unwrap();
+    let path = work.path().to_path_buf();
+    let cleanup = work.keep();
+    assert_eq!(cleanup.status, CleanupStatus::Kept);
+    assert_eq!(cleanup.work_dir.as_deref(), path.to_str());
+    assert!(path.is_dir(), "keep removed the work dir");
+    assert_eq!(recorded(&files), cleanup);
+}
+
+#[test]
+fn an_adopted_work_dir_is_recorded_and_always_kept() {
+    let given = scratch("given");
+    let (files, mut state) = run_state("adopted");
+    let work = WorkDir::adopt(&given, &files, &mut state).unwrap();
+    assert_eq!(state.work_dir.as_deref(), given.to_str());
+    assert_eq!(
+        state::read_state(&files).unwrap().work_dir.as_deref(),
+        given.to_str()
+    );
+    assert!(work.tmp_dir().is_dir());
+    let cleanup = work.finish();
+    assert_eq!(cleanup.status, CleanupStatus::Kept);
+    assert_eq!(recorded(&files), cleanup);
+
+    let (files, mut state) = run_state("adopted-dropped");
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let _work = WorkDir::adopt(&given, &files, &mut state).unwrap();
+        panic!("step crashed");
+    }));
+    assert!(outcome.is_err());
+    assert_eq!(recorded(&files).status, CleanupStatus::Kept);
+    assert!(given.is_dir(), "an adopted work dir was removed");
+}
+
+#[test]
+fn adopting_a_missing_directory_is_a_usage_error() {
+    let (files, mut state) = run_state("adopt-missing");
+    let missing = scratch("adopt-missing").join("absent");
+    let failure = WorkDir::adopt(&missing, &files, &mut state).unwrap_err();
+    assert_eq!(failure.code, ExitCode::Usage);
+    assert!(!missing.exists());
+}
+
+#[test]
 fn refused_removal_is_left_with_the_operator_command() {
     let (provider, root) = provider("refuse");
-    let work = WorkDir::create(Some(&provider), &root, &inherit(), LIMIT).unwrap();
+    let work = create(Some(&provider), &root, &inherit(), LIMIT).unwrap();
     let path = work.path().to_path_buf();
     let cleanup = work.finish();
     assert_eq!(cleanup.status, CleanupStatus::Left);
@@ -199,7 +346,7 @@ fn refused_removal_is_left_with_the_operator_command() {
 #[test]
 fn without_provider_the_work_dir_is_left_and_kept() {
     let root = scratch("fallback").join("work");
-    let work = WorkDir::create(None, &root, &inherit(), LIMIT).unwrap();
+    let work = create(None, &root, &inherit(), LIMIT).unwrap();
     let path = work.path().to_path_buf();
     assert!(path.starts_with(&root));
     let cleanup = work.finish();
@@ -211,7 +358,7 @@ fn without_provider_the_work_dir_is_left_and_kept() {
 
 #[test]
 fn children_temp_variables_point_inside_the_work_dir() {
-    let work = WorkDir::create(None, &scratch("env").join("work"), &inherit(), LIMIT).unwrap();
+    let work = create(None, &scratch("env").join("work"), &inherit(), LIMIT).unwrap();
     let env = work.child_env();
     let keys: Vec<_> = env
         .iter()
@@ -231,7 +378,6 @@ fn failing_provider_create_is_an_environment_failure() {
         create: argv(&[probe.as_os_str(), "exit".as_ref(), "3".as_ref()]),
         remove: argv(&[probe.as_os_str(), "scratch-refuse".as_ref()]),
     };
-    let failure =
-        WorkDir::create(Some(&provider), &scratch("unused"), &inherit(), LIMIT).unwrap_err();
+    let failure = create(Some(&provider), &scratch("unused"), &inherit(), LIMIT).unwrap_err();
     assert_eq!(failure.code, ExitCode::Environment);
 }

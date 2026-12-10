@@ -68,7 +68,7 @@ pub enum Verdict {
     Pending,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum CleanupStatus {
     Removed,
@@ -77,7 +77,7 @@ pub enum CleanupStatus {
     None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Cleanup {
     pub work_dir: Option<String>,
     pub status: CleanupStatus,

@@ -6,12 +6,14 @@ use std::path::{Path, PathBuf};
 use common::{probe_exe, scratch};
 use dokimasia::config::{self, EnvSection};
 use dokimasia::doctor::{self, Probe, SystemProbe, UserSource};
+use dokimasia::runner::Cancel;
 use dokimasia::state::{LogKind, RunFiles};
 
 fn system_probe(dir: &Path, env: &EnvSection) -> SystemProbe {
     SystemProbe {
         logs: RunFiles::new(&dir.join("runs"), "run"),
         env: doctor::env_policy(env),
+        cancel: Cancel::new(),
     }
 }
 

@@ -187,6 +187,9 @@ pub struct RunState {
     pub started_unix_s: u64,
     pub project: Project,
     pub work_dir: Option<String>,
+    /// How the work directory was finalized, recorded even when the run ends without a verdict.
+    #[serde(default)]
+    pub cleanup: Option<Cleanup>,
 }
 
 impl RunState {
@@ -209,6 +212,7 @@ impl RunState {
                 .unwrap_or(0),
             project,
             work_dir: None,
+            cleanup: None,
         }
     }
 }
@@ -277,7 +281,7 @@ pub fn reconcile(files: &RunFiles) -> Result<Reconciled, Failure> {
         verdict: Verdict::Error,
         reason: Some(PROCESS_DISAPPEARED.to_string()),
         result: serde_json::Value::Null,
-        cleanup: Cleanup {
+        cleanup: state.cleanup.unwrap_or_else(|| Cleanup {
             status: if state.work_dir.is_some() {
                 CleanupStatus::Left
             } else {
@@ -289,7 +293,7 @@ pub fn reconcile(files: &RunFiles) -> Result<Reconciled, Failure> {
                 .map(|_| "cleanup not attested: the process disappeared".to_string()),
             work_dir: state.work_dir,
             operator_command: None,
-        },
+        }),
         warnings: vec![],
     };
     write_verdict(files, &envelope)
