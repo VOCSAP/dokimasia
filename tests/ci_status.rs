@@ -488,6 +488,7 @@ fn green_branch_run_still_exits_6_once_the_wait_grace_is_over() {
             "2030-01-01T14:00:00Z"
         )])),
     ]);
+    let started = Instant::now();
     let ran = bench.run(
         &["ci", "status", "--wait"],
         true,
@@ -497,12 +498,11 @@ fn green_branch_run_still_exits_6_once_the_wait_grace_is_over() {
         ],
     );
     assert_eq!(ran.code, 6, "{}", ran.envelope);
-    let polls = bench
-        .calls()
-        .iter()
-        .filter(|c| c.contains("--commit"))
-        .count();
-    assert!(polls >= 2, "the grace was not waited: {:?}", bench.calls());
+    assert!(
+        started.elapsed() >= Duration::from_millis(1500),
+        "the grace was not waited: {:?}",
+        started.elapsed()
+    );
 }
 
 #[test]
@@ -753,6 +753,50 @@ fn unreadable_current_log_invents_no_fixed_test() {
         ran.envelope
     );
     assert!(ran.warned("delta"), "{}", ran.envelope);
+}
+
+#[test]
+fn only_a_successful_current_run_fixes_the_previous_failures() {
+    for conclusion in ["success", "skipped", "neutral"] {
+        let bench = Bench::new(&format!("ci-delta-{conclusion}"), CONFIG);
+        let base = bench.head();
+        let head = bench.commit("second");
+        let current = run(20, &head, "completed", conclusion, "2030-01-01T15:00:00Z");
+        let earlier = run(10, &base, "completed", "failure", "2030-01-01T14:00:00Z");
+        bench.script(vec![
+            auth_ok(),
+            head_runs(&head, vec![ok(json!([current]).to_string())]),
+            branch_runs(json!([current, earlier])),
+            jobs("10", failing_jobs()),
+            log(
+                "10",
+                fail_log(
+                    "build (windows-latest)",
+                    "Bun tests",
+                    &["b > two", "c > three"],
+                ),
+            ),
+        ]);
+        let ran = bench.run(&["ci", "status"], true, &[]);
+        assert_eq!(ran.code, 0, "{conclusion}: {}", ran.envelope);
+        let w = workflow(&ran.envelope);
+        assert_eq!(w["previous"]["id"], 10, "{conclusion}: {w}");
+        if conclusion == "success" {
+            assert_eq!(
+                strings(&w["delta"]["fixed"]),
+                ["b > two", "c > three"],
+                "{w}"
+            );
+            assert!(!ran.warned("no delta"), "{}", ran.envelope);
+        } else {
+            empty_delta(w);
+            assert!(
+                ran.warned("no delta against run 10"),
+                "{conclusion}: {}",
+                ran.envelope
+            );
+        }
+    }
 }
 
 #[test]

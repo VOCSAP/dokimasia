@@ -501,7 +501,7 @@ fn workflow(
         out.failing = details.failing;
         out.passing_jobs = details.passing_jobs;
         details.tests
-    } else if run.completed() {
+    } else if run.completed() && run.conclusion.as_deref() == Some("success") {
         Some(BTreeSet::new())
     } else {
         None
