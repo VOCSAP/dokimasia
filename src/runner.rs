@@ -1,6 +1,6 @@
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
-use std::io::{Read, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -98,7 +98,8 @@ pub struct Spec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Output {
     Discard,
-    /// Combined stdout and stderr in one file, truncated at `LOG_LIMIT`.
+    /// Combined stdout and stderr in one new file, truncated at `LOG_LIMIT`. Any entry already
+    /// at the path, a link included, fails the run with `SpawnFailed`.
     Log(PathBuf),
     /// stdout and stderr kept apart in memory, each truncated at `limit` bytes.
     Capture {
@@ -383,10 +384,16 @@ pub fn run(spec: &Spec, cancel: &Cancel) -> Run {
         .stdin(Stdio::null());
     let (out_sink, err_sink) = match &spec.output {
         Output::Discard => (None, None),
-        Output::Log(path) => match File::create(path) {
+        Output::Log(path) => match OpenOptions::new().write(true).create_new(true).open(path) {
             Ok(file) => {
                 let log = Sink::new(Target::File(file), LOG_LIMIT);
                 (Some(Arc::clone(&log)), Some(log))
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                return failed(format!(
+                    "log {} already exists: refused, it may be a link to another file",
+                    path.display()
+                ));
             }
             Err(e) => return failed(format!("cannot create log {}: {e}", path.display())),
         },

@@ -145,12 +145,12 @@ fn main() {
             fs::create_dir_all(&dir).expect("scratch dir");
             println!("{}", dir.display());
         }
-        "scratch-create-unless-path" => {
-            if env::var_os("PATH").is_some() {
-                eprintln!("PATH leaked into the provider");
+        "scratch-create-unless-env" => {
+            if env::var_os(&rest[0]).is_some() {
+                eprintln!("{} leaked into the provider", rest[0]);
                 std::process::exit(9);
             }
-            let dir = Path::new(&rest[0]).join(unique("scratch"));
+            let dir = Path::new(&rest[1]).join(unique("scratch"));
             fs::create_dir_all(&dir).expect("scratch dir");
             println!("{}", dir.display());
         }

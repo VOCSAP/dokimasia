@@ -463,6 +463,24 @@ fn git_and_dokimasia_variables_never_reach_a_probe() {
 }
 
 #[test]
+fn a_relative_state_home_is_refused_before_anything_is_written() {
+    let bench = Bench::new("relative-home", ".", CONFIG);
+    let output = Command::new(env!("CARGO_BIN_EXE_dokimasia"))
+        .args(["lot", "freeze", "a", "a.txt"])
+        .current_dir(&bench.project)
+        .env("DOKIMASIA_HOME", "relative-home")
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!bench.project.join("relative-home").exists());
+}
+
+#[test]
 fn doctor_reports_invalid_configs_and_keeps_checking() {
     let bench = Bench::new("doctor-invalid", ".", "schema = 1\nbogus = 1\n");
     fs::write(

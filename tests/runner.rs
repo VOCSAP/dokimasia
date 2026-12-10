@@ -273,6 +273,26 @@ fn relative_program_path_resolves_against_the_spec_cwd() {
 }
 
 #[test]
+fn a_log_path_that_already_exists_is_refused_and_its_target_kept() {
+    let dir = scratch("log-link");
+    let target = dir.join("outside.txt");
+    fs::write(&target, b"original bytes").unwrap();
+    fs::create_dir(dir.join("logs")).unwrap();
+    let log = dir.join("logs").join("step-ok-444bcb.log");
+    fs::hard_link(&target, &log).unwrap();
+    let result = run(
+        &probe_spec(&["both-streams"], &dir, Some(log)),
+        &Cancel::new(),
+    );
+    assert!(
+        matches!(&result.outcome, Outcome::SpawnFailed { reason } if reason.contains("already exists")),
+        "{:?}",
+        result.outcome
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"original bytes");
+}
+
+#[test]
 fn capture_keeps_stdout_and_stderr_apart() {
     let dir = scratch("capture");
     let mut spec = probe_spec(&["both-streams"], &dir, None);

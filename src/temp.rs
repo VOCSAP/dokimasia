@@ -44,14 +44,14 @@ struct Provider {
 }
 
 impl WorkDir {
-    /// Provider commands run through the shared runner under `env`, each bounded by `timeout`.
-    /// The folder is set in `state.work_dir` and the state written before this returns.
-    /// A folder under `refuse_under` is refused before anything is written: a provider folder
-    /// there is left to its owner, neither used nor removed.
+    /// Provider commands run through the shared runner, each bounded by `timeout`, under the
+    /// inherited environment minus the reserved keys: the project's `[env]` never reaches the
+    /// machine's provider. The folder is set in `state.work_dir` and the state written before
+    /// this returns. A folder under `refuse_under` is refused before anything is written: a
+    /// provider folder there is left to its owner, neither used nor removed.
     pub fn create(
         provider: Option<&ScratchProvider>,
         fallback_root: &Path,
-        env: &EnvPolicy,
         timeout: Duration,
         refuse_under: Option<&Path>,
         run: &RunFiles,
@@ -61,7 +61,10 @@ impl WorkDir {
             Some(commands) => {
                 let provider = Provider {
                     commands: commands.clone(),
-                    env: env.clone(),
+                    env: EnvPolicy {
+                        inherit: true,
+                        ..EnvPolicy::default()
+                    },
                     timeout,
                 };
                 let path = provider_create(&provider)?;
@@ -78,7 +81,8 @@ impl WorkDir {
 
     /// An existing directory given by the caller; every finalization reports it `kept`. Its
     /// `repo`, `tmp` or `logs`, when present, must not be a link or junction: the run would
-    /// write through it.
+    /// write through it. A non-empty `logs` is refused too, since its entries could stand at
+    /// the predictable names of this run's logs.
     pub fn adopt(
         path: &Path,
         refuse_under: Option<&Path>,
@@ -100,6 +104,13 @@ impl WorkDir {
                     format!("{}: a link or junction, refused", entry.display()),
                 ));
             }
+        }
+        let logs = path.join("logs");
+        if fs::read_dir(&logs).is_ok_and(|mut entries| entries.next().is_some()) {
+            return Err(Failure::new(
+                ExitCode::Usage,
+                format!("{}: not empty, refused", logs.display()),
+            ));
         }
         WorkDir::start(path.to_path_buf(), Origin::Caller, run, state)
     }

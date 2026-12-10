@@ -18,10 +18,18 @@ pub const HOME_ENV: &str = "DOKIMASIA_HOME";
 
 pub const PROCESS_DISAPPEARED: &str = "process-disappeared";
 
-/// `DOKIMASIA_HOME`, else the platform local data directory joined with `dokimasia`.
+/// `DOKIMASIA_HOME`, else the platform local data directory joined with `dokimasia`. A
+/// relative `DOKIMASIA_HOME` is a usage error: it would resolve against the cwd, the source.
 pub fn home() -> Result<PathBuf, Failure> {
     if let Some(home) = env::var_os(HOME_ENV).filter(|value| !value.is_empty()) {
-        return Ok(PathBuf::from(home));
+        let home = PathBuf::from(home);
+        if !home.is_absolute() {
+            return Err(Failure::new(
+                ExitCode::Usage,
+                format!("{HOME_ENV}={}: must be an absolute path", home.display()),
+            ));
+        }
+        return Ok(home);
     }
     #[cfg(windows)]
     let base = env::var_os("LOCALAPPDATA").map(PathBuf::from);
