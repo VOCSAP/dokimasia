@@ -145,9 +145,10 @@ Files
   user       $DOKIMASIA_HOME/config.toml: machine-local [scratch] create/remove
   state      $DOKIMASIA_HOME, else the local data dir; flat files only
   lots       lots/<project-id>.<name>.json
-  results    lot, doctor and ci write their envelope only where --json points;
+  results    lot and doctor write their envelope only where --json points;
              a failed command still writes it, with verdict error and reason
-  runs       gate writes runs/<run_id>.verdict.json, .summary.txt, then .done
+  runs       gate writes runs/<run_id>.verdict.json, .summary.txt, then .done;
+             ci status writes runs/<run_id>.verdict.json; its path ends the output
 
 Rules
   --from-diff reads git status and ls-files; it never diffs the worktree.
@@ -175,13 +176,14 @@ pub fn run(cli: Cli) -> Result<ExitCode, Failure> {
     }
     let failure_json = cli.json.clone();
     let kind = kind(&cli.command);
+    let run_id = state::new_run_id(kind, started.0);
     let mut project = None;
     Cancel::on_console_interrupt()
         .map_err(|e| Failure::new(ExitCode::Environment, e))
-        .and_then(|cancel| execute(cli, started, &mut project, &cancel))
+        .and_then(|cancel| execute(cli, started, &run_id, &mut project, &cancel))
         .inspect_err(|failure| {
             if let Some(path) = &failure_json {
-                write_failure(path, kind, project.clone(), started, failure);
+                write_failure(path, kind, &run_id, project.clone(), started, failure);
             }
         })
 }
@@ -191,6 +193,7 @@ pub fn run(cli: Cli) -> Result<ExitCode, Failure> {
 fn execute(
     cli: Cli,
     started: (SystemTime, Instant),
+    run_id: &str,
     project: &mut Option<Project>,
     cancel: &Cancel,
 ) -> Result<ExitCode, Failure> {
@@ -271,6 +274,7 @@ fn execute(
                 opened.ok().flatten().map(|o| o.project),
                 started,
                 outcome,
+                None,
             )
         }
         Command::Gate(args) => {
@@ -294,49 +298,37 @@ fn execute(
         }
         Command::Ci(CiCommand::Status { sha, wait, timeout }) => {
             let opened = open_project(&cwd, project)?;
-            let section = opened.config.ci.as_ref().ok_or_else(|| {
-                Failure::new(
-                    ExitCode::Usage,
-                    format!("ci status: no [ci] section in {}", config::FILE_NAME),
-                )
-            })?;
-            let source = Source::open(&opened.root)?;
-            let head = source.rev_parse(sha.as_deref().unwrap_or("HEAD"))?;
-            let query = ci::Query {
-                head: head.clone(),
-                branch: source.branch()?,
-                workflows: section.workflows.clone(),
-                ignore: section.ignore.clone(),
+            let files = state::RunFiles::new(&state::runs_dir(&state::home()?), run_id);
+            // A Ctrl-C can end a gh child before the flag is read: the run is interrupted
+            // whatever that child's exit said.
+            let outcome = match ci_status(&opened, sha.as_deref(), wait, timeout, cancel) {
+                _ if cancel.is_cancelled() => {
+                    Err(Failure::new(ExitCode::Interrupted, "interrupted"))
+                }
+                outcome => outcome,
             };
-            let gh = ci::SystemGh {
-                cwd: opened.root.clone(),
-                env: doctor::env_policy(&opened.config.env),
-                cancel: cancel.clone(),
-            };
-            let behind = |run_sha: &str| source.count_commits(run_sha, &head).ok();
-            let wait = if wait {
-                Some(ci::Wait {
-                    timeout: Duration::from_secs(timeout.saturating_mul(60)),
-                    interval: ci_poll()?,
-                })
-            } else {
-                None
-            };
-            let report = ci::status(&query, &gh, &behind, wait.as_ref(), cancel)?;
-            let outcome = Outcome {
-                lines: ci::summary(&report),
-                code: report.code,
-                warnings: report.warnings,
-                result: report.result,
-            };
-            finish(
-                cli.json.as_deref(),
-                "ci",
-                state::new_run_id("ci", started.0),
-                Some(opened.project),
-                started,
-                outcome,
-            )
+            match outcome {
+                Ok(outcome) => finish(
+                    cli.json.as_deref(),
+                    "ci",
+                    run_id.to_string(),
+                    Some(opened.project),
+                    started,
+                    outcome,
+                    Some(&files),
+                ),
+                Err(failure) => {
+                    let envelope =
+                        failure_envelope("ci", run_id, Some(opened.project), started, &failure);
+                    match state::write_verdict(&files, &envelope) {
+                        Ok(()) => println!("verdict {}", files.verdict().display()),
+                        Err(e) => {
+                            eprintln!("dokimasia: cannot write {}: {e}", files.verdict().display())
+                        }
+                    }
+                    Err(failure)
+                }
+            }
         }
         Command::Lot(command) => {
             let opened = open_project(&cwd, project)?;
@@ -364,6 +356,7 @@ fn execute(
                         Some(opened.project),
                         started,
                         outcome,
+                        None,
                     )
                 }
                 LotCommand::Check { name } => {
@@ -382,6 +375,7 @@ fn execute(
                         Some(opened.project),
                         started,
                         outcome,
+                        None,
                     )
                 }
             }
@@ -439,6 +433,50 @@ fn gate_request(args: GateArgs) -> Result<gate::Request, Failure> {
     })
 }
 
+fn ci_status(
+    opened: &Opened,
+    sha: Option<&str>,
+    wait: bool,
+    timeout: u64,
+    cancel: &Cancel,
+) -> Result<Outcome<ci::CiResult>, Failure> {
+    let section = opened.config.ci.as_ref().ok_or_else(|| {
+        Failure::new(
+            ExitCode::Usage,
+            format!("ci status: no [ci] section in {}", config::FILE_NAME),
+        )
+    })?;
+    let source = Source::open(&opened.root)?;
+    let head = source.rev_parse(sha.unwrap_or("HEAD"))?;
+    let query = ci::Query {
+        head: head.clone(),
+        branch: source.branch()?,
+        workflows: section.workflows.clone(),
+        ignore: section.ignore.clone(),
+    };
+    let gh = ci::SystemGh {
+        cwd: opened.root.clone(),
+        env: doctor::env_policy(&opened.config.env),
+        cancel: cancel.clone(),
+    };
+    let behind = |run_sha: &str| source.count_commits(run_sha, &head).ok();
+    let wait = if wait {
+        Some(ci::Wait {
+            timeout: Duration::from_secs(timeout.saturating_mul(60)),
+            interval: ci_poll()?,
+        })
+    } else {
+        None
+    };
+    let report = ci::status(&query, &gh, &behind, wait.as_ref(), cancel)?;
+    Ok(Outcome {
+        lines: ci::summary(&report),
+        code: report.code,
+        warnings: report.warnings,
+        result: report.result,
+    })
+}
+
 fn ci_poll() -> Result<Duration, Failure> {
     let Some(value) = std::env::var_os(CI_POLL_ENV) else {
         return Ok(CI_POLL);
@@ -489,21 +527,42 @@ fn finish<R: Serialize>(
     project: Option<Project>,
     started: (SystemTime, Instant),
     outcome: Outcome<R>,
+    verdict: Option<&state::RunFiles>,
 ) -> Result<ExitCode, Failure> {
-    for line in contract::cap_summary(outcome.lines) {
+    let mut envelope = envelope(
+        kind,
+        run_id,
+        project,
+        started,
+        outcome.code,
+        None,
+        outcome.result,
+    );
+    envelope.warnings = outcome.warnings;
+    let lines = match verdict {
+        Some(files) => {
+            state::write_verdict(files, &envelope).map_err(|e| {
+                Failure::new(
+                    ExitCode::Environment,
+                    format!("{}: {e}", files.verdict().display()),
+                )
+            })?;
+            let last = format!(
+                "exit {}   verdict {}",
+                outcome.code.code(),
+                files.verdict().display()
+            );
+            // Placed first so that the cap keeps it, then moved to the end.
+            let mut lines = contract::cap_summary([vec![last], outcome.lines].concat());
+            lines.rotate_left(1);
+            lines
+        }
+        None => contract::cap_summary(outcome.lines),
+    };
+    for line in lines {
         println!("{line}");
     }
     if let Some(path) = json {
-        let mut envelope = envelope(
-            kind,
-            run_id,
-            project,
-            started,
-            outcome.code,
-            None,
-            outcome.result,
-        );
-        envelope.warnings = outcome.warnings;
         contract::write_json_atomic(path, &envelope)
             .map_err(|e| Failure::new(ExitCode::Environment, format!("{}: {e}", path.display())))?;
     }
@@ -514,22 +573,33 @@ fn finish<R: Serialize>(
 fn write_failure(
     path: &Path,
     kind: &str,
+    run_id: &str,
     project: Option<Project>,
     started: (SystemTime, Instant),
     failure: &Failure,
 ) {
-    let envelope = envelope(
+    let envelope = failure_envelope(kind, run_id, project, started, failure);
+    if let Err(e) = contract::write_json_atomic(path, &envelope) {
+        eprintln!("dokimasia: cannot write {}: {e}", path.display());
+    }
+}
+
+fn failure_envelope(
+    kind: &str,
+    run_id: &str,
+    project: Option<Project>,
+    started: (SystemTime, Instant),
+    failure: &Failure,
+) -> Envelope<serde_json::Value> {
+    envelope(
         kind,
-        state::new_run_id(kind, started.0),
+        run_id.to_string(),
         project,
         started,
         failure.code,
         Some(failure.reason.clone()),
         serde_json::Value::Null,
-    );
-    if let Err(e) = contract::write_json_atomic(path, &envelope) {
-        eprintln!("dokimasia: cannot write {}: {e}", path.display());
-    }
+    )
 }
 
 fn envelope<R>(

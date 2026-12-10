@@ -1,0 +1,16 @@
+build (ubuntu-latest)	UNKNOWN STEP	﻿2026-12-10T19:37:56.1312276Z Current runner version: '2.338.2'
+build (ubuntu-latest)	UNKNOWN STEP	2026-12-10T19:37:56.1367872Z ##[group]Runner Image Provisioner
+build (ubuntu-latest)	UNKNOWN STEP	2026-12-10T19:37:57.8679841Z hint: 	git config --global init.defaultBranch <name>
+build (ubuntu-latest)	UNKNOWN STEP	2026-12-10T19:38:05.8691772Z (pass) suite alpha > keeps its order [1.00ms]
+build (ubuntu-latest)	UNKNOWN STEP	2026-12-10T19:38:05.9522456Z 	    at <anonymous> (/path/to/project/tests/alpha.test.ts:542:17)
+build (ubuntu-latest)	UNKNOWN STEP	2026-12-10T19:43:39.2397379Z ##[error]1796931759686 load
+build (ubuntu-latest)	UNKNOWN STEP	2026-12-10T19:43:39.2397379Z (fail) suite beta > (unnamed) [60086.36ms]
+build (ubuntu-latest)	UNKNOWN STEP	2026-12-10T19:59:00.7223429Z ##[error]Expected: < 8388608
+build (ubuntu-latest)	UNKNOWN STEP	2026-12-10T19:59:00.7223429Z (fail) an oversized answer is cut and read as empty [223.00ms]
+build (ubuntu-latest)	UNKNOWN STEP	2026-12-10T19:59:32.4585358Z (fail) suite beta > (unnamed) [60086.36ms]
+build (ubuntu-latest)	UNKNOWN STEP	2026-12-10T19:59:32.4586785Z (fail) an oversized answer is cut and read as empty [223.00ms]
+build (ubuntu-latest)	UNKNOWN STEP	2026-12-10T19:59:32.5048107Z ##[error]Process completed with exit code 1.
+build (windows-latest)	Bun tests (integration)	﻿2026-12-10T19:45:29.7755841Z shell: C:\Program Files\Git\bin\bash.EXE --noprofile --norc -e -o pipefail {0}
+build (windows-latest)	Bun tests (integration)	2026-12-10T19:45:29.8667713Z (pass) config gate > an unreadable file is just off [0.08ms]
+build (windows-latest)	Bun tests (integration)	2026-12-10T20:10:37.2717342Z (pass) a receipt belongs to its replica [25.75ms]
+build (windows-latest)	Bun tests (integration)	2026-12-10T20:10:37.3308222Z ##[error]The action 'Bun tests (integration)' has timed out after 25 minutes.

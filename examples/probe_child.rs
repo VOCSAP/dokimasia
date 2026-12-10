@@ -95,8 +95,12 @@ fn console_events(flag: &str, pidfile: &Path, count: usize, events: &str, comman
 
 /// Answers from `$FAKE_GH_DIR/script.json`: `[{"args": [...], "responses": [{"exit",
 /// "stdout", "stderr"}]}]`, where `"*"` matches any one argument. The n-th matching call gets
-/// the n-th response, the last one repeating. Every call is appended to `calls.log`.
+/// the n-th response, the last one repeating. Every call is appended to `calls.log`, and its
+/// pid to `$FAKE_GH_PIDFILE` when set.
 fn fake_gh(args: &[String]) {
+    if let Some(pidfile) = env::var_os("FAKE_GH_PIDFILE") {
+        record(Path::new(&pidfile));
+    }
     let dir = PathBuf::from(env::var_os("FAKE_GH_DIR").expect("FAKE_GH_DIR"));
     let mut log = OpenOptions::new()
         .create(true)

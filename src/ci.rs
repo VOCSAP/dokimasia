@@ -113,9 +113,6 @@ pub struct SystemGh {
 
 impl Gh for SystemGh {
     fn call(&self, args: &[&str]) -> Result<Vec<u8>, Failure> {
-        // gh runs git: a `GIT_DIR` inherited from a calling hook would point it elsewhere.
-        let mut env = self.env.clone();
-        env.purge_prefixes.push("GIT_".to_string());
         let argv = std::iter::once("gh")
             .chain(args.iter().copied())
             .map(OsString::from)
@@ -123,7 +120,7 @@ impl Gh for SystemGh {
         let spec = Spec {
             argv,
             cwd: self.cwd.clone(),
-            env,
+            env: self.env.clone(),
             timeout: Some(GH_TIMEOUT),
             output: Output::Capture {
                 limit: GH_OUTPUT_LIMIT,
@@ -487,6 +484,7 @@ fn workflow(
             }
         }
         if let Some(lines) = failed_tests(gh, run.database_id, &out.name, warnings)? {
+            let listed = out.failing.len();
             let mut kept = 0;
             for (job, step, test) in &lines {
                 current.insert(test.clone());
@@ -494,12 +492,18 @@ fn workflow(
                     continue;
                 }
                 kept += 1;
+                // gh labels a step `UNKNOWN STEP` when it cannot match the log to a step; the
+                // line then belongs to the job's failed step only if the job has a single one.
+                let of_job: Vec<usize> = (0..listed)
+                    .filter(|&i| out.failing[i].job == *job)
+                    .collect();
                 let index = match out
                     .failing
                     .iter()
                     .position(|f| f.job == *job && f.step == *step)
                 {
                     Some(i) => i,
+                    None if of_job.len() == 1 => of_job[0],
                     None => {
                         out.failing.push(Failing {
                             job: job.clone(),
@@ -717,7 +721,6 @@ pub fn summary(report: &Report) -> Vec<String> {
     for warning in &report.warnings {
         lines.push(format!(" warning: {warning}"));
     }
-    lines.push(format!("exit {}", report.code.code()));
     lines
 }
 

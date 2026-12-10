@@ -1,6 +1,7 @@
 mod common;
 
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -95,12 +96,10 @@ impl Bench {
             .collect()
     }
 
-    /// With `with_gh` false, PATH keeps only the directories that hold no `gh` at all.
-    fn run(&self, args: &[&str], with_gh: bool, extra: &[(&str, &str)]) -> Ran {
-        let json = self.home.join("envelope.json");
-        fs::write(&json, "{\"stale\": true}").unwrap();
+    /// The fake gh first; with `with_gh` false, only the directories that hold no `gh` at all.
+    fn path(&self, with_gh: bool) -> OsString {
         let inherited: Vec<PathBuf> = env::split_paths(&env::var_os("PATH").unwrap()).collect();
-        let path = if with_gh {
+        if with_gh {
             env::join_paths(std::iter::once(self.bin.clone()).chain(inherited)).unwrap()
         } else {
             env::join_paths(inherited.into_iter().filter(|dir| {
@@ -109,7 +108,12 @@ impl Bench {
                     .all(|name| !dir.join(name).is_file())
             }))
             .unwrap()
-        };
+        }
+    }
+
+    fn run(&self, args: &[&str], with_gh: bool, extra: &[(&str, &str)]) -> Ran {
+        let json = self.home.join("envelope.json");
+        fs::write(&json, "{\"stale\": true}").unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_dokimasia"))
             .arg("--json")
             .arg(&json)
@@ -117,7 +121,7 @@ impl Bench {
             .current_dir(&self.repo)
             .env("DOKIMASIA_HOME", &self.home)
             .env("FAKE_GH_DIR", &self.gh)
-            .env("PATH", path)
+            .env("PATH", self.path(with_gh))
             .envs(extra.iter().copied())
             .output()
             .unwrap();
@@ -126,6 +130,17 @@ impl Bench {
             envelope: serde_json::from_slice(&fs::read(&json).unwrap()).unwrap(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         }
+    }
+}
+
+impl Ran {
+    /// The verdict file named by the `verdict <path>` that ends the output, read back.
+    fn verdict(&self) -> Value {
+        let last = self.stdout.lines().last().unwrap_or("");
+        let (_, path) = last
+            .split_once("verdict ")
+            .unwrap_or_else(|| panic!("no verdict line: {}", self.stdout));
+        serde_json::from_slice(&fs::read(path.trim()).unwrap()).unwrap()
     }
 }
 
@@ -370,7 +385,9 @@ fn red_run_lists_failing_steps_and_at_most_twenty_tests() {
     );
     let lines: Vec<&str> = ran.stdout.lines().collect();
     assert_eq!(lines.len(), 20, "{}", ran.stdout);
-    assert!(lines[19].starts_with("... "), "{}", ran.stdout);
+    assert!(lines[18].starts_with("... "), "{}", ran.stdout);
+    assert!(lines[19].starts_with("exit 1   verdict "), "{}", ran.stdout);
+    assert_eq!(ran.verdict()["result"], ran.envelope["result"]);
 }
 
 #[test]
@@ -506,6 +523,43 @@ fn unauthenticated_gh_exits_3() {
         "{}",
         ran.envelope
     );
+    let verdict = ran.verdict();
+    assert_eq!(verdict["exit_code"], 3, "{verdict}");
+    assert_eq!(verdict["reason"], ran.envelope["reason"]);
+    assert_eq!(verdict["run_id"], ran.envelope["run_id"]);
+}
+
+#[test]
+fn verdict_file_under_runs_matches_the_json_envelope() {
+    let bench = Bench::new("ci-verdict", CONFIG);
+    let head = git(&bench.repo, &["rev-parse", "HEAD"]);
+    let green = json!([run(
+        7,
+        &head,
+        "completed",
+        "success",
+        "2026-12-10T15:00:00Z"
+    )]);
+    bench.script(vec![
+        auth_ok(),
+        head_runs(&head, vec![ok(green.to_string())]),
+        branch_runs(green),
+    ]);
+    let ran = bench.run(&["ci", "status"], true, &[]);
+    assert_eq!(ran.code, 0, "{}", ran.envelope);
+    let run_id = ran.envelope["run_id"].as_str().unwrap();
+    let path = bench
+        .home
+        .join("runs")
+        .join(format!("{run_id}.verdict.json"));
+    assert_eq!(
+        ran.stdout.lines().last().unwrap(),
+        format!("exit 0   verdict {}", path.display())
+    );
+    let verdict: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(verdict["schema"], "dokimasia.ci/1");
+    assert_eq!(verdict["run_id"], run_id);
+    assert_eq!(verdict["result"], ran.envelope["result"]);
 }
 
 #[test]
@@ -596,4 +650,126 @@ fn poll_interval_that_is_not_a_positive_number_is_a_usage_error() {
         );
     }
     assert!(bench.calls().is_empty(), "{:?}", bench.calls());
+}
+
+/// A reduced capture of real gh output: the log-failed steps of one job carry gh's
+/// `UNKNOWN STEP` label, each job log opens with a BOM, a line can hold a fourth tab, bun
+/// repeats its failures, and the other job's step timed out with no `(fail)` line.
+#[test]
+fn real_gh_capture_attributes_fail_lines_to_the_single_failed_step() {
+    let bench = Bench::new("ci-real-capture", CONFIG);
+    let base = git(&bench.repo, &["rev-parse", "HEAD"]);
+    let head = bench.commit("second");
+    let runs: Vec<Value> = serde_json::from_str(
+        &include_str!("fixtures/gh/runs.json")
+            .replace("{HEAD}", &head)
+            .replace("{BASE}", &base),
+    )
+    .unwrap();
+    let log_text = include_str!("fixtures/gh/log-failed.txt").to_string();
+    bench.script(vec![
+        auth_ok(),
+        head_runs(&head, vec![ok(json!([runs[0]]).to_string())]),
+        branch_runs(json!(runs)),
+        entry(
+            &["run", "view", "48630410721", "--json", "jobs"],
+            vec![ok(include_str!("fixtures/gh/jobs.json"))],
+        ),
+        log("48630410721", log_text.clone()),
+        log("48604967300", log_text),
+    ]);
+    let ran = bench.run(&["ci", "status"], true, &[]);
+    assert_eq!(ran.code, 1, "{}", ran.envelope);
+    let w = workflow(&ran.envelope);
+    assert_eq!(w["run"]["id"], 48630410721u64);
+    assert_eq!(w["run"]["duration_s"], 2018);
+    let failing: Vec<(String, String, Vec<String>)> = w["failing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["job"].as_str().unwrap().to_string(),
+                f["step"].as_str().unwrap().to_string(),
+                strings(&f["tests"]),
+            )
+        })
+        .collect();
+    assert_eq!(
+        failing,
+        [
+            (
+                "build (ubuntu-latest)".to_string(),
+                "Bun tests (integration)".to_string(),
+                vec![
+                    "suite beta > (unnamed)".to_string(),
+                    "an oversized answer is cut and read as empty".to_string(),
+                ],
+            ),
+            (
+                "build (windows-latest)".to_string(),
+                "Bun tests (integration)".to_string(),
+                vec![],
+            ),
+        ]
+    );
+    assert_eq!(w["previous"]["id"], 48604967300u64);
+    assert_eq!(strings(&w["delta"]["still"]).len(), 2);
+    assert!(
+        ran.stdout
+            .contains("tile launcher (windows) pass | build (macos-latest) pass"),
+        "{}",
+        ran.stdout
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn ctrl_c_during_wait_exits_130_with_its_envelope() {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let bench = Bench::new("ci-ctrl-c", CONFIG);
+    let head = git(&bench.repo, &["rev-parse", "HEAD"]);
+    let pending = json!([run(4, &head, "in_progress", "", "2026-12-10T15:00:00Z")]);
+    bench.script(vec![
+        auth_ok(),
+        head_runs(&head, vec![ok(pending.to_string())]),
+        branch_runs(pending),
+    ]);
+    let pidfile = bench.gh.join("gh.pids");
+    let json = bench.home.join("envelope.json");
+    let started = Instant::now();
+    // Its own hidden console: the event reaches the helper and dokimasia, not this test. It
+    // is sent once gh has answered the three calls of the first poll; the next poll is a
+    // minute away, so only the interrupt can end the wait in time.
+    let output = Command::new(probe_exe())
+        .args(["console-events", "clear"])
+        .arg(&pidfile)
+        .args(["3", "c"])
+        .arg(env!("CARGO_BIN_EXE_dokimasia"))
+        .arg("--json")
+        .arg(&json)
+        .args(["ci", "status", "--wait"])
+        .current_dir(&bench.repo)
+        .env("DOKIMASIA_HOME", &bench.home)
+        .env("FAKE_GH_DIR", &bench.gh)
+        .env("FAKE_GH_PIDFILE", &pidfile)
+        .env("PATH", bench.path(true))
+        .env("DOKIMASIA_CI_POLL_MS", "60000")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
+    assert_eq!(
+        lines,
+        ["130"],
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(started.elapsed() < Duration::from_secs(20));
+    let envelope: Value = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
+    assert_eq!(envelope["exit_code"], 130, "{envelope}");
+    assert_eq!(envelope["verdict"], "error");
 }
