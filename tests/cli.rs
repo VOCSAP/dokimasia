@@ -369,29 +369,30 @@ fn doctor_keeps_one_log_per_failed_toolchain() {
     }
 }
 
+/// Runs `dokimasia doctor` whose probe holds a two-process tree, under a helper that sets or
+/// clears the inherited "ignore Ctrl-C" flag (`flag`) and sends the console `events`. Checks
+/// the helper's report lines, a bounded run, no surviving probe process and the envelope code.
 #[cfg(windows)]
-#[test]
-fn ctrl_c_stops_doctor_kills_its_probe_tree_and_exits_130() {
+fn interrupt_doctor(name: &str, flag: &str, events: &str, report: &[&str]) {
     use std::os::windows::process::CommandExt;
     use std::time::{Duration, Instant};
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
     let probe = common::probe_exe();
-    let top = scratch("ctrl-c");
-    let pidfile = top.join("tree.pids");
+    let pidfile = scratch(name).join("tree.pids");
     let config = format!(
         "schema = 1\n[[toolchain]]\nname = \"slow\"\nprobe = [{:?}, \"tree\", {:?}, \"stay\"]\nmatches = \"x\"\n",
         probe.display().to_string(),
         pidfile.display().to_string(),
     );
-    let bench = Bench::new("ctrl-c-doctor", ".", &config);
+    let bench = Bench::new(name, ".", &config);
     let json = bench.home.join("envelope.json");
     let started = Instant::now();
-    // Its own hidden console: the Ctrl-C reaches the helper and dokimasia, not this test.
+    // Its own hidden console: the events reach the helper and dokimasia, not this test.
     let output = Command::new(&probe)
-        .arg("ctrl-c")
+        .args(["console-events", flag])
         .arg(&pidfile)
-        .arg("2")
+        .args(["2", events])
         .arg(env!("CARGO_BIN_EXE_dokimasia"))
         .arg("--json")
         .arg(&json)
@@ -401,8 +402,9 @@ fn ctrl_c_stops_doctor_kills_its_probe_tree_and_exits_130() {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .unwrap();
-    let code = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    assert_eq!(code, "130", "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
+    assert_eq!(lines, report, "{}", String::from_utf8_lossy(&output.stderr));
     assert!(
         started.elapsed() < Duration::from_secs(20),
         "the interrupt did not stop the probe: {:?}",
@@ -413,6 +415,24 @@ fn ctrl_c_stops_doctor_kills_its_probe_tree_and_exits_130() {
     assert_eq!(common::survivors(&pids), Vec::<u32>::new());
     let envelope: Value = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
     assert_eq!(envelope["exit_code"], 130, "{envelope}");
+}
+
+#[cfg(windows)]
+#[test]
+fn ctrl_c_stops_doctor_kills_its_probe_tree_and_exits_130() {
+    interrupt_doctor("ctrl-c-doctor", "clear", "c", &["130"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn an_inherited_ignored_ctrl_c_does_not_interrupt_doctor() {
+    interrupt_doctor("ctrl-c-ignored", "ignore", "c,break", &["alive", "130"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn ctrl_break_interrupts_doctor_even_when_ctrl_c_is_ignored() {
+    interrupt_doctor("ctrl-break-ignored", "ignore", "break", &["130"]);
 }
 
 #[test]

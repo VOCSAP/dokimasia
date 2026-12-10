@@ -144,6 +144,10 @@ impl Cancel {
     /// The flag a console Ctrl-C or Ctrl-Break raises instead of ending the process, so the
     /// command can stop its children and exit 130. Every call returns the same flag. Outside
     /// Windows nothing raises it yet.
+    ///
+    /// A Ctrl-C that the parent made this process ignore stays ignored, as a signal ignored
+    /// at entry stays ignored under `nohup`: a run in the background does not die of a Ctrl-C
+    /// meant for another program. Ctrl-Break is not subject to that flag and always cancels.
     pub fn on_console_interrupt() -> Result<Cancel, String> {
         let cancel = INTERRUPT.get_or_init(Cancel::new).clone();
         interrupt::install()?;
