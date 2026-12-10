@@ -1,5 +1,5 @@
 //! Child process driven by the integration tests: argv echo, process trees, a fake scratch
-//! provider. Not part of the shipped binary.
+//! provider, and a fake `gh` when copied under that name. Not part of the shipped binary.
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -93,8 +93,54 @@ fn console_events(flag: &str, pidfile: &Path, count: usize, events: &str, comman
     let _ = child.wait();
 }
 
+/// Answers from `$FAKE_GH_DIR/script.json`: `[{"args": [...], "responses": [{"exit",
+/// "stdout", "stderr"}]}]`, where `"*"` matches any one argument. The n-th matching call gets
+/// the n-th response, the last one repeating. Every call is appended to `calls.log`.
+fn fake_gh(args: &[String]) {
+    let dir = PathBuf::from(env::var_os("FAKE_GH_DIR").expect("FAKE_GH_DIR"));
+    let mut log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("calls.log"))
+        .expect("calls.log");
+    writeln!(log, "{}", args.join(" ")).expect("calls.log write");
+    let script: Vec<serde_json::Value> =
+        serde_json::from_slice(&fs::read(dir.join("script.json")).expect("script.json"))
+            .expect("script.json parse");
+    for (index, entry) in script.iter().enumerate() {
+        let pattern: Vec<&str> = entry["args"]
+            .as_array()
+            .expect("args")
+            .iter()
+            .map(|a| a.as_str().expect("arg"))
+            .collect();
+        let matches = pattern.len() == args.len()
+            && pattern.iter().zip(args).all(|(p, a)| *p == "*" || p == a);
+        if !matches {
+            continue;
+        }
+        let counter = dir.join(format!("count-{index}"));
+        let count: usize = fs::read_to_string(&counter)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .unwrap_or(0);
+        fs::write(&counter, (count + 1).to_string()).expect("counter");
+        let responses = entry["responses"].as_array().expect("responses");
+        let response = &responses[count.min(responses.len() - 1)];
+        print!("{}", response["stdout"].as_str().unwrap_or(""));
+        eprint!("{}", response["stderr"].as_str().unwrap_or(""));
+        std::process::exit(response["exit"].as_i64().unwrap_or(0) as i32);
+    }
+    eprintln!("fake gh: no fixture for {args:?}");
+    std::process::exit(97);
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    let exe = env::current_exe().expect("exe");
+    if exe.file_stem().is_some_and(|stem| stem == "gh") {
+        return fake_gh(&args);
+    }
     let rest = &args[1..];
     match args[0].as_str() {
         "argv-echo" => {
