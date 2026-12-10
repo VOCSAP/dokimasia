@@ -135,20 +135,38 @@ impl RunFiles {
         self.file("done")
     }
 
-    /// `step` is a free display name; the file uses its `file_id`.
-    pub fn step_log(&self, step: &str) -> PathBuf {
-        self.file(&format!("{}.log", file_id(step)))
+    /// `name` is a free display name; the file uses its `file_id`.
+    pub fn log(&self, kind: LogKind, name: &str) -> PathBuf {
+        self.file(&format!("{}.log", file_id(kind, name)))
     }
 }
 
-/// File-name-safe id of a display name: a `[a-z0-9-]` slug, then 6 hex of the md5 of the
-/// whole name, so names that share a slug still get distinct files.
-pub fn file_id(name: &str) -> String {
-    let mut slug = String::new();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogKind {
+    Toolchain,
+    Install,
+    Step,
+}
+
+impl LogKind {
+    fn prefix(self) -> &'static str {
+        match self {
+            LogKind::Toolchain => "toolchain",
+            LogKind::Install => "install",
+            LogKind::Step => "step",
+        }
+    }
+}
+
+/// File-name-safe id of a display name: the kind, a `[a-z0-9-]` slug, then 6 hex of the md5
+/// of the whole name, so names that share a slug still get distinct files. Distinct names of
+/// one kind can still share an id; `config` refuses that within a run.
+pub fn file_id(kind: LogKind, name: &str) -> String {
+    let mut slug = format!("{}-", kind.prefix());
     for c in name.chars() {
         if c.is_ascii_alphanumeric() {
             slug.push(c.to_ascii_lowercase());
-        } else if !slug.is_empty() && !slug.ends_with('-') {
+        } else if !slug.ends_with('-') {
             slug.push('-');
         }
     }
@@ -388,11 +406,11 @@ mod tests {
         );
         assert_eq!(files.state(), Path::new("/path/to/home/runs/id.state.json"));
         assert_eq!(files.done(), Path::new("/path/to/home/runs/id.done"));
-        let log = files.step_log("tests");
+        let log = files.log(LogKind::Step, "tests");
         assert_eq!(log.parent(), Some(Path::new("/path/to/home/runs")));
         let name = log.file_name().unwrap().to_string_lossy().into_owned();
         assert!(
-            name.starts_with("id.tests-") && name.ends_with(".log"),
+            name.starts_with("id.step-tests-") && name.ends_with(".log"),
             "{name}"
         );
     }
@@ -400,18 +418,31 @@ mod tests {
     #[test]
     fn step_log_names_are_sanitized_and_distinct() {
         let files = RunFiles::new(Path::new("/path/to/home/runs"), "id");
-        let spaced = files.step_log("root deps");
-        let dashed = files.step_log("root-deps");
+        let spaced = files.log(LogKind::Step, "root deps");
+        let dashed = files.log(LogKind::Step, "root-deps");
         assert_ne!(spaced, dashed);
         let name = spaced.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(name.starts_with("id.root-deps-"), "{name}");
-        let escape = files.step_log("..\\..\\x");
+        assert!(name.starts_with("id.step-root-deps-"), "{name}");
+        let escape = files.log(LogKind::Step, "..\\..\\x");
         assert_eq!(escape.parent(), Some(Path::new("/path/to/home/runs")));
         let name = escape.file_name().unwrap().to_string_lossy().into_owned();
         assert!(
             !name.contains(['\\', '/']) && !name.contains(".."),
             "{name}"
         );
+    }
+
+    #[test]
+    fn one_name_in_two_sections_gets_two_log_files() {
+        let files = RunFiles::new(Path::new("/path/to/home/runs"), "id");
+        let logs = [
+            files.log(LogKind::Toolchain, "build"),
+            files.log(LogKind::Install, "build"),
+            files.log(LogKind::Step, "build"),
+        ];
+        assert_ne!(logs[0], logs[1]);
+        assert_ne!(logs[0], logs[2]);
+        assert_ne!(logs[1], logs[2]);
     }
 
     #[test]

@@ -7,6 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{ExitCode, Failure};
+use crate::state::{self, LogKind};
 
 pub const FILE_NAME: &str = "dokimasia.toml";
 pub const SCHEMA_VERSION: u32 = 1;
@@ -282,6 +283,24 @@ fn validate(c: &Config) -> Result<(), Failure> {
     if let Some(g) = &c.gate {
         names("gate.steps", g.steps.iter().map(|s| s.name.as_str()))?;
     }
+    let toolchain = c
+        .toolchain
+        .iter()
+        .map(|t| ("toolchain", LogKind::Toolchain, t.name.as_str()));
+    let workspace = c.workspace.iter().flat_map(|w| &w.install);
+    let steps = c.gate.iter().flat_map(|g| &g.steps);
+    logs(
+        "gate",
+        toolchain
+            .clone()
+            .chain(workspace.map(|i| ("workspace.install", LogKind::Install, i.name.as_str())))
+            .chain(steps.map(|s| ("gate.steps", LogKind::Step, s.name.as_str()))),
+    )?;
+    let mirror = c.mirror.iter().flat_map(|m| &m.install);
+    logs(
+        "mutate",
+        toolchain.chain(mirror.map(|i| ("mirror.install", LogKind::Install, i.name.as_str()))),
+    )?;
     for t in &c.toolchain {
         let key = format!("toolchain {:?}", t.name);
         argv(&key, &t.probe)?;
@@ -351,6 +370,25 @@ fn names<'a>(section: &str, names: impl Iterator<Item = &'a str>) -> Result<(), 
         }
         if !seen.insert(name) {
             return Err(usage(format!("{section} {name:?}: name used twice")));
+        }
+    }
+    Ok(())
+}
+
+/// `logs` lists every named section one run consumes: two distinct names can still derive the
+/// same log file id, and that run would then write both logs to one file.
+fn logs<'a>(
+    run: &str,
+    logs: impl Iterator<Item = (&'a str, LogKind, &'a str)>,
+) -> Result<(), Failure> {
+    let mut seen = std::collections::HashMap::new();
+    for (section, kind, name) in logs {
+        let id = state::file_id(kind, name);
+        if let Some((other_section, other)) = seen.insert(id.clone(), (section, name)) {
+            return Err(usage(format!(
+                "{other_section} {other:?} and {section} {name:?}: same log file id {id} \
+                 in a {run} run, rename one"
+            )));
         }
     }
     Ok(())
@@ -612,6 +650,54 @@ redirect = [{ match = "\\breplay\\.ts\\b", message = "Use the gate." }]
         let twice =
             "[gate]\nsteps = [{ name = \"x\", argv = [\"t\"] }, { name = \"x\", argv = [\"u\"] }]";
         assert!(reason(&with(twice)).contains("twice"));
+    }
+
+    /// Two distinct names with the same slug and the same 24-bit digest, found by varying the
+    /// letter case of one word.
+    fn colliding_names() -> (String, String) {
+        let word = "abcdefghijklmnop";
+        let mut seen = std::collections::HashMap::new();
+        for mask in 0u32..1 << word.len() {
+            let name: String = word
+                .chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if mask >> i & 1 == 1 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let digest = Md5::digest(name.as_bytes());
+            if let Some(other) = seen.insert([digest[0], digest[1], digest[2]], name.clone()) {
+                return (other, name);
+            }
+        }
+        panic!("no two case variants of {word} share a digest prefix")
+    }
+
+    #[test]
+    fn names_whose_log_files_collide_within_one_run_are_refused() {
+        let (a, b) = colliding_names();
+        let steps = format!(
+            "[gate]\nsteps = [{{ name = {a:?}, argv = [\"t\"] }}, {{ name = {b:?}, argv = [\"u\"] }}]"
+        );
+        assert!(reason(&with(&steps)).contains("log file"));
+        let installs = format!(
+            "[mirror]\ninstall = [{{ name = {a:?}, argv = [\"t\"] }}, {{ name = {b:?}, argv = [\"u\"] }}]"
+        );
+        assert!(reason(&with(&installs)).contains("log file"));
+    }
+
+    #[test]
+    fn one_name_in_several_sections_of_a_run_is_accepted() {
+        let text = with(
+            "toolchain = [{ name = \"build\", probe = [\"t\"], matches = \"x\" }]\n\
+             [workspace]\ninstall = [{ name = \"build\", argv = [\"t\"] }]\n\
+             [gate]\nsteps = [{ name = \"build\", argv = [\"t\"] }]",
+        );
+        assert!(parse(text.as_bytes()).is_ok());
     }
 
     #[test]
