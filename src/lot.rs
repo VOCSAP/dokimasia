@@ -313,7 +313,7 @@ pub fn check_summary(r: &LotCheckResult) -> Vec<String> {
 }
 
 fn short(s: &str) -> &str {
-    &s[..s.len().min(8)]
+    &s[..s.len().min(7)]
 }
 
 fn read_file(path: &Path) -> Result<Option<Vec<u8>>, Failure> {
@@ -328,24 +328,51 @@ fn read_file(path: &Path) -> Result<Option<Vec<u8>>, Failure> {
     }
 }
 
-/// Lexical: a deleted file cannot be canonicalized.
+/// The relative path is lexical; containment is also checked on canonical paths, so a
+/// junction or link out of the root is refused.
 fn relative_to_root(root: &Path, file: &Path) -> Result<PathBuf, Failure> {
+    let outside = || {
+        Failure::new(
+            ExitCode::Usage,
+            format!(
+                "{}: outside the project root {}",
+                file.display(),
+                root.display()
+            ),
+        )
+    };
     let normal = normalize(&root.join(file));
-    normal
+    let rel = normal
         .strip_prefix(normalize(root))
         .ok()
         .filter(|rel| !rel.as_os_str().is_empty())
         .map(Path::to_path_buf)
-        .ok_or_else(|| {
-            Failure::new(
-                ExitCode::Usage,
-                format!(
-                    "{}: outside the project root {}",
-                    file.display(),
-                    root.display()
-                ),
-            )
-        })
+        .ok_or_else(outside)?;
+    let canonical_root = root.canonicalize().map_err(|e| io_failure(root, e))?;
+    if canonical_existing(&normal)?.starts_with(&canonical_root) {
+        Ok(rel)
+    } else {
+        Err(outside())
+    }
+}
+
+/// Canonical form of `path`, resolved through its nearest existing ancestor when the
+/// file itself is gone (a deleted file in a lot).
+fn canonical_existing(path: &Path) -> Result<PathBuf, Failure> {
+    let mut existing = path;
+    let mut missing = Vec::new();
+    while fs::symlink_metadata(existing).is_err() {
+        missing.push(existing.file_name().unwrap_or_default());
+        existing = existing.parent().unwrap_or(Path::new(""));
+        if existing.as_os_str().is_empty() {
+            return Ok(path.to_path_buf());
+        }
+    }
+    let mut canonical = existing
+        .canonicalize()
+        .map_err(|e| io_failure(existing, e))?;
+    canonical.extend(missing.into_iter().rev());
+    Ok(canonical)
 }
 
 fn normalize(path: &Path) -> PathBuf {
@@ -454,7 +481,7 @@ mod tests {
         assert_eq!(r.exit_code(), ExitCode::Green);
         assert_eq!(
             check_summary(&r),
-            ["lot lot-a: 2 files, identical (base 6934ec62)"]
+            ["lot lot-a: 2 files, identical (base 6934ec6)"]
         );
     }
 
@@ -492,7 +519,7 @@ mod tests {
         assert_eq!(r.drift[0].kind, DriftKind::Reappeared);
         assert_eq!(
             check_summary(&r)[1],
-            "  reappeared src/gone.ts  absent -> 8f877cc9 5B"
+            "  reappeared src/gone.ts  absent -> 8f877cc 5B"
         );
     }
 

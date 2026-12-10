@@ -157,6 +157,18 @@ impl fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
+/// Most lines a command prints on stdout; the full result goes to `--json`.
+pub const SUMMARY_LINES: usize = 20;
+
+pub fn cap_summary(mut lines: Vec<String>) -> Vec<String> {
+    if lines.len() > SUMMARY_LINES {
+        let more = lines.len() - (SUMMARY_LINES - 1);
+        lines.truncate(SUMMARY_LINES - 1);
+        lines.push(format!("... {more} more (see --json)"));
+    }
+    lines
+}
+
 /// Writes `bytes` to a sibling temporary file, then renames it over `path`, so a reader
 /// never sees a partial file. The temporary file is removed if any step fails.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -192,6 +204,16 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn summary_is_capped_with_a_count_of_the_hidden_lines() {
+        let lines = |n: usize| (0..n).map(|i| i.to_string()).collect::<Vec<_>>();
+        assert_eq!(cap_summary(lines(SUMMARY_LINES)), lines(SUMMARY_LINES));
+        let capped = cap_summary(lines(26));
+        assert_eq!(capped.len(), SUMMARY_LINES);
+        assert_eq!(capped[SUMMARY_LINES - 2], "18");
+        assert_eq!(capped[SUMMARY_LINES - 1], "... 7 more (see --json)");
+    }
+
     use super::*;
     use std::path::PathBuf;
 

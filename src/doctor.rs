@@ -21,11 +21,16 @@ pub struct Check {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Report {
     pub checks: Vec<Check>,
+    /// A config file that does not parse is a usage error, whatever the other checks say.
+    #[serde(skip)]
+    pub invalid_config: bool,
 }
 
 impl Report {
     pub fn exit_code(&self) -> ExitCode {
-        if self.checks.iter().all(|c| c.ok) {
+        if self.invalid_config {
+            ExitCode::Usage
+        } else if self.checks.iter().all(|c| c.ok) {
             ExitCode::Green
         } else {
             ExitCode::Environment
@@ -59,25 +64,36 @@ pub struct Project<'a> {
     pub config: &'a Config,
 }
 
-/// Where the scratch provider comes from.
 pub enum UserSource {
     Loaded(user_config::Loaded),
     /// No user config file at this path.
     Absent(PathBuf),
+    /// The file exists but does not parse; the reason names it.
+    Invalid(String),
     /// The state directory itself could not be resolved.
     Unavailable(String),
 }
 
-/// `project` is `None` when no config was found; that is itself a failed check.
-pub fn run(project: Option<&Project>, user: &UserSource, probe: &dyn Probe) -> Report {
+/// `project` is `Ok(None)` when no config was found, `Err` with a reason naming the file
+/// when it does not parse; both are failed checks.
+pub fn run(
+    project: Result<Option<&Project>, &str>,
+    user: &UserSource,
+    probe: &dyn Probe,
+) -> Report {
     let mut checks = Vec::new();
+    let mut invalid_config = false;
     match project {
-        None => checks.push(check(
+        Err(reason) => {
+            invalid_config = true;
+            checks.push(check("config", false, reason));
+        }
+        Ok(None) => checks.push(check(
             "config",
             false,
             format!("no {} found", config::FILE_NAME),
         )),
-        Some(p) => {
+        Ok(Some(p)) => {
             checks.push(check(
                 "config",
                 true,
@@ -93,8 +109,15 @@ pub fn run(project: Option<&Project>, user: &UserSource, probe: &dyn Probe) -> R
         }
     }
     checks.push(located("gh", "gh", probe));
+    if let UserSource::Invalid(reason) = user {
+        invalid_config = true;
+        checks.push(check("user config", false, reason.as_str()));
+    }
     scratch_provider(user, probe, &mut checks);
-    Report { checks }
+    Report {
+        checks,
+        invalid_config,
+    }
 }
 
 fn scratch_provider(user: &UserSource, probe: &dyn Probe, checks: &mut Vec<Check>) {
@@ -108,6 +131,7 @@ fn scratch_provider(user: &UserSource, probe: &dyn Probe, checks: &mut Vec<Check
             ));
             return;
         }
+        UserSource::Invalid(_) => return,
         UserSource::Absent(path) => (path, None),
         UserSource::Loaded(l) => (
             &l.path,
@@ -258,7 +282,7 @@ mod tests {
 
     #[test]
     fn missing_config_fails_but_still_checks_gh() {
-        let r = run(None, &absent(), &fake(&[], vec![]));
+        let r = run(Ok(None), &absent(), &fake(&[], vec![]));
         assert!(!by_name(&r, "config").ok);
         assert!(by_name(&r, "gh").ok);
         assert_eq!(r.exit_code(), ExitCode::Environment);
@@ -277,12 +301,12 @@ mod tests {
             config: &c,
         };
         let good = run(
-            Some(&project),
+            Ok(Some(&project)),
             &absent(),
             &fake(&[("tool --version", "1.3.13")], vec![]),
         );
         let bad = run(
-            Some(&project),
+            Ok(Some(&project)),
             &absent(),
             &fake(&[("tool --version", "1.4.5")], vec![]),
         );
@@ -307,7 +331,7 @@ mod tests {
         assert!(
             by_name(
                 &run(
-                    Some(&project),
+                    Ok(Some(&project)),
                     &absent(),
                     &fake(&[("node -v", "v24.1.0")], vec![])
                 ),
@@ -318,7 +342,7 @@ mod tests {
         assert!(
             !by_name(
                 &run(
-                    Some(&project),
+                    Ok(Some(&project)),
                     &absent(),
                     &fake(&[("node -v", "v22.0.0")], vec![])
                 ),
@@ -342,20 +366,20 @@ mod tests {
 
     #[test]
     fn scratch_provider_from_the_user_config_is_named_and_its_programs_resolved() {
-        let found = run(None, &user_provider(), &fake(&[], vec![]));
+        let found = run(Ok(None), &user_provider(), &fake(&[], vec![]));
         assert_eq!(
             by_name(&found, "scratch provider").detail,
             "user config /state/config.toml"
         );
         assert!(by_name(&found, "scratch create").ok);
-        let missing = run(None, &user_provider(), &fake(&[], vec!["scratch-tool"]));
+        let missing = run(Ok(None), &user_provider(), &fake(&[], vec!["scratch-tool"]));
         assert!(!by_name(&missing, "scratch create").ok);
         assert!(!by_name(&missing, "scratch remove").ok);
     }
 
     #[test]
     fn no_scratch_provider_is_reported_as_left_work_directories() {
-        let r = run(None, &absent(), &fake(&[], vec![]));
+        let r = run(Ok(None), &absent(), &fake(&[], vec![]));
         let provider = by_name(&r, "scratch provider");
         assert!(provider.ok);
         assert!(
@@ -370,7 +394,7 @@ mod tests {
     #[test]
     fn unresolvable_state_directory_fails_the_provider_check() {
         let r = run(
-            None,
+            Ok(None),
             &UserSource::Unavailable("no home".into()),
             &fake(&[], vec![]),
         );
@@ -384,7 +408,7 @@ mod tests {
             root: Path::new("/path/to/project"),
             config: &c,
         };
-        let r = run(Some(&project), &absent(), &fake(&[], vec![]));
+        let r = run(Ok(Some(&project)), &absent(), &fake(&[], vec![]));
         assert!(!by_name(&r, "version").ok);
         assert_eq!(r.exit_code(), ExitCode::Environment);
     }

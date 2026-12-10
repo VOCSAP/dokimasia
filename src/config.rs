@@ -210,7 +210,6 @@ pub struct Redirect {
     pub message: String,
 }
 
-/// First `dokimasia.toml` found walking up from `start`.
 pub fn discover(start: &Path) -> Result<PathBuf, Failure> {
     start
         .ancestors()
@@ -265,8 +264,14 @@ fn validate(c: &Config) -> Result<(), Failure> {
     if let Some(pin) = &c.pin {
         semver::Version::parse(pin).map_err(|e| usage(format!("pin = {pin:?}: {e}")))?;
     }
+    if c.env.purge_prefixes.iter().any(String::is_empty) {
+        return Err(usage(
+            "env.purge_prefixes: an empty prefix would purge every variable",
+        ));
+    }
     for t in &c.toolchain {
         let key = format!("toolchain {:?}", t.name);
+        file_name(&key, &t.name)?;
         argv(&key, &t.probe)?;
         match (&t.equals_file, &t.matches) {
             (Some(_), None) => {}
@@ -280,11 +285,15 @@ fn validate(c: &Config) -> Result<(), Failure> {
     }
     let installs = c.workspace.iter().flat_map(|w| &w.install);
     for i in installs.chain(c.mirror.iter().flat_map(|m| &m.install)) {
-        argv(&format!("install {:?}", i.name), &i.argv)?;
+        let key = format!("install {:?}", i.name);
+        file_name(&key, &i.name)?;
+        argv(&key, &i.argv)?;
     }
     if let Some(g) = &c.gate {
         for s in &g.steps {
-            argv(&format!("gate step {:?}", s.name), &s.argv)?;
+            let key = format!("gate step {:?}", s.name);
+            file_name(&key, &s.name)?;
+            argv(&key, &s.argv)?;
         }
     }
     if let Some(m) = &c.mutate {
@@ -316,6 +325,19 @@ pub(crate) fn argv(key: &str, argv: &[String]) -> Result<(), Failure> {
     match argv.first() {
         Some(program) if !program.is_empty() => Ok(()),
         _ => Err(usage(format!("{key}: argv must start with a program"))),
+    }
+}
+
+/// Names become parts of state file names.
+fn file_name(key: &str, name: &str) -> Result<(), Failure> {
+    if !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        Ok(())
+    } else {
+        Err(usage(format!("{key}: name must match [A-Za-z0-9_-]+")))
     }
 }
 
@@ -351,6 +373,7 @@ pub fn check_version(c: &Config, tool_version: &str) -> Result<(), Failure> {
 
 /// Stable key of a project in the state directory: `<root dir name>-<8 hex of its path>`.
 pub fn project_id(root: &Path) -> String {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let name: String = root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -548,5 +571,32 @@ redirect = [{ match = "\\breplay\\.ts\\b", message = "Use the gate." }]
         assert_eq!(id, project_id(Path::new("/path/to/my project")));
         assert!(id.starts_with("my_project-"));
         assert_ne!(id, project_id(Path::new("/other/my project")));
+    }
+
+    #[test]
+    fn project_id_follows_the_canonical_root() {
+        let root = std::env::temp_dir().join(format!("dokimasia-pid-{}", std::process::id()));
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let direct = project_id(&root);
+        let detour = project_id(&root.join("sub").join(".."));
+        fs::remove_dir(root.join("sub")).unwrap();
+        fs::remove_dir(&root).unwrap();
+        assert_eq!(direct, detour);
+    }
+
+    #[test]
+    fn names_that_become_file_names_are_restricted() {
+        let step = "[gate]\nsteps = [{ name = \"../x\", argv = [\"t\"] }]";
+        assert!(reason(&with(step)).contains("../x"));
+        let tool = "[[toolchain]]\nname = \"a b\"\nprobe = [\"t\"]\nmatches = \"x\"";
+        assert!(reason(&with(tool)).contains("a b"));
+        let install = "[[workspace.install]]\nname = \"\"\nargv = [\"t\"]";
+        assert!(reason(&with(install)).contains("install"));
+    }
+
+    #[test]
+    fn empty_purge_prefix_is_refused() {
+        let text = with("[env]\npurge_prefixes = [\"NODE_\", \"\"]");
+        assert!(reason(&text).contains("purge_prefixes"));
     }
 }

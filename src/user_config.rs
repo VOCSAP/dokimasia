@@ -90,7 +90,13 @@ fn validate_scratch(s: &Scratch) -> Result<(), Failure> {
         (None, None) => Ok(()),
         (Some(create), Some(remove)) => {
             argv("scratch.create", create)?;
-            argv("scratch.remove", remove)
+            argv("scratch.remove", remove)?;
+            if remove.iter().any(|a| a.contains("{dir}")) {
+                return Err(usage(
+                    "scratch.remove: drop {dir}, the directory is appended as the last argument",
+                ));
+            }
+            Ok(())
         }
         _ => Err(usage("scratch: set both create and remove, or neither")),
     }
@@ -128,6 +134,12 @@ mod tests {
     fn one_command_alone_is_refused() {
         assert!(reason("[scratch]\ncreate = [\"t\"]").contains("both"));
         assert!(reason("[scratch]\nremove = [\"t\"]").contains("both"));
+    }
+
+    #[test]
+    fn dir_placeholder_in_remove_is_refused() {
+        let text = "[scratch]\ncreate = [\"t\", \"new\"]\nremove = [\"t\", \"drop\", \"{dir}\"]";
+        assert!(reason(text).contains("last argument"));
     }
 
     #[test]

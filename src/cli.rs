@@ -78,7 +78,8 @@ Files
   user       $DOKIMASIA_HOME/config.toml: machine-local [scratch] create/remove
   state      $DOKIMASIA_HOME, else the local data dir; flat files only
   lots       lots/<project-id>.<name>.json
-  verdicts   runs/<run_id>.verdict.json, runs/<run_id>.summary.txt
+  results    lot and doctor write their envelope only where --json points;
+             a failed command still writes it, with verdict error and reason
 
 Rules
   --from-diff reads git status and ls-files; it never diffs the worktree.
@@ -86,7 +87,6 @@ Rules
   changed, missing and reappeared files.
 ";
 
-/// What a command produced: summary lines for stdout, the envelope result, the exit code.
 struct Outcome<R> {
     lines: Vec<String>,
     result: R,
@@ -101,6 +101,16 @@ struct Opened {
 
 pub fn run(cli: Cli) -> Result<ExitCode, Failure> {
     let started = (SystemTime::now(), Instant::now());
+    let json = cli.json.clone();
+    let kind = kind(&cli.command);
+    execute(cli, started).inspect_err(|failure| {
+        if let Some(path) = &json {
+            write_failure(path, kind, started, failure);
+        }
+    })
+}
+
+fn execute(cli: Cli, started: (SystemTime, Instant)) -> Result<ExitCode, Failure> {
     let cwd = std::env::current_dir()
         .map_err(|e| Failure::new(ExitCode::Environment, format!("current directory: {e}")))?;
     match cli.command {
@@ -121,20 +131,24 @@ pub fn run(cli: Cli) -> Result<ExitCode, Failure> {
             Ok(ExitCode::Green)
         }
         Command::Doctor => {
-            let opened = match config::discover(&cwd) {
-                Ok(path) => Some(open_config(&path)?),
-                Err(_) => None,
+            let opened = config::discover(&cwd)
+                .ok()
+                .map(|path| open_config(&path))
+                .transpose();
+            let project = match &opened {
+                Ok(o) => Ok(o.as_ref().map(|o| doctor::Project {
+                    root: &o.root,
+                    config: &o.config,
+                })),
+                Err(f) => Err(f.reason.as_str()),
             };
-            let project = opened.as_ref().map(|o| doctor::Project {
-                root: &o.root,
-                config: &o.config,
-            });
             let run_id = state::new_run_id("doctor", started.0);
             let home = state::home();
             let user = match &home {
-                Ok(home) => match user_config::load(home)? {
-                    Some(loaded) => doctor::UserSource::Loaded(loaded),
-                    None => doctor::UserSource::Absent(user_config::path(home)),
+                Ok(home) => match user_config::load(home) {
+                    Ok(Some(loaded)) => doctor::UserSource::Loaded(loaded),
+                    Ok(None) => doctor::UserSource::Absent(user_config::path(home)),
+                    Err(f) => doctor::UserSource::Invalid(f.reason),
                 },
                 Err(f) => doctor::UserSource::Unavailable(f.reason.clone()),
             };
@@ -145,7 +159,11 @@ pub fn run(cli: Cli) -> Result<ExitCode, Failure> {
             let probe = doctor::SystemProbe {
                 log: state::RunFiles::new(&runs, &run_id).step_log("probe"),
             };
-            let report = doctor::run(project.as_ref(), &user, &probe);
+            let report = doctor::run(
+                project.as_ref().map(Option::as_ref).map_err(|r| *r),
+                &user,
+                &probe,
+            );
             let code = report.exit_code();
             let outcome = Outcome {
                 lines: report.summary(),
@@ -156,7 +174,7 @@ pub fn run(cli: Cli) -> Result<ExitCode, Failure> {
                 cli.json.as_deref(),
                 "doctor",
                 run_id,
-                opened.map(|o| o.project),
+                opened.ok().flatten().map(|o| o.project),
                 started,
                 outcome,
             )
@@ -256,7 +274,6 @@ fn open_config(path: &Path) -> Result<Opened, Failure> {
     })
 }
 
-/// Config found, valid, and compatible with this CLI.
 fn open_project(cwd: &Path) -> Result<Opened, Failure> {
     let opened = open_config(&config::discover(cwd)?)?;
     config::check_version(&opened.config, TOOL_VERSION)?;
@@ -271,33 +288,79 @@ fn finish<R: Serialize>(
     started: (SystemTime, Instant),
     outcome: Outcome<R>,
 ) -> Result<ExitCode, Failure> {
-    for line in &outcome.lines {
+    for line in contract::cap_summary(outcome.lines) {
         println!("{line}");
     }
     if let Some(path) = json {
-        let envelope = Envelope {
-            schema: contract::schema_id(kind),
-            tool_version: TOOL_VERSION.to_string(),
+        let envelope = envelope(
+            kind,
             run_id,
-            project: project.unwrap_or(Project {
-                root: String::new(),
-                id: String::new(),
-                config_md5: String::new(),
-            }),
-            started_at: state::rfc3339_utc(started.0),
-            ended_at: state::rfc3339_utc(SystemTime::now()),
-            duration_s: started.1.elapsed().as_secs_f64(),
-            exit_code: outcome.code,
-            verdict: verdict(outcome.code),
-            reason: None,
-            result: outcome.result,
-            cleanup: Cleanup::none(),
-            warnings: vec![],
-        };
+            project,
+            started,
+            outcome.code,
+            None,
+            outcome.result,
+        );
         contract::write_json_atomic(path, &envelope)
             .map_err(|e| Failure::new(ExitCode::Environment, format!("{}: {e}", path.display())))?;
     }
     Ok(outcome.code)
+}
+
+/// Replaces whatever sits at `path`, so an earlier result is never read as this one.
+fn write_failure(path: &Path, kind: &str, started: (SystemTime, Instant), failure: &Failure) {
+    let envelope = envelope(
+        kind,
+        state::new_run_id(kind, started.0),
+        None,
+        started,
+        failure.code,
+        Some(failure.reason.clone()),
+        serde_json::Value::Null,
+    );
+    if let Err(e) = contract::write_json_atomic(path, &envelope) {
+        eprintln!("dokimasia: cannot write {}: {e}", path.display());
+    }
+}
+
+fn envelope<R>(
+    kind: &str,
+    run_id: String,
+    project: Option<Project>,
+    started: (SystemTime, Instant),
+    code: ExitCode,
+    reason: Option<String>,
+    result: R,
+) -> Envelope<R> {
+    Envelope {
+        schema: contract::schema_id(kind),
+        tool_version: TOOL_VERSION.to_string(),
+        run_id,
+        project: project.unwrap_or(Project {
+            root: String::new(),
+            id: String::new(),
+            config_md5: String::new(),
+        }),
+        started_at: state::rfc3339_utc(started.0),
+        ended_at: state::rfc3339_utc(SystemTime::now()),
+        duration_s: started.1.elapsed().as_secs_f64(),
+        exit_code: code,
+        verdict: verdict(code),
+        reason,
+        result,
+        cleanup: Cleanup::none(),
+        warnings: vec![],
+    }
+}
+
+fn kind(command: &Command) -> &'static str {
+    match command {
+        Command::Lot(LotCommand::Freeze { .. }) => "lot-freeze",
+        Command::Lot(LotCommand::Check { .. }) => "lot-check",
+        Command::Schema { .. } => "schema",
+        Command::Doctor => "doctor",
+        Command::Help { .. } => "help",
+    }
 }
 
 fn verdict(code: ExitCode) -> Verdict {
