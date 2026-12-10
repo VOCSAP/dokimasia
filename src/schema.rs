@@ -1,6 +1,7 @@
 use schemars::{JsonSchema, Schema, schema_for};
 use serde_json::{Value, json};
 
+use crate::ci::CiResult;
 use crate::config::Config;
 use crate::contract::{Envelope, ExitCode, Failure, schema_id};
 use crate::doctor::Report;
@@ -34,7 +35,8 @@ pub fn schema_for(target: &str) -> Result<Value, Failure> {
         "lot-check" => envelope::<LotCheckResult>(target),
         "doctor" => envelope::<Report>(target),
         "gate" => envelope::<GateResult>(target),
-        "mutate" | "affected" | "ci" => envelope::<Value>(target),
+        "ci" => envelope::<CiResult>(target),
+        "mutate" | "affected" => envelope::<Value>(target),
         other => {
             return Err(Failure::new(
                 ExitCode::Usage,

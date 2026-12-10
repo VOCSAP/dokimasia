@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use clap::{CommandFactory, Parser, Subcommand};
 use serde::Serialize;
@@ -10,7 +10,7 @@ use crate::config::{self, Config};
 use crate::contract::{self, Cleanup, Envelope, ExitCode, Failure, Project, TOOL_VERSION, Verdict};
 use crate::git_source::Source;
 use crate::runner::Cancel;
-use crate::{doctor, gate, lot, schema, state, user_config};
+use crate::{ci, doctor, gate, lot, schema, state, user_config};
 
 #[derive(Debug, Parser)]
 #[command(name = "dokimasia", version, about, disable_help_subcommand = true)]
@@ -34,6 +34,9 @@ pub enum Command {
     Schema { target: String },
     /// Check the toolchain and prerequisites.
     Doctor,
+    /// Read the CI runs of a commit through gh.
+    #[command(subcommand)]
+    Ci(CiCommand),
     /// Print help; `--agent` prints the short reference meant for coding agents.
     Help {
         #[arg(long)]
@@ -93,6 +96,25 @@ pub enum GateCommand {
     Status { run_id: String },
 }
 
+#[derive(Debug, Subcommand)]
+pub enum CiCommand {
+    Status {
+        /// Commit to read, any revision git resolves; HEAD by default.
+        #[arg(long)]
+        sha: Option<String>,
+        /// Poll until every run completes; meant for a background shell.
+        #[arg(long)]
+        wait: bool,
+        /// Longest wait, in minutes.
+        #[arg(long, value_name = "MIN", requires = "wait", default_value_t = 60)]
+        timeout: u64,
+    },
+}
+
+/// Milliseconds between two polls of `ci status --wait`, replacing the default.
+const CI_POLL_ENV: &str = "DOKIMASIA_CI_POLL_MS";
+const CI_POLL: Duration = Duration::from_secs(30);
+
 pub const AGENT_HELP: &str = "\
 dokimasia: deterministic verification runs; every command prints at most 20 lines.
 
@@ -103,6 +125,7 @@ Usage
                  [--keep] [--wait <s>] [--work <dir>]  run the gate in a disposable clone
   dokimasia gate status <run_id>                      state or final summary of a run
   dokimasia doctor                                    toolchain, CLI version, gh
+  dokimasia ci status [--sha <rev>] [--wait [--timeout <min>]]  CI runs of HEAD via gh
   dokimasia schema <target>                           JSON Schema (config, lot, lot-check, gate, ...)
   dokimasia help --agent                              this reference
   --json <file>   also write the full JSON envelope (atomic write)
@@ -122,7 +145,7 @@ Files
   user       $DOKIMASIA_HOME/config.toml: machine-local [scratch] create/remove
   state      $DOKIMASIA_HOME, else the local data dir; flat files only
   lots       lots/<project-id>.<name>.json
-  results    lot and doctor write their envelope only where --json points;
+  results    lot, doctor and ci write their envelope only where --json points;
              a failed command still writes it, with verdict error and reason
   runs       gate writes runs/<run_id>.verdict.json, .summary.txt, then .done
 
@@ -136,6 +159,7 @@ struct Outcome<R> {
     lines: Vec<String>,
     result: R,
     code: ExitCode,
+    warnings: Vec<String>,
 }
 
 struct Opened {
@@ -238,6 +262,7 @@ fn execute(
                 lines: report.summary(),
                 result: report,
                 code,
+                warnings: vec![],
             };
             finish(
                 cli.json.as_deref(),
@@ -267,6 +292,52 @@ fn execute(
                 cancel,
             )
         }
+        Command::Ci(CiCommand::Status { sha, wait, timeout }) => {
+            let opened = open_project(&cwd, project)?;
+            let section = opened.config.ci.as_ref().ok_or_else(|| {
+                Failure::new(
+                    ExitCode::Usage,
+                    format!("ci status: no [ci] section in {}", config::FILE_NAME),
+                )
+            })?;
+            let source = Source::open(&opened.root)?;
+            let head = source.rev_parse(sha.as_deref().unwrap_or("HEAD"))?;
+            let query = ci::Query {
+                head: head.clone(),
+                branch: source.branch()?,
+                workflows: section.workflows.clone(),
+                ignore: section.ignore.clone(),
+            };
+            let gh = ci::SystemGh {
+                cwd: opened.root.clone(),
+                env: doctor::env_policy(&opened.config.env),
+                cancel: cancel.clone(),
+            };
+            let behind = |run_sha: &str| source.count_commits(run_sha, &head).ok();
+            let wait = if wait {
+                Some(ci::Wait {
+                    timeout: Duration::from_secs(timeout.saturating_mul(60)),
+                    interval: ci_poll()?,
+                })
+            } else {
+                None
+            };
+            let report = ci::status(&query, &gh, &behind, wait.as_ref(), cancel)?;
+            let outcome = Outcome {
+                lines: ci::summary(&report),
+                code: report.code,
+                warnings: report.warnings,
+                result: report.result,
+            };
+            finish(
+                cli.json.as_deref(),
+                "ci",
+                state::new_run_id("ci", started.0),
+                Some(opened.project),
+                started,
+                outcome,
+            )
+        }
         Command::Lot(command) => {
             let opened = open_project(&cwd, project)?;
             let store = lot::Store {
@@ -284,6 +355,7 @@ fn execute(
                         lines: vec![lot::freeze_summary(&manifest)],
                         result: manifest,
                         code: ExitCode::Green,
+                        warnings: vec![],
                     };
                     finish(
                         cli.json.as_deref(),
@@ -301,6 +373,7 @@ fn execute(
                         lines: lot::check_summary(&result),
                         code: result.exit_code(),
                         result,
+                        warnings: vec![],
                     };
                     finish(
                         cli.json.as_deref(),
@@ -366,6 +439,19 @@ fn gate_request(args: GateArgs) -> Result<gate::Request, Failure> {
     })
 }
 
+fn ci_poll() -> Result<Duration, Failure> {
+    let Some(value) = std::env::var_os(CI_POLL_ENV) else {
+        return Ok(CI_POLL);
+    };
+    match value.to_str().and_then(|ms| ms.parse::<u64>().ok()) {
+        Some(ms) if ms > 0 => Ok(Duration::from_millis(ms)),
+        _ => Err(Failure::new(
+            ExitCode::Usage,
+            format!("{CI_POLL_ENV}={value:?}: expected a positive number of milliseconds"),
+        )),
+    }
+}
+
 fn open_config(path: &Path) -> Result<Opened, Failure> {
     let bytes = fs::read(path)
         .map_err(|e| Failure::new(ExitCode::Usage, format!("{}: {e}", path.display())))?;
@@ -408,7 +494,7 @@ fn finish<R: Serialize>(
         println!("{line}");
     }
     if let Some(path) = json {
-        let envelope = envelope(
+        let mut envelope = envelope(
             kind,
             run_id,
             project,
@@ -417,6 +503,7 @@ fn finish<R: Serialize>(
             None,
             outcome.result,
         );
+        envelope.warnings = outcome.warnings;
         contract::write_json_atomic(path, &envelope)
             .map_err(|e| Failure::new(ExitCode::Environment, format!("{}: {e}", path.display())))?;
     }
@@ -482,6 +569,7 @@ fn kind(command: &Command) -> &'static str {
         Command::Gate(_) => gate::KIND,
         Command::Schema { .. } => "schema",
         Command::Doctor => "doctor",
+        Command::Ci(CiCommand::Status { .. }) => "ci",
         Command::Help { .. } => "help",
     }
 }
@@ -531,6 +619,20 @@ mod tests {
         assert!(matches!(
             freeze.command,
             Command::Lot(LotCommand::Freeze { from_diff: true, ref files, .. }) if files.is_empty()
+        ));
+    }
+
+    #[test]
+    fn ci_status_timeout_needs_wait_and_defaults_to_an_hour() {
+        assert!(Cli::try_parse_from(["dokimasia", "ci", "status", "--timeout", "5"]).is_err());
+        let waiting = Cli::try_parse_from(["dokimasia", "ci", "status", "--wait"]).unwrap();
+        assert!(matches!(
+            waiting.command,
+            Command::Ci(CiCommand::Status {
+                wait: true,
+                timeout: 60,
+                sha: None
+            })
         ));
     }
 
