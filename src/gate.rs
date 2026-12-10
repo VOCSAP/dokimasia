@@ -486,6 +486,12 @@ pub fn run(
                 env: &env,
                 cancel,
                 carry: &carry,
+                budget: gated
+                    .config
+                    .gate
+                    .as_ref()
+                    .and_then(|g| g.timeout_min)
+                    .map(|m| Duration::from_secs(u64::from(m) * 60)),
             };
             let outcome = if inside(work.path(), &source_top) {
                 Err(usage(format!(
@@ -564,6 +570,8 @@ struct Context<'a> {
     env: &'a EnvPolicy,
     cancel: &'a Cancel,
     carry: &'a [String],
+    /// Time left to the installs and steps together, from `gate.timeout_min`.
+    budget: Option<Duration>,
 }
 
 impl Context<'_> {
@@ -899,13 +907,7 @@ fn substitute(text: &str, work: &str) -> String {
 /// Returns the exit code and whether every step got its turn.
 fn run_steps(ctx: &Context, planned: &[Planned], result: &mut GateResult) -> (ExitCode, bool) {
     let work = ctx.work.to_string_lossy().into_owned();
-    let deadline = ctx
-        .gated
-        .config
-        .gate
-        .as_ref()
-        .and_then(|g| g.timeout_min)
-        .map(|m| Instant::now() + Duration::from_secs(u64::from(m) * 60));
+    let deadline = ctx.budget.map(|budget| Instant::now() + budget);
     let mut stopped: Option<&'static str> = None;
     let (mut interrupted, mut spawn_failed) = (false, false);
     for p in planned {
@@ -1232,6 +1234,135 @@ mod tests {
         ] {
             assert_eq!(with(bad).unwrap_err().code, ExitCode::Usage, "{bad}");
         }
+    }
+
+    fn probe_exe() -> PathBuf {
+        let exe = std::env::current_exe().unwrap();
+        let name = format!("probe_child{}", std::env::consts::EXE_SUFFIX);
+        exe.ancestors()
+            .map(|dir| dir.join("examples").join(&name))
+            .find(|probe| probe.is_file())
+            .expect("examples/probe_child: run through cargo test")
+    }
+
+    fn planned(name: &str, argv: Vec<String>) -> Planned {
+        Planned {
+            name: name.to_string(),
+            kind: StepKind::Gate,
+            argv,
+            cwd: ".".to_string(),
+            env: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn step_past_the_budget_times_out_skips_the_rest_and_is_red() {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let top = std::env::temp_dir().join(format!(
+            "dokimasia-unit-{}-{nanos:x}-budget",
+            std::process::id()
+        ));
+        let (root, work, runs) = (top.join("source"), top.join("work"), top.join("runs"));
+        for dir in [
+            &root,
+            &work.join("repo"),
+            &work.join("logs"),
+            &work.join("tmp"),
+            &runs,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&root)
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let config = crate::config::parse(b"schema = 1\n").unwrap();
+        let project = Project {
+            root: root.to_string_lossy().into_owned(),
+            id: "budget".to_string(),
+            config_md5: String::new(),
+        };
+        let gated = Gated {
+            root: &root,
+            config: &config,
+            project: &project,
+        };
+        let source = Source::open(&root).unwrap();
+        let files = RunFiles::new(&runs, "20261210T000000-gate-0000");
+        let env = EnvPolicy {
+            inherit: true,
+            ..Default::default()
+        };
+        let cancel = Cancel::new();
+        let ctx = Context {
+            gated: &gated,
+            source: &source,
+            source_top: &root,
+            prefix: Path::new(""),
+            home: &top,
+            files: &files,
+            work: &work,
+            env: &env,
+            cancel: &cancel,
+            carry: &[],
+            budget: Some(Duration::from_secs(1)),
+        };
+        let probe = probe_exe().to_string_lossy().into_owned();
+        let pidfile = top.join("pids").to_string_lossy().into_owned();
+        let steps = [
+            planned(
+                "slow",
+                vec![probe.clone(), "tree".into(), pidfile, "stay".into()],
+            ),
+            planned("after", vec![probe, "exit".into(), "0".into()]),
+        ];
+        let mut result = GateResult {
+            base: String::new(),
+            checkout_head: String::new(),
+            lot: LotInfo {
+                source: LotSource::None,
+                name: None,
+                files: 0,
+                added: Vec::new(),
+                removed: Vec::new(),
+            },
+            toolchain: Vec::new(),
+            steps: Vec::new(),
+            failures: Vec::new(),
+            baseline: Baseline {
+                mode: BaselineMode::None,
+                regressions: 0,
+                pre_existing: 0,
+                unknown: 0,
+                not_checked: 0,
+                deps_from_lot: false,
+                comparison_valid: false,
+                reasons: Vec::new(),
+            },
+            isolation: Isolation {
+                work_dir: String::new(),
+                source_git_optional_locks: false,
+                children_cwd_in_source: 0,
+            },
+            logs: Vec::new(),
+        };
+
+        let started = Instant::now();
+        let (code, complete) = run_steps(&ctx, &steps, &mut result);
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the slow step was not stopped"
+        );
+        assert_eq!(code, ExitCode::Red);
+        assert!(!complete);
+        let statuses: Vec<StepStatus> = result.steps.iter().map(|s| s.status).collect();
+        assert_eq!(statuses, [StepStatus::Timeout, StepStatus::Skipped]);
+        assert_eq!(result.logs.len(), 1, "{:?}", result.logs);
     }
 
     #[test]
