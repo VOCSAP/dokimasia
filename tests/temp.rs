@@ -272,6 +272,25 @@ fn finish_records_the_cleanup_it_returns() {
 }
 
 #[test]
+fn a_stale_state_write_keeps_the_recorded_cleanup() {
+    let (provider, root) = provider("remove");
+    let (files, mut state) = run_state("stale");
+    let work = WorkDir::create(
+        Some(&provider),
+        &root,
+        &inherit(),
+        LIMIT,
+        &files,
+        &mut state,
+    )
+    .unwrap();
+    let cleanup = work.finish();
+    assert!(state.cleanup.is_none());
+    state::write_state(&files, &state).unwrap();
+    assert_eq!(recorded(&files), cleanup);
+}
+
+#[test]
 fn keep_leaves_the_work_dir_and_reports_it_kept() {
     let (provider, root) = provider("remove");
     let (files, mut state) = run_state("kept");

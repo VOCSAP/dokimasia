@@ -217,8 +217,21 @@ impl RunState {
     }
 }
 
+/// A recorded cleanup is never erased: writing a state without one keeps the one on disk.
 pub fn write_state(files: &RunFiles, state: &RunState) -> io::Result<()> {
     fs::create_dir_all(&files.dir)?;
+    if state.cleanup.is_none()
+        && let Ok(RunState {
+            cleanup: Some(recorded),
+            ..
+        }) = read_state(files)
+    {
+        let merged = RunState {
+            cleanup: Some(recorded),
+            ..state.clone()
+        };
+        return write_json_atomic(&files.state(), &merged);
+    }
     write_json_atomic(&files.state(), state)
 }
 
