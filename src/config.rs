@@ -269,9 +269,21 @@ fn validate(c: &Config) -> Result<(), Failure> {
             "env.purge_prefixes: an empty prefix would purge every variable",
         ));
     }
+    names("toolchain", c.toolchain.iter().map(|t| t.name.as_str()))?;
+    if let Some(w) = &c.workspace {
+        names(
+            "workspace.install",
+            w.install.iter().map(|i| i.name.as_str()),
+        )?;
+    }
+    if let Some(m) = &c.mirror {
+        names("mirror.install", m.install.iter().map(|i| i.name.as_str()))?;
+    }
+    if let Some(g) = &c.gate {
+        names("gate.steps", g.steps.iter().map(|s| s.name.as_str()))?;
+    }
     for t in &c.toolchain {
         let key = format!("toolchain {:?}", t.name);
-        file_name(&key, &t.name)?;
         argv(&key, &t.probe)?;
         match (&t.equals_file, &t.matches) {
             (Some(_), None) => {}
@@ -285,15 +297,11 @@ fn validate(c: &Config) -> Result<(), Failure> {
     }
     let installs = c.workspace.iter().flat_map(|w| &w.install);
     for i in installs.chain(c.mirror.iter().flat_map(|m| &m.install)) {
-        let key = format!("install {:?}", i.name);
-        file_name(&key, &i.name)?;
-        argv(&key, &i.argv)?;
+        argv(&format!("install {:?}", i.name), &i.argv)?;
     }
     if let Some(g) = &c.gate {
         for s in &g.steps {
-            let key = format!("gate step {:?}", s.name);
-            file_name(&key, &s.name)?;
-            argv(&key, &s.argv)?;
+            argv(&format!("gate step {:?}", s.name), &s.argv)?;
         }
     }
     if let Some(m) = &c.mutate {
@@ -328,17 +336,24 @@ pub(crate) fn argv(key: &str, argv: &[String]) -> Result<(), Failure> {
     }
 }
 
-/// Names become parts of state file names.
-fn file_name(key: &str, name: &str) -> Result<(), Failure> {
-    if !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        Ok(())
-    } else {
-        Err(usage(format!("{key}: name must match [A-Za-z0-9_-]+")))
+/// Names are display text; files written for them use a derived id, so only an empty
+/// name, a control character or a repeat within one section is refused.
+fn names<'a>(section: &str, names: impl Iterator<Item = &'a str>) -> Result<(), Failure> {
+    let mut seen = std::collections::HashSet::new();
+    for name in names {
+        if name.trim().is_empty() {
+            return Err(usage(format!("{section}: empty name")));
+        }
+        if name.chars().any(char::is_control) {
+            return Err(usage(format!(
+                "{section} {name:?}: name holds a control character"
+            )));
+        }
+        if !seen.insert(name) {
+            return Err(usage(format!("{section} {name:?}: name used twice")));
+        }
     }
+    Ok(())
 }
 
 fn regex(key: &str, pattern: &str) -> Result<(), Failure> {
@@ -585,13 +600,18 @@ redirect = [{ match = "\\breplay\\.ts\\b", message = "Use the gate." }]
     }
 
     #[test]
-    fn names_that_become_file_names_are_restricted() {
-        let step = "[gate]\nsteps = [{ name = \"../x\", argv = [\"t\"] }]";
-        assert!(reason(&with(step)).contains("../x"));
-        let tool = "[[toolchain]]\nname = \"a b\"\nprobe = [\"t\"]\nmatches = \"x\"";
-        assert!(reason(&with(tool)).contains("a b"));
+    fn names_are_free_display_text_but_not_empty_controlled_or_repeated() {
+        let tool = "[[toolchain]]\nname = \"root deps\"\nprobe = [\"t\"]\nmatches = \"x\"";
+        assert!(parse(with(tool).as_bytes()).is_ok());
+        let step = "[gate]\nsteps = [{ name = \"typecheck desktop\", argv = [\"t\"] }]";
+        assert!(parse(with(step).as_bytes()).is_ok());
         let install = "[[workspace.install]]\nname = \"\"\nargv = [\"t\"]";
         assert!(reason(&with(install)).contains("install"));
+        let control = "[gate]\nsteps = [{ name = \"a\\tb\", argv = [\"t\"] }]";
+        assert!(reason(&with(control)).contains("control"));
+        let twice =
+            "[gate]\nsteps = [{ name = \"x\", argv = [\"t\"] }, { name = \"x\", argv = [\"u\"] }]";
+        assert!(reason(&with(twice)).contains("twice"));
     }
 
     #[test]

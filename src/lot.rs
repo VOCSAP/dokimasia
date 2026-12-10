@@ -46,6 +46,8 @@ pub enum DriftKind {
     Changed,
     Missing,
     Reappeared,
+    /// The path now resolves out of the project root (link or junction); it is not read.
+    Outside,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
@@ -231,7 +233,19 @@ pub fn check(
     })?;
     let mut drift = Vec::new();
     for f in &manifest.files {
-        let now = read_file(&root.join(&f.path))?;
+        let path = normalize(&root.join(&f.path));
+        if !confined(root, &path)? {
+            drift.push(Drift {
+                path: f.path.clone(),
+                kind: DriftKind::Outside,
+                md5_was: f.md5.clone(),
+                md5_now: None,
+                bytes_was: f.bytes,
+                bytes_now: None,
+            });
+            continue;
+        }
+        let now = read_file(&path)?;
         let kind = match (&now, f.state) {
             (Some(_), FileState::Deleted) => Some(DriftKind::Reappeared),
             (None, FileState::Deleted) => None,
@@ -306,6 +320,7 @@ pub fn check_summary(r: &LotCheckResult) -> Vec<String> {
             DriftKind::Changed => "changed",
             DriftKind::Missing => "missing",
             DriftKind::Reappeared => "reappeared",
+            DriftKind::Outside => "outside",
         };
         lines.push(format!("  {kind:<10} {}  {was} -> {now}", d.path));
     }
@@ -348,12 +363,21 @@ fn relative_to_root(root: &Path, file: &Path) -> Result<PathBuf, Failure> {
         .filter(|rel| !rel.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .ok_or_else(outside)?;
-    let canonical_root = root.canonicalize().map_err(|e| io_failure(root, e))?;
-    if canonical_existing(&normal)?.starts_with(&canonical_root) {
+    if confined(root, &normal)? {
         Ok(rel)
     } else {
         Err(outside())
     }
+}
+
+/// `normal` is lexically normalized; it must stay under `root` both lexically and once
+/// canonicalized.
+fn confined(root: &Path, normal: &Path) -> Result<bool, Failure> {
+    if !normal.starts_with(normalize(root)) {
+        return Ok(false);
+    }
+    let canonical_root = root.canonicalize().map_err(|e| io_failure(root, e))?;
+    Ok(canonical_existing(normal)?.starts_with(&canonical_root))
 }
 
 /// Canonical form of `path`, resolved through its nearest existing ancestor when the

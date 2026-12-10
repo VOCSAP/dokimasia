@@ -6,6 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{
@@ -134,9 +135,26 @@ impl RunFiles {
         self.file("done")
     }
 
+    /// `step` is a free display name; the file uses its `file_id`.
     pub fn step_log(&self, step: &str) -> PathBuf {
-        self.file(&format!("{step}.log"))
+        self.file(&format!("{}.log", file_id(step)))
     }
+}
+
+/// File-name-safe id of a display name: a `[a-z0-9-]` slug, then 6 hex of the md5 of the
+/// whole name, so names that share a slug still get distinct files.
+pub fn file_id(name: &str) -> String {
+    let mut slug = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let digest = Md5::digest(name.as_bytes());
+    let hex: String = digest[..3].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{}-{hex}", slug.trim_end_matches('-'))
 }
 
 /// Durable record of a running instance; `process_created` pins the PID against reuse.
@@ -370,9 +388,29 @@ mod tests {
         );
         assert_eq!(files.state(), Path::new("/path/to/home/runs/id.state.json"));
         assert_eq!(files.done(), Path::new("/path/to/home/runs/id.done"));
-        assert_eq!(
-            files.step_log("tests"),
-            Path::new("/path/to/home/runs/id.tests.log")
+        let log = files.step_log("tests");
+        assert_eq!(log.parent(), Some(Path::new("/path/to/home/runs")));
+        let name = log.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("id.tests-") && name.ends_with(".log"),
+            "{name}"
+        );
+    }
+
+    #[test]
+    fn step_log_names_are_sanitized_and_distinct() {
+        let files = RunFiles::new(Path::new("/path/to/home/runs"), "id");
+        let spaced = files.step_log("root deps");
+        let dashed = files.step_log("root-deps");
+        assert_ne!(spaced, dashed);
+        let name = spaced.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("id.root-deps-"), "{name}");
+        let escape = files.step_log("..\\..\\x");
+        assert_eq!(escape.parent(), Some(Path::new("/path/to/home/runs")));
+        let name = escape.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            !name.contains(['\\', '/']) && !name.contains(".."),
+            "{name}"
         );
     }
 

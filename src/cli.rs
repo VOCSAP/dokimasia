@@ -103,14 +103,20 @@ pub fn run(cli: Cli) -> Result<ExitCode, Failure> {
     let started = (SystemTime::now(), Instant::now());
     let json = cli.json.clone();
     let kind = kind(&cli.command);
-    execute(cli, started).inspect_err(|failure| {
+    let mut project = None;
+    execute(cli, started, &mut project).inspect_err(|failure| {
         if let Some(path) = &json {
-            write_failure(path, kind, started, failure);
+            write_failure(path, kind, project.clone(), started, failure);
         }
     })
 }
 
-fn execute(cli: Cli, started: (SystemTime, Instant)) -> Result<ExitCode, Failure> {
+/// `project` is set as soon as the config is open, for the envelope of a later failure.
+fn execute(
+    cli: Cli,
+    started: (SystemTime, Instant),
+    project: &mut Option<Project>,
+) -> Result<ExitCode, Failure> {
     let cwd = std::env::current_dir()
         .map_err(|e| Failure::new(ExitCode::Environment, format!("current directory: {e}")))?;
     match cli.command {
@@ -186,7 +192,7 @@ fn execute(cli: Cli, started: (SystemTime, Instant)) -> Result<ExitCode, Failure
             )
         }
         Command::Lot(command) => {
-            let opened = open_project(&cwd)?;
+            let opened = open_project(&cwd, project)?;
             let store = lot::Store {
                 dir: state::home()?.join("lots"),
                 project_id: opened.project.id.clone(),
@@ -280,8 +286,9 @@ fn open_config(path: &Path) -> Result<Opened, Failure> {
     })
 }
 
-fn open_project(cwd: &Path) -> Result<Opened, Failure> {
+fn open_project(cwd: &Path, project: &mut Option<Project>) -> Result<Opened, Failure> {
     let opened = open_config(&config::discover(cwd)?)?;
+    *project = Some(opened.project.clone());
     config::check_version(&opened.config, TOOL_VERSION)?;
     Ok(opened)
 }
@@ -314,11 +321,17 @@ fn finish<R: Serialize>(
 }
 
 /// Replaces whatever sits at `path`, so an earlier result is never read as this one.
-fn write_failure(path: &Path, kind: &str, started: (SystemTime, Instant), failure: &Failure) {
+fn write_failure(
+    path: &Path,
+    kind: &str,
+    project: Option<Project>,
+    started: (SystemTime, Instant),
+    failure: &Failure,
+) {
     let envelope = envelope(
         kind,
         state::new_run_id(kind, started.0),
-        None,
+        project,
         started,
         failure.code,
         Some(failure.reason.clone()),

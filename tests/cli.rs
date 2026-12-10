@@ -243,6 +243,41 @@ fn file_reached_through_a_link_out_of_the_project_is_refused() {
 }
 
 #[test]
+fn check_reports_a_frozen_path_now_reached_out_of_the_project() {
+    let bench = Bench::new("lot-check-junction", ".", CONFIG);
+    fs::create_dir_all(bench.project.join("sub")).unwrap();
+    bench.write("sub/f.txt", "same\n");
+    assert_eq!(bench.run(&["lot", "freeze", "link", "sub/f.txt"]).0, 0);
+    let outside = bench.top.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("f.txt"), "same\n").unwrap();
+    bench.remove("sub/f.txt");
+    fs::remove_dir(bench.project.join("sub")).unwrap();
+    link_dir(&bench.project.join("sub"), &outside);
+    let (code, envelope) = bench.run(&["lot", "check", "link"]);
+    // Removes the link only, never what it points to.
+    fs::remove_dir(bench.project.join("sub")).unwrap();
+    assert_eq!(code, 4, "{envelope}");
+    let drift = &envelope["result"]["drift"][0];
+    assert_eq!(drift["kind"], "outside", "{envelope}");
+    assert_eq!(drift["md5_now"], Value::Null);
+}
+
+#[test]
+fn error_envelope_carries_the_project_once_the_config_is_open() {
+    let bench = Bench::new("lot-unknown-project", ".", CONFIG);
+    let (code, envelope) = bench.run(&["lot", "check", "never-frozen"]);
+    assert_eq!(code, 2);
+    let project = &envelope["project"];
+    for field in ["root", "id", "config_md5"] {
+        assert!(
+            !project[field].as_str().unwrap_or("").is_empty(),
+            "{field}: {envelope}"
+        );
+    }
+}
+
+#[test]
 fn long_drift_summary_is_capped_at_twenty_lines() {
     let bench = Bench::new("lot-long", ".", CONFIG);
     let names: Vec<String> = (0..30).map(|i| format!("f{i:02}.txt")).collect();
