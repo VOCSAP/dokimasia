@@ -862,6 +862,45 @@ fn provider_removes_the_work_dir_and_done_comes_after_the_verdict() {
 }
 
 #[test]
+fn provider_folder_inside_the_source_is_refused_before_anything_is_written() {
+    let bench = Bench::new("provider-inside", "");
+    let (root, trash) = (bench.repo.join("scratch-root"), scratch("inside-trash"));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        bench.home.join("config.toml"),
+        format!(
+            "[scratch]\ncreate = [{p}, 'scratch-create', '{}']\nremove = [{p}, 'scratch-remove', '{}']\n",
+            root.display(),
+            trash.display(),
+            p = probe()
+        ),
+    )
+    .unwrap();
+    let ran = bench.run(&["gate", "--no-lot"]);
+    assert_eq!(ran.code, 2, "{}", ran.envelope);
+    // The provider folder may have been removed to the trash since: look in both.
+    for parent in [&root, &trash] {
+        for dir in fs::read_dir(parent).unwrap().map(|e| e.unwrap().path()) {
+            let inside: Vec<_> = fs::read_dir(&dir).unwrap().collect();
+            assert!(inside.is_empty(), "{} holds {inside:?}", dir.display());
+        }
+    }
+}
+
+#[test]
+fn reserved_keys_in_a_step_env_are_refused() {
+    let bench = Bench::new(
+        "reserved-env",
+        &format!(
+            "[gate]\nsteps = [{{ name = \"x\", argv = [{}, 'exit', '0'], env = {{ GIT_DIR = \"elsewhere\" }} }}]\n",
+            probe()
+        ),
+    );
+    let ran = bench.run(&["gate", "--no-lot"]);
+    assert_eq!(ran.code, 2, "{}", ran.envelope);
+}
+
+#[test]
 fn gate_timeout_is_red_and_still_finishes_its_run_files() {
     let bench = Bench::new(
         "timeout",

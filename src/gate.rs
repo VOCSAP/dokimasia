@@ -534,12 +534,12 @@ pub fn run(
 
     let env = doctor::env_policy(&gated.config.env);
     let work = match &request.work {
-        Some(dir) => WorkDir::adopt(dir, None, &files, &mut run_state),
+        Some(dir) => WorkDir::adopt(dir, Some(&source_top), &files, &mut run_state),
         None => WorkDir::create(
             provider.as_ref(),
             &planned_root,
             PROVIDER_TIMEOUT,
-            None,
+            Some(&source_top),
             &files,
             &mut run_state,
         ),
@@ -575,22 +575,15 @@ pub fn run(
                     .and_then(|g| g.timeout_min)
                     .map(|m| Duration::from_secs(u64::from(m) * 60)),
             };
-            let outcome = if inside(work.path(), &source_top) {
-                Err(usage(format!(
-                    "work directory {} is inside the source checkout",
-                    work.path().display()
-                )))
-            } else {
-                refuse_metacharacters(work.path()).and_then(|()| {
-                    execute(
-                        &context,
-                        manifest.as_ref(),
-                        &planned,
-                        &mut result,
-                        &mut warnings,
-                    )
-                })
-            };
+            let outcome = refuse_metacharacters(work.path()).and_then(|()| {
+                execute(
+                    &context,
+                    manifest.as_ref(),
+                    &planned,
+                    &mut result,
+                    &mut warnings,
+                )
+            });
             let logs_only_in_work = matches!(outcome, Ok((_, true)));
             let cleanup = if request.keep || logs_only_in_work {
                 work.keep()
