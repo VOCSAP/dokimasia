@@ -163,7 +163,7 @@ fn execute(
                 Err(_) => std::env::temp_dir(),
             };
             let probe = doctor::SystemProbe {
-                log: state::RunFiles::new(&runs, &run_id).log(state::LogKind::Toolchain, "probe"),
+                logs: state::RunFiles::new(&runs, &run_id),
                 env: opened
                     .as_ref()
                     .ok()

@@ -344,6 +344,32 @@ fn doctor_runs_a_toolchain_probe_through_the_runner() {
 }
 
 #[test]
+fn doctor_keeps_one_log_per_failed_toolchain() {
+    let bench = Bench::new(
+        "doctor-logs",
+        ".",
+        "schema = 1\n\
+         [[toolchain]]\nname = \"alpha\"\nprobe = [\"git\", \"--no-such-option-alpha\"]\nmatches = \"x\"\n\
+         [[toolchain]]\nname = \"beta\"\nprobe = [\"git\", \"--no-such-option-beta\"]\nmatches = \"x\"\n",
+    );
+    let (_, envelope) = bench.run(&["doctor"]);
+    for name in ["alpha", "beta"] {
+        let check = check_named(&envelope, &format!("toolchain {name}"));
+        assert_eq!(check["ok"], false, "{check}");
+        let detail = check["detail"].as_str().unwrap();
+        let log = detail
+            .rsplit_once("(log ")
+            .and_then(|(_, rest)| rest.strip_suffix(')'))
+            .unwrap_or_else(|| panic!("no log in {detail}"));
+        let text = fs::read_to_string(log).unwrap();
+        assert!(
+            text.contains(&format!("--no-such-option-{name}")),
+            "{name} log holds {text}"
+        );
+    }
+}
+
+#[test]
 fn doctor_reports_invalid_configs_and_keeps_checking() {
     let bench = Bench::new("doctor-invalid", ".", "schema = 1\nbogus = 1\n");
     fs::write(

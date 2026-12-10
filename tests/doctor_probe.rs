@@ -6,12 +6,17 @@ use std::path::{Path, PathBuf};
 use common::{probe_exe, scratch};
 use dokimasia::config::{self, EnvSection};
 use dokimasia::doctor::{self, Probe, SystemProbe, UserSource};
+use dokimasia::state::{LogKind, RunFiles};
 
 fn system_probe(dir: &Path, env: &EnvSection) -> SystemProbe {
     SystemProbe {
-        log: dir.join("runs").join("probe.log"),
+        logs: RunFiles::new(&dir.join("runs"), "run"),
         env: doctor::env_policy(env),
     }
+}
+
+fn tool_log(probe: &SystemProbe) -> PathBuf {
+    probe.logs.log(LogKind::Toolchain, "tool")
 }
 
 fn probe_argv(args: &[&str]) -> Vec<String> {
@@ -24,12 +29,14 @@ fn probe_argv(args: &[&str]) -> Vec<String> {
 fn probe_reads_stdout_only_and_leaves_no_log_when_green() {
     let dir = scratch("stdout");
     let probe = system_probe(&dir, &EnvSection::default());
-    let got = probe.output(&probe_argv(&["both-streams"]), &dir).unwrap();
+    let got = probe
+        .output("tool", &probe_argv(&["both-streams"]), &dir)
+        .unwrap();
     assert_eq!(got, "from stdout");
     assert!(
-        !probe.log.exists(),
+        !tool_log(&probe).exists(),
         "a green probe wrote {}",
-        probe.log.display()
+        tool_log(&probe).display()
     );
 }
 
@@ -37,8 +44,12 @@ fn probe_reads_stdout_only_and_leaves_no_log_when_green() {
 fn failed_probe_keeps_its_output_in_the_log() {
     let dir = scratch("red");
     let probe = system_probe(&dir, &EnvSection::default());
-    assert!(probe.output(&probe_argv(&["exit", "4"]), &dir).is_err());
-    assert!(probe.log.is_file());
+    assert!(
+        probe
+            .output("tool", &probe_argv(&["exit", "4"]), &dir)
+            .is_err()
+    );
+    assert!(tool_log(&probe).is_file());
 }
 
 #[test]
@@ -52,14 +63,14 @@ fn probe_applies_the_project_env_purge() {
         ..EnvSection::default()
     };
     let probe = system_probe(&dir, &env);
-    let got = probe.output(&probe_argv(&["env-or-fail", SECRET]), &dir);
+    let got = probe.output("tool", &probe_argv(&["env-or-fail", SECRET]), &dir);
     assert_eq!(got, Ok("clean".to_string()));
 }
 
 struct FixedProbe;
 
 impl Probe for FixedProbe {
-    fn output(&self, _argv: &[String], _cwd: &Path) -> Result<String, String> {
+    fn output(&self, _name: &str, _argv: &[String], _cwd: &Path) -> Result<String, String> {
         Ok("1.0".to_string())
     }
 

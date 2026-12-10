@@ -9,6 +9,7 @@ use serde::Serialize;
 use crate::config::{self, Config};
 use crate::contract::{ExitCode, TOOL_VERSION};
 use crate::runner;
+use crate::state::{LogKind, RunFiles};
 use crate::user_config::{self, Scratch};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
@@ -54,8 +55,8 @@ impl Report {
 
 /// What doctor needs from the machine, injectable for tests.
 pub trait Probe {
-    /// Trimmed standard output of `argv` run in `cwd`.
-    fn output(&self, argv: &[String], cwd: &Path) -> Result<String, String>;
+    /// Trimmed standard output of the probe `argv` of toolchain `name`, run in `cwd`.
+    fn output(&self, name: &str, argv: &[String], cwd: &Path) -> Result<String, String>;
     fn locate(&self, program: &str) -> Result<PathBuf, String>;
 }
 
@@ -172,7 +173,7 @@ fn located(name: &str, program: &str, probe: &dyn Probe) -> Check {
 
 fn toolchain(root: &Path, t: &config::Toolchain, probe: &dyn Probe) -> Check {
     let name = format!("toolchain {}", t.name);
-    let got = match probe.output(&t.probe, root) {
+    let got = match probe.output(&t.name, &t.probe, root) {
         Ok(out) => out,
         Err(e) => return check(&name, false, format!("{}: {e}", t.probe.join(" "))),
     };
@@ -238,28 +239,29 @@ pub fn env_policy(section: &config::EnvSection) -> runner::EnvPolicy {
 const PROBE_OUTPUT_LIMIT: usize = 64 * 1024;
 
 /// Runs probes through the shared runner under the project's environment policy and reads
-/// stdout only. `log` receives stdout and stderr of a failed probe; a green probe writes none.
+/// stdout only. A failed probe keeps its stdout and stderr in its toolchain log of `logs`; a
+/// green probe writes none.
 pub struct SystemProbe {
-    pub log: PathBuf,
+    pub logs: RunFiles,
     pub env: runner::EnvPolicy,
 }
 
 impl SystemProbe {
-    fn keep_log(&self, run: &runner::Run) -> String {
-        let written = self
-            .log
+    fn keep_log(&self, name: &str, run: &runner::Run) -> String {
+        let log = self.logs.log(LogKind::Toolchain, name);
+        let written = log
             .parent()
             .map_or(Ok(()), fs::create_dir_all)
-            .and_then(|()| fs::write(&self.log, [run.stdout.as_slice(), &run.stderr].concat()));
+            .and_then(|()| fs::write(&log, [run.stdout.as_slice(), &run.stderr].concat()));
         match written {
-            Ok(()) => format!("log {}", self.log.display()),
+            Ok(()) => format!("log {}", log.display()),
             Err(e) => format!("log not written: {e}"),
         }
     }
 }
 
 impl Probe for SystemProbe {
-    fn output(&self, argv: &[String], cwd: &Path) -> Result<String, String> {
+    fn output(&self, name: &str, argv: &[String], cwd: &Path) -> Result<String, String> {
         let spec = runner::Spec {
             argv: argv.iter().map(OsString::from).collect(),
             cwd: cwd.to_path_buf(),
@@ -273,7 +275,7 @@ impl Probe for SystemProbe {
         if run.outcome == (runner::Outcome::Exited { code: 0 }) {
             return Ok(String::from_utf8_lossy(&run.stdout).trim().to_string());
         }
-        Err(format!("{:?} ({})", run.outcome, self.keep_log(&run)))
+        Err(format!("{:?} ({})", run.outcome, self.keep_log(name, &run)))
     }
 
     fn locate(&self, program: &str) -> Result<PathBuf, String> {
@@ -297,7 +299,7 @@ mod tests {
     }
 
     impl Probe for FakeProbe {
-        fn output(&self, argv: &[String], _cwd: &Path) -> Result<String, String> {
+        fn output(&self, _name: &str, argv: &[String], _cwd: &Path) -> Result<String, String> {
             self.outputs
                 .get(&argv.join(" "))
                 .cloned()
