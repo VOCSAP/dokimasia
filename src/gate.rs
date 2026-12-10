@@ -467,10 +467,8 @@ pub fn run(
     let (lot_source, manifest) = resolve_lot(&gated, &source, &home, cwd, &request.lot)?;
     let planned_root = match &request.work {
         Some(dir) => {
-            if !dir.is_dir() {
-                return Err(usage(format!("--work {}: not a directory", dir.display())));
-            }
-            if dir.join("repo").exists() {
+            temp::check_adoptable(dir, Some(&source_top))?;
+            if fs::symlink_metadata(dir.join("repo")).is_ok() {
                 return Err(usage(format!(
                     "--work {}: repo already exists in it",
                     dir.display()

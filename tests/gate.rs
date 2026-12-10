@@ -729,6 +729,40 @@ fn step_cwd_through_a_junction_out_of_the_clone_is_never_started() {
             .map(|(a, b)| (a.to_string(), b.to_string()))
     );
     assert!(!target.join("marker").exists());
+    fs::remove_dir(work_dir(&ran).join("repo").join("escape")).unwrap();
+    assert!(target.is_dir());
+}
+
+#[cfg(windows)]
+#[test]
+fn work_with_a_linked_entry_is_refused_before_the_lock_and_any_run_file() {
+    let junction = |link: &Path, target: &Path| {
+        let made = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "mklink {}", link.display());
+    };
+    for (name, dangling) in [("repo", true), ("tmp", false)] {
+        let bench = Bench::new(&format!("adopt-link-{name}"), "");
+        let work = scratch(&format!("adopt-link-{name}-work"));
+        let target = scratch(&format!("adopt-link-{name}-target"));
+        let link = work.join(name);
+        junction(&link, &target);
+        if dangling {
+            fs::remove_dir(&target).unwrap();
+        }
+        let ran = bench.run(&["gate", "--no-lot", "--work", work.to_str().unwrap()]);
+        fs::remove_dir(&link).unwrap();
+        assert_eq!(ran.code, 2, "{name}: {}", ran.envelope);
+        assert!(!bench.home.join("gate.lock").exists(), "{name}");
+        let runs: Vec<_> = fs::read_dir(bench.home.join("runs"))
+            .map(|entries| entries.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default();
+        assert!(runs.is_empty(), "{name}: {runs:?}");
+    }
 }
 
 #[test]

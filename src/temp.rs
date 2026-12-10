@@ -100,29 +100,7 @@ impl WorkDir {
         run: &RunFiles,
         state: &mut RunState,
     ) -> Result<WorkDir, Failure> {
-        if !path.is_dir() {
-            return Err(Failure::new(
-                ExitCode::Usage,
-                format!("{}: not a directory", path.display()),
-            ));
-        }
-        refuse_inside(path, refuse_under)?;
-        for name in ["repo", "tmp", "logs"] {
-            let entry = path.join(name);
-            if fs::symlink_metadata(&entry).is_ok_and(|meta| is_link(&meta)) {
-                return Err(Failure::new(
-                    ExitCode::Usage,
-                    format!("{}: a link or junction, refused", entry.display()),
-                ));
-            }
-        }
-        let logs = path.join("logs");
-        if fs::read_dir(&logs).is_ok_and(|mut entries| entries.next().is_some()) {
-            return Err(Failure::new(
-                ExitCode::Usage,
-                format!("{}: not empty, refused", logs.display()),
-            ));
-        }
+        check_adoptable(path, refuse_under)?;
         WorkDir::start(path.to_path_buf(), Origin::Caller, run, state)
     }
 
@@ -233,6 +211,35 @@ impl Drop for WorkDir {
             self.record(&cleanup);
         }
     }
+}
+
+/// Every refusal of `WorkDir::adopt`, writing nothing, so a caller can check a directory
+/// before it takes a lock or creates a run.
+pub fn check_adoptable(path: &Path, refuse_under: Option<&Path>) -> Result<(), Failure> {
+    if !path.is_dir() {
+        return Err(Failure::new(
+            ExitCode::Usage,
+            format!("{}: not a directory", path.display()),
+        ));
+    }
+    refuse_inside(path, refuse_under)?;
+    for name in ["repo", "tmp", "logs"] {
+        let entry = path.join(name);
+        if fs::symlink_metadata(&entry).is_ok_and(|meta| is_link(&meta)) {
+            return Err(Failure::new(
+                ExitCode::Usage,
+                format!("{}: a link or junction, refused", entry.display()),
+            ));
+        }
+    }
+    let logs = path.join("logs");
+    if fs::read_dir(&logs).is_ok_and(|mut entries| entries.next().is_some()) {
+        return Err(Failure::new(
+            ExitCode::Usage,
+            format!("{}: not empty, refused", logs.display()),
+        ));
+    }
+    Ok(())
 }
 
 /// Any reparse point on Windows (symbolic link, junction, mount point), a symbolic link elsewhere.
