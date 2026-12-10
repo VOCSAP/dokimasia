@@ -1,5 +1,6 @@
 mod common;
 
+use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -11,6 +12,10 @@ use common::{probe_exe, scratch};
 use serde_json::{Value, json};
 
 const CONFIG: &str = "schema = 1\n\n[ci]\nprovider = \"github\"\nworkflows = [\"build\"]\n";
+
+/// The `--json` field list gh is asked for, written out here so that a field dropped from
+/// the command is caught.
+const FIELDS: &str = "databaseId,url,status,conclusion,headSha,headBranch,createdAt,startedAt,updatedAt,workflowName";
 
 fn git(repo: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -73,11 +78,15 @@ impl Bench {
         bench
     }
 
+    fn head(&self) -> String {
+        git(&self.repo, &["rev-parse", "HEAD"])
+    }
+
     fn commit(&self, message: &str) -> String {
         fs::write(self.repo.join("change.txt"), message).unwrap();
         git(&self.repo, &["add", "-A"]);
         git(&self.repo, &["commit", "-q", "-m", message]);
-        git(&self.repo, &["rev-parse", "HEAD"])
+        self.head()
     }
 
     fn script(&self, entries: Vec<Value>) {
@@ -89,11 +98,7 @@ impl Bench {
     }
 
     fn calls(&self) -> Vec<String> {
-        fs::read_to_string(self.gh.join("calls.log"))
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_string)
-            .collect()
+        lines_of(&self.gh.join("calls.log"))
     }
 
     /// The fake gh first; with `with_gh` false, only the directories that hold no `gh` at all.
@@ -111,18 +116,25 @@ impl Bench {
         }
     }
 
-    fn run(&self, args: &[&str], with_gh: bool, extra: &[(&str, &str)]) -> Ran {
-        let json = self.home.join("envelope.json");
-        fs::write(&json, "{\"stale\": true}").unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_dokimasia"))
-            .arg("--json")
-            .arg(&json)
-            .args(args)
+    fn command(&self, with_gh: bool, extra: &[(&str, &str)]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dokimasia"));
+        command
             .current_dir(&self.repo)
             .env("DOKIMASIA_HOME", &self.home)
             .env("FAKE_GH_DIR", &self.gh)
             .env("PATH", self.path(with_gh))
-            .envs(extra.iter().copied())
+            .envs(extra.iter().copied());
+        command
+    }
+
+    fn run(&self, args: &[&str], with_gh: bool, extra: &[(&str, &str)]) -> Ran {
+        let json = self.home.join("envelope.json");
+        fs::write(&json, "{\"stale\": true}").unwrap();
+        let output = self
+            .command(with_gh, extra)
+            .arg("--json")
+            .arg(&json)
+            .args(args)
             .output()
             .unwrap();
         Ran {
@@ -131,6 +143,25 @@ impl Bench {
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         }
     }
+
+    /// The only verdict file under `runs/`.
+    fn runs_verdict(&self) -> Value {
+        let verdicts: Vec<PathBuf> = fs::read_dir(self.home.join("runs"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().ends_with(".verdict.json"))
+            .collect();
+        assert_eq!(verdicts.len(), 1, "{verdicts:?}");
+        serde_json::from_slice(&fs::read(&verdicts[0]).unwrap()).unwrap()
+    }
+}
+
+fn lines_of(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
 }
 
 impl Ran {
@@ -141,6 +172,12 @@ impl Ran {
             .split_once("verdict ")
             .unwrap_or_else(|| panic!("no verdict line: {}", self.stdout));
         serde_json::from_slice(&fs::read(path.trim()).unwrap()).unwrap()
+    }
+
+    fn warned(&self, text: &str) -> bool {
+        strings(&self.envelope["warnings"])
+            .iter()
+            .any(|w| w.contains(text))
     }
 }
 
@@ -166,11 +203,20 @@ fn head_runs(sha: &str, responses: Vec<Value>) -> Value {
             "--commit",
             sha,
             "--limit",
-            "*",
+            "20",
             "--json",
-            "*",
+            FIELDS,
         ],
         responses,
+    )
+}
+
+fn commit_runs(sha: &str, runs: Value) -> Value {
+    entry(
+        &[
+            "run", "list", "--commit", sha, "--limit", "100", "--json", FIELDS,
+        ],
+        vec![ok(runs.to_string())],
     )
 }
 
@@ -184,9 +230,9 @@ fn branch_runs(runs: Value) -> Value {
             "--branch",
             "main",
             "--limit",
-            "*",
+            "20",
             "--json",
-            "*",
+            FIELDS,
         ],
         vec![ok(runs.to_string())],
     )
@@ -213,7 +259,7 @@ fn run(id: u64, sha: &str, status: &str, conclusion: &str, created: &str) -> Val
         "headBranch": "main",
         "createdAt": created,
         "startedAt": created,
-        "updatedAt": "2026-12-10T15:10:54Z",
+        "updatedAt": "2030-01-01T15:10:54Z",
         "workflowName": "build",
     })
 }
@@ -221,7 +267,7 @@ fn run(id: u64, sha: &str, status: &str, conclusion: &str, created: &str) -> Val
 fn fail_log(job: &str, step: &str, tests: &[&str]) -> String {
     tests
         .iter()
-        .map(|t| format!("{job}\t{step}\t2026-12-10T15:05:00.0000000Z (fail) {t} [3.00ms]\n"))
+        .map(|t| format!("{job}\t{step}\t2030-01-01T15:05:00.0000000Z (fail) {t} [3.00ms]\n"))
         .collect()
 }
 
@@ -248,16 +294,41 @@ fn strings(value: &Value) -> Vec<String> {
         .collect()
 }
 
+fn failing(w: &Value) -> Vec<(String, String, Vec<String>)> {
+    w["failing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["job"].as_str().unwrap().to_string(),
+                f["step"].as_str().unwrap().to_string(),
+                strings(&f["tests"]),
+            )
+        })
+        .collect()
+}
+
+fn empty_delta(w: &Value) {
+    for side in ["new", "fixed", "still"] {
+        assert_eq!(
+            strings(&w["delta"][side]),
+            Vec::<String>::new(),
+            "{side}: {w}"
+        );
+    }
+}
+
 #[test]
 fn short_sha_reaches_gh_as_the_full_commit_name() {
     let bench = Bench::new("ci-short-sha", CONFIG);
-    let head = git(&bench.repo, &["rev-parse", "HEAD"]);
+    let head = bench.head();
     let green = json!([run(
         7,
         &head,
         "completed",
         "success",
-        "2026-12-10T15:00:00Z"
+        "2030-01-01T15:00:00Z"
     )]);
     bench.script(vec![
         auth_ok(),
@@ -274,10 +345,9 @@ fn short_sha_reaches_gh_as_the_full_commit_name() {
     assert_eq!(run["commits_behind"], 0);
     assert_eq!(run["duration_s"], 654);
     assert!(
-        bench
-            .calls()
-            .iter()
-            .any(|c| c.contains(&format!("--commit {head} "))),
+        bench.calls().contains(&format!(
+            "run list --workflow build --commit {head} --limit 20 --json {FIELDS}"
+        )),
         "{:?}",
         bench.calls()
     );
@@ -310,9 +380,9 @@ fn missing_ci_section_is_a_usage_error() {
 }
 
 #[test]
-fn no_run_for_head_falls_back_to_the_branch_run_with_commits_behind() {
+fn green_branch_run_is_context_only_and_exits_6_without_a_run_for_head() {
     let bench = Bench::new("ci-behind", CONFIG);
-    let base = git(&bench.repo, &["rev-parse", "HEAD"]);
+    let base = bench.head();
     bench.commit("second");
     let head = bench.commit("third");
     bench.script(vec![
@@ -323,11 +393,11 @@ fn no_run_for_head_falls_back_to_the_branch_run_with_commits_behind() {
             &base,
             "completed",
             "success",
-            "2026-12-10T14:00:00Z"
+            "2030-01-01T14:00:00Z"
         )])),
     ]);
     let ran = bench.run(&["ci", "status"], true, &[]);
-    assert_eq!(ran.code, 0, "{}", ran.envelope);
+    assert_eq!(ran.code, 6, "{}", ran.envelope);
     let w = workflow(&ran.envelope);
     assert_eq!(w["note"], "no-run-for-head");
     assert_eq!(w["run"]["for_head"], false);
@@ -337,20 +407,153 @@ fn no_run_for_head_falls_back_to_the_branch_run_with_commits_behind() {
 }
 
 #[test]
+fn branch_run_on_an_unknown_commit_says_so() {
+    let bench = Bench::new("ci-unknown-commit", CONFIG);
+    let head = bench.head();
+    let stranger = "f".repeat(40);
+    bench.script(vec![
+        auth_ok(),
+        head_runs(&head, vec![ok("[]")]),
+        branch_runs(json!([run(
+            5,
+            &stranger,
+            "completed",
+            "success",
+            "2030-01-01T14:00:00Z"
+        )])),
+    ]);
+    let ran = bench.run(&["ci", "status"], true, &[]);
+    assert_eq!(ran.code, 6, "{}", ran.envelope);
+    assert_eq!(
+        workflow(&ran.envelope)["run"]["commits_behind"],
+        Value::Null
+    );
+    assert!(
+        ran.warned("run commit fffffff is not in the local history"),
+        "{}",
+        ran.envelope
+    );
+}
+
+#[test]
+fn green_branch_run_still_exits_6_once_the_wait_grace_is_over() {
+    let bench = Bench::new("ci-grace-none", CONFIG);
+    let base = bench.head();
+    let head = bench.commit("second");
+    bench.script(vec![
+        auth_ok(),
+        head_runs(&head, vec![ok("[]")]),
+        branch_runs(json!([run(
+            5,
+            &base,
+            "completed",
+            "success",
+            "2030-01-01T14:00:00Z"
+        )])),
+    ]);
+    let ran = bench.run(
+        &["ci", "status", "--wait"],
+        true,
+        &[
+            ("DOKIMASIA_CI_POLL_MS", "50"),
+            ("DOKIMASIA_CI_GRACE_MS", "1500"),
+        ],
+    );
+    assert_eq!(ran.code, 6, "{}", ran.envelope);
+    let polls = bench
+        .calls()
+        .iter()
+        .filter(|c| c.contains("--commit"))
+        .count();
+    assert!(polls >= 2, "the grace was not waited: {:?}", bench.calls());
+}
+
+#[test]
+fn run_for_head_appearing_during_the_grace_is_waited_for() {
+    let bench = Bench::new("ci-grace-appears", CONFIG);
+    let base = bench.head();
+    let head = bench.commit("second");
+    let pending = json!([run(8, &head, "in_progress", "", "2030-01-01T15:00:00Z")]);
+    let done = json!([run(
+        8,
+        &head,
+        "completed",
+        "success",
+        "2030-01-01T15:00:00Z"
+    )]);
+    let red_before = json!([run(
+        5,
+        &base,
+        "completed",
+        "failure",
+        "2030-01-01T14:00:00Z"
+    )]);
+    bench.script(vec![
+        auth_ok(),
+        head_runs(
+            &head,
+            vec![
+                ok("[]"),
+                ok("[]"),
+                ok(pending.to_string()),
+                ok(done.to_string()),
+            ],
+        ),
+        branch_runs(red_before),
+        jobs("5", json!([])),
+        log("5", String::new()),
+    ]);
+    // The red branch run is not this commit's: it must not end the wait.
+    let ran = bench.run(
+        &["ci", "status", "--wait"],
+        true,
+        &[
+            ("DOKIMASIA_CI_POLL_MS", "50"),
+            ("DOKIMASIA_CI_GRACE_MS", "5000"),
+        ],
+    );
+    assert_eq!(ran.code, 0, "{}", ran.envelope);
+    assert_eq!(workflow(&ran.envelope)["run"]["for_head"], true);
+}
+
+#[test]
+fn sha_other_than_head_gets_no_branch_fallback() {
+    let bench = Bench::new("ci-sha-not-head", CONFIG);
+    let base = bench.head();
+    let head = bench.commit("second");
+    bench.script(vec![
+        auth_ok(),
+        head_runs(&base, vec![ok("[]")]),
+        branch_runs(json!([run(
+            5,
+            &head,
+            "completed",
+            "success",
+            "2030-01-01T14:00:00Z"
+        )])),
+    ]);
+    let ran = bench.run(&["ci", "status", "--sha", &base], true, &[]);
+    assert_eq!(ran.code, 6, "{}", ran.envelope);
+    let w = workflow(&ran.envelope);
+    assert!(w.get("run").is_none(), "{w}");
+    assert!(ran.warned("--sha"), "{}", ran.envelope);
+}
+
+#[test]
 fn red_run_lists_failing_steps_and_at_most_twenty_tests() {
     let bench = Bench::new("ci-red", CONFIG);
-    let head = git(&bench.repo, &["rev-parse", "HEAD"]);
+    let head = bench.head();
     let red = json!([run(
         9,
         &head,
         "completed",
         "failure",
-        "2026-12-10T15:00:00Z"
+        "2030-01-01T15:00:00Z"
     )]);
     let names: Vec<String> = (1..=25).map(|i| format!("suite > case {i:02}")).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let mut text =
-        String::from("build (windows-latest)\tBun tests\t2026-12-10T15:05:00Z (pass) ok\n");
+        String::from("build (windows-latest)\tBun tests\t2030-01-01T15:05:00Z (pass) ok\n");
     text.push_str(&fail_log("build (windows-latest)", "Bun tests", &names));
     text.push_str(&fail_log(
         "build (windows-latest)",
@@ -376,13 +579,7 @@ fn red_run_lists_failing_steps_and_at_most_twenty_tests() {
     assert_eq!(tests[0], "suite > case 01");
     let keys: Vec<&String> = failing[0].as_object().unwrap().keys().collect();
     assert_eq!(keys, ["job", "step", "tests"]);
-    assert!(
-        strings(&ran.envelope["warnings"])
-            .iter()
-            .any(|w| w.contains("5 more (fail) lines")),
-        "{}",
-        ran.envelope
-    );
+    assert!(ran.warned("5 more (fail) lines"), "{}", ran.envelope);
     let lines: Vec<&str> = ran.stdout.lines().collect();
     assert_eq!(lines.len(), 20, "{}", ran.stdout);
     assert!(lines[18].starts_with("... "), "{}", ran.stdout);
@@ -393,15 +590,16 @@ fn red_run_lists_failing_steps_and_at_most_twenty_tests() {
 #[test]
 fn delta_against_the_previous_branch_run_splits_new_fixed_and_still() {
     let bench = Bench::new("ci-delta", CONFIG);
-    let base = git(&bench.repo, &["rev-parse", "HEAD"]);
+    let base = bench.head();
     let head = bench.commit("second");
-    let current = run(20, &head, "completed", "failure", "2026-12-10T15:00:00Z");
-    let earlier = run(10, &base, "completed", "failure", "2026-12-10T14:00:00Z");
+    let current = run(20, &head, "completed", "failure", "2030-01-01T15:00:00Z");
+    let earlier = run(10, &base, "completed", "failure", "2030-01-01T14:00:00Z");
     bench.script(vec![
         auth_ok(),
         head_runs(&head, vec![ok(json!([current]).to_string())]),
         branch_runs(json!([current, earlier])),
         jobs("20", failing_jobs()),
+        jobs("10", failing_jobs()),
         log(
             "20",
             fail_log(
@@ -449,11 +647,88 @@ fn delta_against_the_previous_branch_run_splits_new_fixed_and_still() {
     );
 }
 
+/// A red current run against a red previous run with tests; `current_log` is the gh answer
+/// for the current run's failed-step log.
+fn delta_with_current_log(name: &str, current_log: Value) -> Ran {
+    let bench = Bench::new(name, CONFIG);
+    let base = bench.head();
+    let head = bench.commit("second");
+    let current = run(20, &head, "completed", "failure", "2030-01-01T15:00:00Z");
+    let earlier = run(10, &base, "completed", "failure", "2030-01-01T14:00:00Z");
+    bench.script(vec![
+        auth_ok(),
+        head_runs(&head, vec![ok(json!([current]).to_string())]),
+        branch_runs(json!([current, earlier])),
+        jobs("20", failing_jobs()),
+        jobs("10", failing_jobs()),
+        entry(&["run", "view", "20", "--log-failed"], vec![current_log]),
+        log(
+            "10",
+            fail_log(
+                "build (windows-latest)",
+                "Bun tests",
+                &["b > two", "c > three"],
+            ),
+        ),
+    ]);
+    bench.run(&["ci", "status"], true, &[])
+}
+
+#[test]
+fn unreadable_current_log_invents_no_fixed_test() {
+    let ran = delta_with_current_log(
+        "ci-delta-unreadable",
+        json!({ "exit": 1, "stdout": "", "stderr": "log not found\n" }),
+    );
+    assert_eq!(ran.code, 1, "{}", ran.envelope);
+    let w = workflow(&ran.envelope);
+    assert_eq!(w["previous"]["id"], 10);
+    empty_delta(w);
+    assert!(ran.warned("unavailable"), "{}", ran.envelope);
+    assert!(ran.warned("delta"), "{}", ran.envelope);
+}
+
+#[test]
+fn red_step_without_fail_lines_invents_no_fixed_test() {
+    let text = "build (windows-latest)\tBun tests\t2030-01-01T15:05:00.0000000Z ##[error]The action 'Bun tests' has timed out after 5 minutes.\n";
+    let ran = delta_with_current_log("ci-delta-timeout", ok(text));
+    assert_eq!(ran.code, 1, "{}", ran.envelope);
+    let w = workflow(&ran.envelope);
+    empty_delta(w);
+    assert!(ran.warned("delta"), "{}", ran.envelope);
+}
+
+#[test]
+fn cancelled_previous_run_is_skipped_and_invents_no_new_test() {
+    let bench = Bench::new("ci-delta-cancelled", CONFIG);
+    let base = bench.head();
+    let head = bench.commit("second");
+    let current = run(20, &head, "completed", "failure", "2030-01-01T15:00:00Z");
+    let cancelled = run(15, &base, "completed", "cancelled", "2030-01-01T14:00:00Z");
+    bench.script(vec![
+        auth_ok(),
+        head_runs(&head, vec![ok(json!([current]).to_string())]),
+        branch_runs(json!([current, cancelled])),
+        jobs("20", failing_jobs()),
+        jobs("15", json!([])),
+        log(
+            "20",
+            fail_log("build (windows-latest)", "Bun tests", &["a > one"]),
+        ),
+        log("15", String::new()),
+    ]);
+    let ran = bench.run(&["ci", "status"], true, &[]);
+    assert_eq!(ran.code, 1, "{}", ran.envelope);
+    let w = workflow(&ran.envelope);
+    assert!(w.get("previous").is_none(), "{w}");
+    empty_delta(w);
+}
+
 #[test]
 fn run_in_progress_without_wait_exits_5() {
     let bench = Bench::new("ci-pending", CONFIG);
-    let head = git(&bench.repo, &["rev-parse", "HEAD"]);
-    let pending = json!([run(3, &head, "in_progress", "", "2026-12-10T15:00:00Z")]);
+    let head = bench.head();
+    let pending = json!([run(3, &head, "in_progress", "", "2030-01-01T15:00:00Z")]);
     bench.script(vec![
         auth_ok(),
         head_runs(&head, vec![ok(pending.to_string())]),
@@ -471,7 +746,7 @@ fn run_in_progress_without_wait_exits_5() {
 #[test]
 fn no_run_for_head_nor_branch_exits_6() {
     let bench = Bench::new("ci-none", CONFIG);
-    let head = git(&bench.repo, &["rev-parse", "HEAD"]);
+    let head = bench.head();
     bench.script(vec![
         auth_ok(),
         head_runs(&head, vec![ok("[]")]),
@@ -523,6 +798,15 @@ fn unauthenticated_gh_exits_3() {
         "{}",
         ran.envelope
     );
+    assert!(
+        ran.stdout
+            .lines()
+            .last()
+            .unwrap_or("")
+            .starts_with("exit 3   verdict "),
+        "{}",
+        ran.stdout
+    );
     let verdict = ran.verdict();
     assert_eq!(verdict["exit_code"], 3, "{verdict}");
     assert_eq!(verdict["reason"], ran.envelope["reason"]);
@@ -532,13 +816,13 @@ fn unauthenticated_gh_exits_3() {
 #[test]
 fn verdict_file_under_runs_matches_the_json_envelope() {
     let bench = Bench::new("ci-verdict", CONFIG);
-    let head = git(&bench.repo, &["rev-parse", "HEAD"]);
+    let head = bench.head();
     let green = json!([run(
         7,
         &head,
         "completed",
         "success",
-        "2026-12-10T15:00:00Z"
+        "2030-01-01T15:00:00Z"
     )]);
     bench.script(vec![
         auth_ok(),
@@ -563,16 +847,49 @@ fn verdict_file_under_runs_matches_the_json_envelope() {
 }
 
 #[test]
+fn unwritable_json_destination_leaves_an_error_verdict() {
+    let bench = Bench::new("ci-json-unwritable", CONFIG);
+    let head = bench.head();
+    let green = json!([run(
+        7,
+        &head,
+        "completed",
+        "success",
+        "2030-01-01T15:00:00Z"
+    )]);
+    bench.script(vec![
+        auth_ok(),
+        head_runs(&head, vec![ok(green.to_string())]),
+        branch_runs(green),
+    ]);
+    let output = bench
+        .command(true, &[])
+        .arg("--json")
+        .arg(bench.home.join("no-such-dir").join("out.json"))
+        .args(["ci", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let verdict = bench.runs_verdict();
+    assert_eq!(verdict["exit_code"], 3, "{verdict}");
+    assert_eq!(verdict["verdict"], "error");
+    assert!(
+        verdict["reason"].as_str().unwrap().contains("no-such-dir"),
+        "{verdict}"
+    );
+}
+
+#[test]
 fn wait_polls_until_the_run_completes() {
     let bench = Bench::new("ci-wait", CONFIG);
-    let head = git(&bench.repo, &["rev-parse", "HEAD"]);
-    let pending = json!([run(4, &head, "in_progress", "", "2026-12-10T15:00:00Z")]);
+    let head = bench.head();
+    let pending = json!([run(4, &head, "in_progress", "", "2030-01-01T15:00:00Z")]);
     let done = json!([run(
         4,
         &head,
         "completed",
         "success",
-        "2026-12-10T15:00:00Z"
+        "2030-01-01T15:00:00Z"
     )]);
     bench.script(vec![
         auth_ok(),
@@ -605,8 +922,8 @@ fn wait_polls_until_the_run_completes() {
 #[test]
 fn wait_past_its_timeout_exits_5_with_a_warning() {
     let bench = Bench::new("ci-wait-timeout", CONFIG);
-    let head = git(&bench.repo, &["rev-parse", "HEAD"]);
-    let pending = json!([run(4, &head, "queued", "", "2026-12-10T15:00:00Z")]);
+    let head = bench.head();
+    let pending = json!([run(4, &head, "queued", "", "2030-01-01T15:00:00Z")]);
     bench.script(vec![
         auth_ok(),
         head_runs(&head, vec![ok(pending.to_string())]),
@@ -620,45 +937,187 @@ fn wait_past_its_timeout_exits_5_with_a_warning() {
     assert_eq!(ran.code, 5, "{}", ran.envelope);
     assert_eq!(workflow(&ran.envelope)["run"]["status"], "queued");
     assert!(
-        strings(&ran.envelope["warnings"])
-            .iter()
-            .any(|w| w.contains("still running after --timeout")),
+        ran.warned("still running after --timeout"),
         "{}",
         ran.envelope
     );
 }
 
 #[test]
-fn poll_interval_that_is_not_a_positive_number_is_a_usage_error() {
+fn wait_intervals_that_are_not_a_positive_number_are_usage_errors() {
     let bench = Bench::new("ci-bad-poll", CONFIG);
     bench.script(vec![auth_ok()]);
-    for value in ["abc", "0", "-5"] {
-        let ran = bench.run(
-            &["ci", "status", "--wait"],
-            true,
-            &[("DOKIMASIA_CI_POLL_MS", value)],
-        );
-        assert_eq!(ran.code, 2, "{value}: {}", ran.envelope);
-        assert_eq!(ran.envelope["verdict"], "error");
-        assert!(
-            ran.envelope["reason"]
-                .as_str()
-                .unwrap()
-                .contains("DOKIMASIA_CI_POLL_MS"),
-            "{}",
-            ran.envelope
-        );
+    for key in ["DOKIMASIA_CI_POLL_MS", "DOKIMASIA_CI_GRACE_MS"] {
+        for value in ["abc", "0", "-5"] {
+            let ran = bench.run(&["ci", "status", "--wait"], true, &[(key, value)]);
+            assert_eq!(ran.code, 2, "{key}={value}: {}", ran.envelope);
+            assert_eq!(ran.envelope["verdict"], "error");
+            assert!(
+                ran.envelope["reason"].as_str().unwrap().contains(key),
+                "{}",
+                ran.envelope
+            );
+        }
     }
     assert!(bench.calls().is_empty(), "{:?}", bench.calls());
 }
 
-/// A reduced capture of real gh output: the log-failed steps of one job carry gh's
-/// `UNKNOWN STEP` label, each job log opens with a BOM, a line can hold a fourth tab, bun
-/// repeats its failures, and the other job's step timed out with no `(fail)` line.
 #[test]
-fn real_gh_capture_attributes_fail_lines_to_the_single_failed_step() {
-    let bench = Bench::new("ci-real-capture", CONFIG);
-    let base = git(&bench.repo, &["rev-parse", "HEAD"]);
+fn gh_gets_neither_gh_repo_nor_the_project_env() {
+    let config = "schema = 1\n\n[env]\nset = { FOO = \"1\" }\n\n[ci]\nprovider = \"github\"\nworkflows = [\"build\"]\n";
+    let bench = Bench::new("ci-gh-env", config);
+    let head = bench.head();
+    let green = json!([run(
+        7,
+        &head,
+        "completed",
+        "success",
+        "2030-01-01T15:00:00Z"
+    )]);
+    bench.script(vec![
+        auth_ok(),
+        head_runs(&head, vec![ok(green.to_string())]),
+        branch_runs(green),
+    ]);
+    let ran = bench.run(
+        &["ci", "status"],
+        true,
+        &[
+            ("GH_REPO", "someone/elsewhere"),
+            (
+                "FAKE_GH_ENV_KEYS",
+                "GH_REPO,FOO,GH_PROMPT_DISABLED,NO_COLOR",
+            ),
+        ],
+    );
+    assert_eq!(ran.code, 0, "{}", ran.envelope);
+    let seen: BTreeSet<String> = lines_of(&bench.gh.join("env.log")).into_iter().collect();
+    let expected: BTreeSet<String> = [
+        "GH_REPO=<unset>",
+        "FOO=<unset>",
+        "GH_PROMPT_DISABLED=1",
+        "NO_COLOR=1",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn discovered_workflows_skip_ignored_ones_and_say_how_they_were_found() {
+    let config = "schema = 1\n\n[ci]\nprovider = \"github\"\nignore = [\"release\"]\n";
+    let bench = Bench::new("ci-discovered", config);
+    let head = bench.head();
+    let build = run(7, &head, "completed", "success", "2030-01-01T15:00:00Z");
+    let mut release = run(8, &head, "completed", "failure", "2030-01-01T15:00:00Z");
+    release["workflowName"] = json!("release");
+    bench.script(vec![
+        auth_ok(),
+        commit_runs(&head, json!([build, release])),
+        branch_runs(json!([build])),
+    ]);
+    let ran = bench.run(&["ci", "status"], true, &[]);
+    assert_eq!(ran.code, 0, "{}", ran.envelope);
+    let names: Vec<&str> = ran.envelope["result"]["workflows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["build"]);
+    assert!(ran.warned("only workflows with a run"), "{}", ran.envelope);
+}
+
+#[test]
+fn truncated_gh_json_exits_3() {
+    let bench = Bench::new("ci-truncated", CONFIG);
+    let head = bench.head();
+    bench.script(vec![
+        auth_ok(),
+        head_runs(&head, vec![ok("[{\"databaseId\": 1,")]),
+    ]);
+    let ran = bench.run(&["ci", "status"], true, &[]);
+    assert_eq!(ran.code, 3, "{}", ran.envelope);
+    assert!(
+        ran.envelope["reason"]
+            .as_str()
+            .unwrap()
+            .contains("unexpected JSON"),
+        "{}",
+        ran.envelope
+    );
+}
+
+#[test]
+fn completed_run_without_a_conclusion_is_red() {
+    for (name, conclusion) in [
+        ("ci-null-conclusion", Value::Null),
+        ("ci-empty-conclusion", json!("")),
+    ] {
+        let bench = Bench::new(name, CONFIG);
+        let head = bench.head();
+        let mut done = run(6, &head, "completed", "", "2030-01-01T15:00:00Z");
+        done["conclusion"] = conclusion;
+        bench.script(vec![
+            auth_ok(),
+            head_runs(&head, vec![ok(json!([done]).to_string())]),
+            branch_runs(json!([done])),
+            jobs("6", json!([])),
+            log("6", String::new()),
+        ]);
+        let ran = bench.run(&["ci", "status"], true, &[]);
+        assert_eq!(ran.code, 1, "{name}: {}", ran.envelope);
+    }
+}
+
+#[test]
+fn unknown_step_lines_of_a_job_with_two_red_steps_stay_apart() {
+    let bench = Bench::new("ci-two-red-steps", CONFIG);
+    let head = bench.head();
+    let red = json!([run(
+        9,
+        &head,
+        "completed",
+        "failure",
+        "2030-01-01T15:00:00Z"
+    )]);
+    bench.script(vec![
+        auth_ok(),
+        head_runs(&head, vec![ok(red.to_string())]),
+        branch_runs(red),
+        jobs(
+            "9",
+            json!([{ "name": "build", "conclusion": "failure", "steps": [
+                { "name": "unit", "conclusion": "failure" },
+                { "name": "e2e", "conclusion": "failure" },
+            ]}]),
+        ),
+        log("9", fail_log("build", "UNKNOWN STEP", &["x > breaks"])),
+    ]);
+    let ran = bench.run(&["ci", "status"], true, &[]);
+    assert_eq!(ran.code, 1, "{}", ran.envelope);
+    assert_eq!(
+        failing(workflow(&ran.envelope)),
+        [
+            ("build".to_string(), "unit".to_string(), vec![]),
+            ("build".to_string(), "e2e".to_string(), vec![]),
+            (
+                "build".to_string(),
+                "UNKNOWN STEP".to_string(),
+                vec!["x > breaks".to_string()]
+            ),
+        ]
+    );
+}
+
+/// A synthetic capture shaped like real gh output: the log-failed steps of one job carry
+/// gh's `UNKNOWN STEP` label, each job log opens with a BOM, a line can hold a fourth tab,
+/// bun repeats its failures, and the other job's step timed out with no `(fail)` line.
+#[test]
+fn gh_capture_attributes_fail_lines_to_the_single_failed_step() {
+    let bench = Bench::new("ci-capture", CONFIG);
+    let base = bench.head();
     let head = bench.commit("second");
     let runs: Vec<Value> = serde_json::from_str(
         &include_str!("fixtures/gh/runs.json")
@@ -667,43 +1126,36 @@ fn real_gh_capture_attributes_fail_lines_to_the_single_failed_step() {
     )
     .unwrap();
     let log_text = include_str!("fixtures/gh/log-failed.txt").to_string();
+    let jobs_text = include_str!("fixtures/gh/jobs.json");
     bench.script(vec![
         auth_ok(),
         head_runs(&head, vec![ok(json!([runs[0]]).to_string())]),
         branch_runs(json!(runs)),
         entry(
-            &["run", "view", "48630410721", "--json", "jobs"],
-            vec![ok(include_str!("fixtures/gh/jobs.json"))],
+            &["run", "view", "9000000002", "--json", "jobs"],
+            vec![ok(jobs_text)],
         ),
-        log("48630410721", log_text.clone()),
-        log("48604967300", log_text),
+        entry(
+            &["run", "view", "9000000001", "--json", "jobs"],
+            vec![ok(jobs_text)],
+        ),
+        log("9000000002", log_text.clone()),
+        log("9000000001", log_text),
     ]);
     let ran = bench.run(&["ci", "status"], true, &[]);
     assert_eq!(ran.code, 1, "{}", ran.envelope);
     let w = workflow(&ran.envelope);
-    assert_eq!(w["run"]["id"], 48630410721u64);
-    assert_eq!(w["run"]["duration_s"], 2018);
-    let failing: Vec<(String, String, Vec<String>)> = w["failing"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|f| {
-            (
-                f["job"].as_str().unwrap().to_string(),
-                f["step"].as_str().unwrap().to_string(),
-                strings(&f["tests"]),
-            )
-        })
-        .collect();
+    assert_eq!(w["run"]["id"], 9000000002u64);
+    assert_eq!(w["run"]["duration_s"], 1200);
     assert_eq!(
-        failing,
+        failing(w),
         [
             (
                 "build (ubuntu-latest)".to_string(),
                 "Bun tests (integration)".to_string(),
                 vec![
                     "suite beta > (unnamed)".to_string(),
-                    "an oversized answer is cut and read as empty".to_string(),
+                    "suite beta > cuts an oversized answer".to_string(),
                 ],
             ),
             (
@@ -713,40 +1165,31 @@ fn real_gh_capture_attributes_fail_lines_to_the_single_failed_step() {
             ),
         ]
     );
-    assert_eq!(w["previous"]["id"], 48604967300u64);
-    assert_eq!(strings(&w["delta"]["still"]).len(), 2);
+    assert_eq!(w["previous"]["id"], 9000000001u64);
+    empty_delta(w);
+    assert!(ran.warned("delta"), "{}", ran.envelope);
     assert!(
-        ran.stdout
-            .contains("tile launcher (windows) pass | build (macos-latest) pass"),
+        ran.stdout.contains("lint pass | build (macos-latest) pass"),
         "{}",
         ran.stdout
     );
 }
 
+/// Runs `ci status --wait` under the `console-events` helper on its own hidden console: a
+/// Ctrl-C is sent once the fake gh has been started `count` times. Returns the helper's
+/// report lines and the `--json` envelope.
 #[cfg(windows)]
-#[test]
-fn ctrl_c_during_wait_exits_130_with_its_envelope() {
+fn interrupt(bench: &Bench, count: &str) -> (Vec<String>, Value) {
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-    let bench = Bench::new("ci-ctrl-c", CONFIG);
-    let head = git(&bench.repo, &["rev-parse", "HEAD"]);
-    let pending = json!([run(4, &head, "in_progress", "", "2026-12-10T15:00:00Z")]);
-    bench.script(vec![
-        auth_ok(),
-        head_runs(&head, vec![ok(pending.to_string())]),
-        branch_runs(pending),
-    ]);
     let pidfile = bench.gh.join("gh.pids");
     let json = bench.home.join("envelope.json");
     let started = Instant::now();
-    // Its own hidden console: the event reaches the helper and dokimasia, not this test. It
-    // is sent once gh has answered the three calls of the first poll; the next poll is a
-    // minute away, so only the interrupt can end the wait in time.
     let output = Command::new(probe_exe())
         .args(["console-events", "clear"])
         .arg(&pidfile)
-        .args(["3", "c"])
+        .args([count, "c"])
         .arg(env!("CARGO_BIN_EXE_dokimasia"))
         .arg("--json")
         .arg(&json)
@@ -760,16 +1203,48 @@ fn ctrl_c_during_wait_exits_130_with_its_envelope() {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(25));
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
-    assert_eq!(
-        lines,
-        ["130"],
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(started.elapsed() < Duration::from_secs(20));
-    let envelope: Value = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
+    let lines = stdout.lines().map(|l| l.trim().to_string()).collect();
+    let envelope = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
+    (lines, envelope)
+}
+
+#[cfg(windows)]
+#[test]
+fn ctrl_c_during_wait_exits_130_with_its_envelope() {
+    let bench = Bench::new("ci-ctrl-c", CONFIG);
+    let head = bench.head();
+    let pending = json!([run(4, &head, "in_progress", "", "2030-01-01T15:00:00Z")]);
+    bench.script(vec![
+        auth_ok(),
+        head_runs(&head, vec![ok(pending.to_string())]),
+        branch_runs(pending),
+    ]);
+    // Sent once gh has answered the three calls of the first poll; the next poll is a
+    // minute away, so only the interrupt can end the wait in time.
+    let (lines, envelope) = interrupt(&bench, "3");
+    assert_eq!(lines, ["130"]);
     assert_eq!(envelope["exit_code"], 130, "{envelope}");
     assert_eq!(envelope["verdict"], "error");
+}
+
+#[cfg(windows)]
+#[test]
+fn ctrl_c_during_a_gh_call_records_130_in_the_verdict() {
+    let bench = Bench::new("ci-ctrl-c-gh", CONFIG);
+    let head = bench.head();
+    bench.script(vec![
+        auth_ok(),
+        head_runs(
+            &head,
+            vec![json!({ "exit": 0, "stdout": "[]", "stderr": "", "sleep_ms": 15000 })],
+        ),
+        branch_runs(json!([])),
+    ]);
+    // The second gh call, the run list, sleeps: the Ctrl-C lands while it runs.
+    let (lines, envelope) = interrupt(&bench, "2");
+    assert_eq!(lines, ["130"]);
+    assert_eq!(envelope["exit_code"], 130, "{envelope}");
+    assert_eq!(bench.runs_verdict()["exit_code"], 130);
 }

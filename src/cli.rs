@@ -114,6 +114,10 @@ pub enum CiCommand {
 /// Milliseconds between two polls of `ci status --wait`, replacing the default.
 const CI_POLL_ENV: &str = "DOKIMASIA_CI_POLL_MS";
 const CI_POLL: Duration = Duration::from_secs(30);
+/// Milliseconds `ci status --wait` polls for a run of the commit to appear, replacing the
+/// default.
+const CI_GRACE_ENV: &str = "DOKIMASIA_CI_GRACE_MS";
+const CI_GRACE: Duration = Duration::from_secs(120);
 
 pub const AGENT_HELP: &str = "\
 dokimasia: deterministic verification runs; every command prints at most 20 lines.
@@ -307,28 +311,32 @@ fn execute(
                 }
                 outcome => outcome,
             };
-            match outcome {
-                Ok(outcome) => finish(
-                    cli.json.as_deref(),
-                    "ci",
-                    run_id.to_string(),
-                    Some(opened.project),
-                    started,
-                    outcome,
-                    Some(&files),
-                ),
-                Err(failure) => {
+            outcome
+                .and_then(|outcome| {
+                    finish(
+                        cli.json.as_deref(),
+                        "ci",
+                        run_id.to_string(),
+                        Some(opened.project.clone()),
+                        started,
+                        outcome,
+                        Some(&files),
+                    )
+                })
+                .inspect_err(|failure| {
                     let envelope =
-                        failure_envelope("ci", run_id, Some(opened.project), started, &failure);
+                        failure_envelope("ci", run_id, Some(opened.project), started, failure);
                     match state::write_verdict(&files, &envelope) {
-                        Ok(()) => println!("verdict {}", files.verdict().display()),
+                        Ok(()) => println!(
+                            "exit {}   verdict {}",
+                            failure.code.code(),
+                            files.verdict().display()
+                        ),
                         Err(e) => {
                             eprintln!("dokimasia: cannot write {}: {e}", files.verdict().display())
                         }
                     }
-                    Err(failure)
-                }
-            }
+                })
         }
         Command::Lot(command) => {
             let opened = open_project(&cwd, project)?;
@@ -447,8 +455,13 @@ fn ci_status(
         )
     })?;
     let source = Source::open(&opened.root)?;
-    let head = source.rev_parse(sha.unwrap_or("HEAD"))?;
+    let checkout_head = source.rev_parse("HEAD")?;
+    let head = match sha {
+        Some(rev) => source.rev_parse(rev)?,
+        None => checkout_head.clone(),
+    };
     let query = ci::Query {
+        is_checkout_head: head == checkout_head,
         head: head.clone(),
         branch: source.branch()?,
         workflows: section.workflows.clone(),
@@ -456,14 +469,25 @@ fn ci_status(
     };
     let gh = ci::SystemGh {
         cwd: opened.root.clone(),
-        env: doctor::env_policy(&opened.config.env),
         cancel: cancel.clone(),
     };
-    let behind = |run_sha: &str| source.count_commits(run_sha, &head).ok();
+    // The run commit is resolved first: a Usage failure means it is not in the local history.
+    let behind = |run_sha: &str| {
+        source
+            .count_commits(run_sha, &head)
+            .map_err(|f| match f.code {
+                ExitCode::Usage => format!(
+                    "run commit {} is not in the local history",
+                    run_sha.get(..7).unwrap_or(run_sha)
+                ),
+                _ => f.reason,
+            })
+    };
     let wait = if wait {
         Some(ci::Wait {
             timeout: Duration::from_secs(timeout.saturating_mul(60)),
-            interval: ci_poll()?,
+            interval: wait_ms(CI_POLL_ENV, CI_POLL)?,
+            grace: wait_ms(CI_GRACE_ENV, CI_GRACE)?,
         })
     } else {
         None
@@ -477,15 +501,15 @@ fn ci_status(
     })
 }
 
-fn ci_poll() -> Result<Duration, Failure> {
-    let Some(value) = std::env::var_os(CI_POLL_ENV) else {
-        return Ok(CI_POLL);
+fn wait_ms(key: &str, default: Duration) -> Result<Duration, Failure> {
+    let Some(value) = std::env::var_os(key) else {
+        return Ok(default);
     };
     match value.to_str().and_then(|ms| ms.parse::<u64>().ok()) {
         Some(ms) if ms > 0 => Ok(Duration::from_millis(ms)),
         _ => Err(Failure::new(
             ExitCode::Usage,
-            format!("{CI_POLL_ENV}={value:?}: expected a positive number of milliseconds"),
+            format!("{key}={value:?}: expected a positive number of milliseconds"),
         )),
     }
 }
@@ -539,32 +563,36 @@ fn finish<R: Serialize>(
         outcome.result,
     );
     envelope.warnings = outcome.warnings;
-    let lines = match verdict {
-        Some(files) => {
-            state::write_verdict(files, &envelope).map_err(|e| {
-                Failure::new(
-                    ExitCode::Environment,
-                    format!("{}: {e}", files.verdict().display()),
-                )
-            })?;
-            let last = format!(
-                "exit {}   verdict {}",
-                outcome.code.code(),
-                files.verdict().display()
-            );
-            // Placed first so that the cap keeps it, then moved to the end.
-            let mut lines = contract::cap_summary([vec![last], outcome.lines].concat());
-            lines.rotate_left(1);
-            lines
-        }
-        None => contract::cap_summary(outcome.lines),
+    let write_json = || match json {
+        Some(path) => contract::write_json_atomic(path, &envelope)
+            .map_err(|e| Failure::new(ExitCode::Environment, format!("{}: {e}", path.display()))),
+        None => Ok(()),
     };
+    let Some(files) = verdict else {
+        for line in contract::cap_summary(outcome.lines) {
+            println!("{line}");
+        }
+        write_json()?;
+        return Ok(outcome.code);
+    };
+    // The verdict comes last, so it never says green while the command fails on --json.
+    write_json()?;
+    state::write_verdict(files, &envelope).map_err(|e| {
+        Failure::new(
+            ExitCode::Environment,
+            format!("{}: {e}", files.verdict().display()),
+        )
+    })?;
+    let last = format!(
+        "exit {}   verdict {}",
+        outcome.code.code(),
+        files.verdict().display()
+    );
+    // Placed first so that the cap keeps it, then moved to the end.
+    let mut lines = contract::cap_summary([vec![last], outcome.lines].concat());
+    lines.rotate_left(1);
     for line in lines {
         println!("{line}");
-    }
-    if let Some(path) = json {
-        contract::write_json_atomic(path, &envelope)
-            .map_err(|e| Failure::new(ExitCode::Environment, format!("{}: {e}", path.display())))?;
     }
     Ok(outcome.code)
 }

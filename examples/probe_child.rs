@@ -94,20 +94,30 @@ fn console_events(flag: &str, pidfile: &Path, count: usize, events: &str, comman
 }
 
 /// Answers from `$FAKE_GH_DIR/script.json`: `[{"args": [...], "responses": [{"exit",
-/// "stdout", "stderr"}]}]`, where `"*"` matches any one argument. The n-th matching call gets
-/// the n-th response, the last one repeating. Every call is appended to `calls.log`, and its
-/// pid to `$FAKE_GH_PIDFILE` when set.
+/// "stdout", "stderr", "sleep_ms"}]}]`, args matched exactly. The n-th matching call gets the
+/// n-th response, the last one repeating. Every call is appended to `calls.log`, its pid to
+/// `$FAKE_GH_PIDFILE` when set, and `KEY=value` (or `KEY=<unset>`) to `env.log` for each key
+/// of the comma list `$FAKE_GH_ENV_KEYS`.
 fn fake_gh(args: &[String]) {
     if let Some(pidfile) = env::var_os("FAKE_GH_PIDFILE") {
         record(Path::new(&pidfile));
     }
     let dir = PathBuf::from(env::var_os("FAKE_GH_DIR").expect("FAKE_GH_DIR"));
-    let mut log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("calls.log"))
-        .expect("calls.log");
-    writeln!(log, "{}", args.join(" ")).expect("calls.log write");
+    let append = |name: &str, line: String| {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(name))
+            .expect(name);
+        writeln!(file, "{line}").expect(name);
+    };
+    append("calls.log", args.join(" "));
+    for key in env::var("FAKE_GH_ENV_KEYS").unwrap_or_default().split(',') {
+        if !key.is_empty() {
+            let value = env::var(key).unwrap_or_else(|_| "<unset>".to_string());
+            append("env.log", format!("{key}={value}"));
+        }
+    }
     let script: Vec<serde_json::Value> =
         serde_json::from_slice(&fs::read(dir.join("script.json")).expect("script.json"))
             .expect("script.json parse");
@@ -118,9 +128,7 @@ fn fake_gh(args: &[String]) {
             .iter()
             .map(|a| a.as_str().expect("arg"))
             .collect();
-        let matches = pattern.len() == args.len()
-            && pattern.iter().zip(args).all(|(p, a)| *p == "*" || p == a);
-        if !matches {
+        if pattern != args {
             continue;
         }
         let counter = dir.join(format!("count-{index}"));
@@ -130,7 +138,13 @@ fn fake_gh(args: &[String]) {
             .unwrap_or(0);
         fs::write(&counter, (count + 1).to_string()).expect("counter");
         let responses = entry["responses"].as_array().expect("responses");
-        let response = &responses[count.min(responses.len() - 1)];
+        let Some(response) = responses.get(count.min(responses.len().saturating_sub(1))) else {
+            eprintln!("fake gh: no response for {args:?}");
+            std::process::exit(98);
+        };
+        if let Some(ms) = response["sleep_ms"].as_u64() {
+            sleep(Duration::from_millis(ms));
+        }
         print!("{}", response["stdout"].as_str().unwrap_or(""));
         eprint!("{}", response["stderr"].as_str().unwrap_or(""));
         std::process::exit(response["exit"].as_i64().unwrap_or(0) as i32);

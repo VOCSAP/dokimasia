@@ -102,13 +102,25 @@ pub trait Gh {
     fn call(&self, args: &[&str]) -> Result<Vec<u8>, Failure>;
 }
 
-/// The `gh` on PATH. It runs from the project root, the one cwd inside the source besides
-/// `affected --run` and the doctor probes, because it resolves the repository from the
+/// The `gh` on PATH, run from the project root because gh resolves the repository from the
 /// checkout remotes, which it only reads. Authentication stays with gh: no token passes here.
 pub struct SystemGh {
     pub cwd: PathBuf,
-    pub env: EnvPolicy,
     pub cancel: Cancel,
+}
+
+/// gh's own environment, not the project's `[env]`: `GH_REPO` would point gh at another
+/// repository than the checkout's, and gh must never prompt nor colour its output.
+fn gh_env() -> EnvPolicy {
+    EnvPolicy {
+        inherit: true,
+        purge_prefixes: Vec::new(),
+        purge_exact: vec!["GH_REPO".to_string()],
+        set: vec![
+            ("GH_PROMPT_DISABLED".into(), "1".into()),
+            ("NO_COLOR".into(), "1".into()),
+        ],
+    }
 }
 
 impl Gh for SystemGh {
@@ -120,7 +132,7 @@ impl Gh for SystemGh {
         let spec = Spec {
             argv,
             cwd: self.cwd.clone(),
-            env: self.env.clone(),
+            env: gh_env(),
             timeout: Some(GH_TIMEOUT),
             output: Output::Capture {
                 limit: GH_OUTPUT_LIMIT,
@@ -157,6 +169,9 @@ impl Gh for SystemGh {
 pub struct Query {
     /// 40-hex commit name.
     pub head: String,
+    /// Whether `head` is the checked-out commit: only then does the branch's last run stand
+    /// in, as context, for a workflow that has no run for it.
+    pub is_checkout_head: bool,
     pub branch: Option<String>,
     /// Empty: every workflow with a run for `head`.
     pub workflows: Vec<String>,
@@ -166,6 +181,8 @@ pub struct Query {
 pub struct Wait {
     pub timeout: Duration,
     pub interval: Duration,
+    /// How long a workflow without a run for `head` is polled for one, within `timeout`.
+    pub grace: Duration,
 }
 
 pub struct Report {
@@ -173,13 +190,15 @@ pub struct Report {
     pub code: ExitCode,
     pub warnings: Vec<String>,
     pending: bool,
+    missing: bool,
 }
 
-/// `behind` counts the commits from a run commit to `head`, `None` when it cannot.
+/// `behind` counts the commits from a run commit to `head`, or says why it cannot. The exit
+/// code follows the runs of `head` only; a branch run shown in their place never sets it.
 pub fn status(
     query: &Query,
     gh: &dyn Gh,
-    behind: &dyn Fn(&str) -> Option<u64>,
+    behind: &dyn Fn(&str) -> Result<u64, String>,
     wait: Option<&Wait>,
     cancel: &Cancel,
 ) -> Result<Report, Failure> {
@@ -190,14 +209,18 @@ pub fn status(
         let Some(wait) = wait else {
             return Ok(report);
         };
-        if !report.pending {
+        let elapsed = started.elapsed();
+        let awaiting_a_run = report.missing && elapsed < wait.grace;
+        if !report.pending && !awaiting_a_run {
             return Ok(report);
         }
-        if started.elapsed() >= wait.timeout {
-            report.warnings.push(format!(
-                "still running after --timeout {} min",
-                wait.timeout.as_secs() / 60
-            ));
+        if elapsed >= wait.timeout {
+            if report.pending {
+                report.warnings.push(format!(
+                    "still running after --timeout {} min",
+                    wait.timeout.as_secs() / 60
+                ));
+            }
             return Ok(report);
         }
         pause(wait.interval, cancel)?;
@@ -300,11 +323,16 @@ fn json<T: for<'de> Deserialize<'de>>(gh: &dyn Gh, args: &[&str]) -> Result<T, F
 fn collect(
     query: &Query,
     gh: &dyn Gh,
-    behind: &dyn Fn(&str) -> Option<u64>,
+    behind: &dyn Fn(&str) -> Result<u64, String>,
 ) -> Result<Report, Failure> {
     let ignored = |name: &str| query.ignore.iter().any(|i| i == name);
+    let mut warnings = Vec::new();
     let mut targets: Vec<(String, Vec<GhRun>)> = Vec::new();
     if query.workflows.is_empty() {
+        warnings.push(format!(
+            "no workflows listed in [ci]: only workflows with a run for {} are shown",
+            short(&query.head)
+        ));
         let runs: Vec<GhRun> = json(
             gh,
             &[
@@ -348,16 +376,20 @@ fn collect(
         }
     }
 
-    let mut warnings = Vec::new();
     let mut workflows = Vec::new();
     for (name, for_head) in targets {
         workflows.push(workflow(query, gh, behind, name, for_head, &mut warnings)?);
     }
-    let runs: Vec<&RunInfo> = workflows.iter().filter_map(|w| w.run.as_ref()).collect();
-    let pending = runs.iter().any(|r| r.status != RunStatus::Completed);
-    let code = if runs.is_empty() {
+    let head_runs: Vec<&RunInfo> = workflows
+        .iter()
+        .filter_map(|w| w.run.as_ref())
+        .filter(|r| r.for_head)
+        .collect();
+    let missing = workflows.is_empty() || head_runs.len() < workflows.len();
+    let pending = head_runs.iter().any(|r| r.status != RunStatus::Completed);
+    let code = if head_runs.is_empty() {
         ExitCode::NothingToRead
-    } else if runs
+    } else if head_runs
         .iter()
         .any(|r| r.status == RunStatus::Completed && !is_green(r.conclusion.as_deref()))
     {
@@ -376,13 +408,14 @@ fn collect(
         code,
         warnings,
         pending,
+        missing,
     })
 }
 
 fn workflow(
     query: &Query,
     gh: &dyn Gh,
-    behind: &dyn Fn(&str) -> Option<u64>,
+    behind: &dyn Fn(&str) -> Result<u64, String>,
     name: String,
     for_head: Vec<GhRun>,
     warnings: &mut Vec<String>,
@@ -407,7 +440,14 @@ fn workflow(
     };
     let (run, note) = match for_head.into_iter().next() {
         Some(run) => (Some(run), None),
-        None => (branch_runs.first().cloned(), Some(Note::NoRunForHead)),
+        None if query.is_checkout_head => (branch_runs.first().cloned(), Some(Note::NoRunForHead)),
+        None => {
+            warnings.push(format!(
+                "{name}: no run for {}; --sha is not HEAD, so no branch run stands in",
+                short(&query.head)
+            ));
+            (None, Some(Note::NoRunForHead))
+        }
     };
     let mut out = Workflow {
         name,
@@ -426,15 +466,13 @@ fn workflow(
     let commits_behind = if for_head {
         Some(0)
     } else {
-        let count = behind(&run.head_sha);
-        if count.is_none() {
-            warnings.push(format!(
-                "{}: commits behind unknown, run commit {} is not in the local history",
-                out.name,
-                short(&run.head_sha)
-            ));
+        match behind(&run.head_sha) {
+            Ok(count) => Some(count),
+            Err(reason) => {
+                warnings.push(format!("{}: commits behind unknown: {reason}", out.name));
+                None
+            }
         }
-        count
     };
     out.run = Some(RunInfo {
         id: run.database_id,
@@ -452,82 +490,29 @@ fn workflow(
         duration_s: duration(&run),
     });
 
-    let mut current = BTreeSet::new();
-    if run.red() {
-        let id = run.database_id.to_string();
-        let jobs: GhJobs = json(gh, &["run", "view", &id, "--json", "jobs"])?;
-        for job in &jobs.jobs {
-            if !red_conclusion(job.conclusion.as_deref()) {
-                if is_green(job.conclusion.as_deref()) {
-                    out.passing_jobs.push(job.name.clone());
-                }
-                continue;
-            }
-            let red_steps: Vec<&GhStep> = job
-                .steps
-                .iter()
-                .filter(|s| red_conclusion(s.conclusion.as_deref()))
-                .collect();
-            if red_steps.is_empty() {
-                out.failing.push(Failing {
-                    job: job.name.clone(),
-                    step: String::new(),
-                    tests: Vec::new(),
-                });
-            }
-            for step in red_steps {
-                out.failing.push(Failing {
-                    job: job.name.clone(),
-                    step: step.name.clone(),
-                    tests: Vec::new(),
-                });
-            }
+    let current = if run.red() {
+        let details = details(gh, run.database_id, &out.name, warnings)?;
+        if details.unlisted > 0 {
+            warnings.push(format!(
+                "{}: {} more (fail) lines in run {} not listed",
+                out.name, details.unlisted, run.database_id
+            ));
         }
-        if let Some(lines) = failed_tests(gh, run.database_id, &out.name, warnings)? {
-            let listed = out.failing.len();
-            let mut kept = 0;
-            for (job, step, test) in &lines {
-                current.insert(test.clone());
-                if kept == MAX_TESTS {
-                    continue;
-                }
-                kept += 1;
-                // gh labels a step `UNKNOWN STEP` when it cannot match the log to a step; the
-                // line then belongs to the job's failed step only if the job has a single one.
-                let of_job: Vec<usize> = (0..listed)
-                    .filter(|&i| out.failing[i].job == *job)
-                    .collect();
-                let index = match out
-                    .failing
-                    .iter()
-                    .position(|f| f.job == *job && f.step == *step)
-                {
-                    Some(i) => i,
-                    None if of_job.len() == 1 => of_job[0],
-                    None => {
-                        out.failing.push(Failing {
-                            job: job.clone(),
-                            step: step.clone(),
-                            tests: Vec::new(),
-                        });
-                        out.failing.len() - 1
-                    }
-                };
-                out.failing[index].tests.push(test.clone());
-            }
-            if lines.len() > MAX_TESTS {
-                warnings.push(format!(
-                    "{}: {} more (fail) lines in run {} not listed",
-                    out.name,
-                    lines.len() - MAX_TESTS,
-                    run.database_id
-                ));
-            }
-        }
-    }
+        out.failing = details.failing;
+        out.passing_jobs = details.passing_jobs;
+        details.tests
+    } else if run.completed() {
+        Some(BTreeSet::new())
+    } else {
+        None
+    };
 
+    // A cancelled or skipped run says nothing about which tests failed before.
     let previous = branch_runs.iter().find(|p| {
-        p.database_id != run.database_id && p.completed() && p.created_at < run.created_at
+        p.database_id != run.database_id
+            && p.completed()
+            && matches!(p.conclusion.as_deref(), Some("success" | "failure"))
+            && p.created_at < run.created_at
     });
     if let Some(previous) = previous {
         out.previous = Some(Previous {
@@ -536,23 +521,121 @@ fn workflow(
             conclusion: previous.conclusion(),
         });
         if run.completed() {
-            let before: Option<BTreeSet<String>> = if previous.red() {
-                failed_tests(gh, previous.database_id, &out.name, warnings)?
-                    .map(|lines| lines.into_iter().map(|(_, _, test)| test).collect())
+            let before = if previous.red() {
+                details(gh, previous.database_id, &out.name, warnings)?.tests
             } else {
                 Some(BTreeSet::new())
             };
-            if let Some(before) = before {
-                out.delta = delta(&before, &current);
+            match (before, current) {
+                (Some(before), Some(now)) => out.delta = delta(&before, &now),
+                _ => warnings.push(format!(
+                    "{}: no delta against run {}: a failed step on one side has no (fail) line, or its log is unavailable",
+                    out.name, previous.database_id
+                )),
             }
         }
     }
     Ok(out)
 }
 
+struct Details {
+    failing: Vec<Failing>,
+    passing_jobs: Vec<String>,
+    /// Every failed test of the run; `None` when its log is unreadable or a failed step
+    /// shows no `(fail)` line, so that the run's failures are not known in full.
+    tests: Option<BTreeSet<String>>,
+    /// `(fail)` lines beyond the `MAX_TESTS` listed in `failing`.
+    unlisted: usize,
+}
+
+/// Failing jobs and steps of run `id`, with the `(fail)` lines of its failed-step log.
+fn details(
+    gh: &dyn Gh,
+    id: u64,
+    workflow: &str,
+    warnings: &mut Vec<String>,
+) -> Result<Details, Failure> {
+    let jobs: GhJobs = json(gh, &["run", "view", &id.to_string(), "--json", "jobs"])?;
+    let mut out = Details {
+        failing: Vec::new(),
+        passing_jobs: Vec::new(),
+        tests: None,
+        unlisted: 0,
+    };
+    for job in &jobs.jobs {
+        if !red_conclusion(job.conclusion.as_deref()) {
+            if is_green(job.conclusion.as_deref()) {
+                out.passing_jobs.push(job.name.clone());
+            }
+            continue;
+        }
+        let red_steps: Vec<&GhStep> = job
+            .steps
+            .iter()
+            .filter(|s| red_conclusion(s.conclusion.as_deref()))
+            .collect();
+        if red_steps.is_empty() {
+            out.failing.push(Failing {
+                job: job.name.clone(),
+                step: String::new(),
+                tests: Vec::new(),
+            });
+        }
+        for step in red_steps {
+            out.failing.push(Failing {
+                job: job.name.clone(),
+                step: step.name.clone(),
+                tests: Vec::new(),
+            });
+        }
+    }
+    let Some(lines) = failed_log(gh, id, workflow, warnings)? else {
+        return Ok(out);
+    };
+    let listed = out.failing.len();
+    let mut covered = vec![false; listed];
+    let mut tests = BTreeSet::new();
+    let mut kept = 0;
+    for (job, step, test) in &lines {
+        // gh labels a step `UNKNOWN STEP` when it cannot match the log to a step; the line
+        // then belongs to the job's failed step only if the job has a single one.
+        let of_job: Vec<usize> = (0..listed)
+            .filter(|&i| out.failing[i].job == *job)
+            .collect();
+        let index = match out
+            .failing
+            .iter()
+            .position(|f| f.job == *job && f.step == *step)
+        {
+            Some(i) => i,
+            None if of_job.len() == 1 => of_job[0],
+            None => {
+                out.failing.push(Failing {
+                    job: job.clone(),
+                    step: step.clone(),
+                    tests: Vec::new(),
+                });
+                out.failing.len() - 1
+            }
+        };
+        if let Some(seen) = covered.get_mut(index) {
+            *seen = true;
+        }
+        tests.insert(test.clone());
+        if kept < MAX_TESTS {
+            out.failing[index].tests.push(test.clone());
+            kept += 1;
+        } else {
+            out.unlisted += 1;
+        }
+    }
+    out.tests = covered.iter().all(|&c| c).then_some(tests);
+    Ok(out)
+}
+
 /// `(fail)` lines of the failed steps of run `id`; `None`, with a warning, when the log
 /// cannot be read (expired or too large), so the run still reports its failing steps.
-fn failed_tests(
+fn failed_log(
     gh: &dyn Gh,
     id: u64,
     workflow: &str,
@@ -584,8 +667,13 @@ pub type FailLine = (String, String, String);
 
 static ANSI: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").expect("ANSI pattern"));
+/// The marker counts only where bun prints it, right after the step timestamp (and the BOM
+/// that opens each job log): a test's own output may echo `(fail)` anywhere else.
 static FAIL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\(fail\) (.+?)(?: \[[0-9.]+m?s\])?\s*$").expect("bun fail pattern")
+    Regex::new(
+        r"^\x{FEFF}?\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z \(fail\) (.+?)(?: \[[0-9.]+m?s\])?\s*$",
+    )
+    .expect("bun fail pattern")
 });
 
 /// `(job, step, test)` of every bun `(fail)` line of a `gh run view --log-failed` output,
@@ -659,7 +747,7 @@ pub fn summary(report: &Report) -> Vec<String> {
     )];
     for w in &result.workflows {
         let Some(run) = &w.run else {
-            lines.push(format!(" {}  no run for HEAD nor its branch", w.name));
+            lines.push(format!(" {}  no run for {}", w.name, short(&result.head)));
             continue;
         };
         let state = match run.status {
@@ -741,6 +829,66 @@ mod tests {
                 ("build".into(), "Bun tests".into(), "a > breaks".into()),
                 ("build".into(), "Bun tests".into(), "b > times out".into()),
             ]
+        );
+    }
+
+    /// Answers each exact argv from a fixed list.
+    struct Canned(Vec<(String, String)>);
+
+    impl Gh for Canned {
+        fn call(&self, args: &[&str]) -> Result<Vec<u8>, Failure> {
+            let key = args.join(" ");
+            self.0
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, out)| out.clone().into_bytes())
+                .ok_or_else(|| Failure::new(ExitCode::Environment, key))
+        }
+    }
+
+    #[test]
+    fn commits_behind_failure_keeps_the_git_reason() {
+        let head = "a".repeat(40);
+        let old = "b".repeat(40);
+        let branch_run = format!(
+            r#"[{{"databaseId":1,"status":"completed","conclusion":"success","headSha":"{old}","createdAt":"2030-01-01T00:00:00Z"}}]"#
+        );
+        let gh = Canned(vec![
+            ("auth status".into(), String::new()),
+            (
+                format!("run list --workflow build --commit {head} --limit 20 --json {RUN_FIELDS}"),
+                "[]".into(),
+            ),
+            (
+                format!("run list --workflow build --branch main --limit 20 --json {RUN_FIELDS}"),
+                branch_run,
+            ),
+        ]);
+        let query = Query {
+            head,
+            is_checkout_head: true,
+            branch: Some("main".into()),
+            workflows: vec!["build".into()],
+            ignore: vec![],
+        };
+        let behind = |_: &str| Err("git rev-list --count: boom".to_string());
+        let report = status(&query, &gh, &behind, None, &Cancel::new()).unwrap();
+        assert!(
+            report.warnings.iter().any(|w| w.contains("boom")),
+            "{:?}",
+            report.warnings
+        );
+        let run = report.result.workflows[0].run.as_ref().unwrap();
+        assert_eq!(run.commits_behind, None);
+    }
+
+    #[test]
+    fn fail_marker_counts_only_right_after_the_timestamp() {
+        let log = "build\tunit\t2030-01-01T15:00:00.1Z echo 'got (fail) here'\n\
+                   build\tunit\t\u{feff}2030-01-01T15:00:01.1Z (fail) a > counts [1.00ms]\n";
+        assert_eq!(
+            fail_lines(log),
+            [("build".into(), "unit".into(), "a > counts".into())]
         );
     }
 
