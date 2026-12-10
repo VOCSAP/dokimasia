@@ -733,14 +733,77 @@ fn work_path_with_a_shell_metacharacter_is_refused() {
 #[test]
 fn json_inside_the_source_is_refused_and_never_written() {
     let bench = Bench::new("json-source", "");
-    for target in [
-        bench.repo.join("out.json"),
-        bench.repo.join(".git").join("out.json"),
-    ] {
-        let (code, stderr) = bench.bare(&["--json", target.to_str().unwrap(), "gate", "--no-lot"]);
-        assert_eq!(code, 2, "{stderr}");
-        assert!(!target.exists(), "{}", target.display());
+    let target = bench.repo.join("out.json");
+    let git_target = bench.repo.join(".git").join("out.json");
+    let nested_target = bench.repo.join("new").join("deeper").join("out.json");
+    let requests = [
+        vec!["gate", "--no-lot"],
+        vec!["gate", "--no-lot", "--files", "dokimasia.toml"],
+        vec!["gate", "--manifest", "unknown"],
+        vec!["gate", "status", "../escape"],
+        vec!["gate", "status", "20261210T000000-gate-none"],
+    ];
+    for json in [&target, &git_target, &nested_target] {
+        for args in &requests {
+            let mut all = vec!["--json", json.to_str().unwrap()];
+            all.extend(args);
+            let (code, stderr) = bench.bare(&all);
+            assert_eq!(code, 2, "{args:?}: {stderr}");
+            assert!(!json.exists(), "{args:?}: {}", json.display());
+        }
     }
+    fs::write(bench.repo.join("dokimasia.toml"), "not toml [").unwrap();
+    let (code, stderr) = bench.bare(&["--json", target.to_str().unwrap(), "gate", "--no-lot"]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(!target.exists());
+}
+
+#[test]
+fn home_inside_the_source_is_refused_before_anything_is_written() {
+    let bench = Bench::new("home-source", "");
+    let before = bench.snapshot();
+    let home = bench.repo.join("h");
+    let output = Command::new(env!("CARGO_BIN_EXE_dokimasia"))
+        .args(["gate", "--no-lot"])
+        .current_dir(&bench.repo)
+        .env("DOKIMASIA_HOME", &home)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(!home.exists(), "{stderr}");
+    assert_eq!(bench.snapshot(), before);
+}
+
+#[cfg(windows)]
+#[test]
+fn project_dir_cased_differently_on_disk_than_in_the_index_runs_its_steps() {
+    let bench = Bench::new("case", "");
+    let sub = bench.repo.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(
+        sub.join("dokimasia.toml"),
+        format!(
+            "schema = 1\n[gate]\nsteps = [{}]\n",
+            step("ok", &["exit", "0"])
+        ),
+    )
+    .unwrap();
+    git(&bench.repo, &["add", "-A"]);
+    git(&bench.repo, &["commit", "-q", "-m", "sub project"]);
+    fs::rename(&sub, bench.repo.join("moving")).unwrap();
+    fs::rename(bench.repo.join("moving"), bench.repo.join("Sub")).unwrap();
+    let json = bench.home.join("envelope.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_dokimasia"))
+        .arg("--json")
+        .arg(&json)
+        .args(["gate", "--no-lot"])
+        .current_dir(bench.repo.join("Sub"))
+        .env("DOKIMASIA_HOME", &bench.home)
+        .output()
+        .unwrap();
+    let envelope: serde_json::Value = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{envelope}");
 }
 
 #[test]
@@ -766,6 +829,24 @@ fn clone_has_no_remote_back_to_the_source() {
     let ran = bench.run(&["gate", "--no-lot"]);
     assert_eq!(ran.code, 0, "{}", ran.envelope);
     assert_eq!(git(&work_dir(&ran).join("repo"), &["remote"]).trim(), "");
+    let source = bench
+        .repo
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_lowercase();
+    let mut pending = vec![work_dir(&ran).join("repo").join(".git").join("logs")];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let text = fs::read_to_string(&path).unwrap();
+                let text = text.replace('\\', "/").to_lowercase();
+                assert!(!text.contains(&source), "{}: {text}", path.display());
+            }
+        }
+    }
 }
 
 #[test]

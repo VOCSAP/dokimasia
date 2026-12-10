@@ -16,7 +16,7 @@ use crate::git_source::Source;
 use crate::lot::{self, FileState, LotManifest};
 use crate::runner::{self, Cancel, EnvPolicy, Outcome, Output, Spec};
 use crate::state::{self, LogKind, RunFiles, RunState};
-use crate::temp::WorkDir;
+use crate::temp::{self, WorkDir};
 use crate::{cli, doctor, user_config};
 
 pub const KIND: &str = "gate";
@@ -368,23 +368,14 @@ fn refuse_metacharacters(work: &Path) -> Result<(), Failure> {
     }
 }
 
-/// `path` canonicalized; when it does not exist yet, its parent canonicalized and joined
-/// with its file name.
-fn resolved(path: &Path) -> PathBuf {
-    if let Ok(found) = path.canonicalize() {
-        return found;
-    }
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => canonical(parent).join(name),
-        _ => path.to_path_buf(),
-    }
-}
-
-/// `--json` under the source checkout or its git dir is refused: the gate writes nothing
-/// there, not even its result. The caller must then not write a failure envelope either.
-pub fn refuse_json_in_source(root: &Path, cwd: &Path, json: &Path) -> Result<(), Failure> {
-    let source = Source::open(root)?;
-    let target = resolved(&cwd.join(json));
+/// `--json` under the checkout of the repository holding `cwd`, or under its git dir, is
+/// refused: the gate writes nothing there, not even its result. The caller must then not
+/// write a failure envelope either. Outside any repository there is no source to protect.
+pub fn refuse_json_in_source(cwd: &Path, json: &Path) -> Result<(), Failure> {
+    let Ok(source) = Source::open(cwd) else {
+        return Ok(());
+    };
+    let target = temp::resolved(&cwd.join(json));
     for dir in [canonical(source.root()), canonical(&source.git_dir()?)] {
         if target.starts_with(&dir) {
             return Err(usage(format!(
@@ -402,7 +393,7 @@ fn canonical(path: &Path) -> PathBuf {
 }
 
 fn inside(path: &Path, dir: &Path) -> bool {
-    canonical(path).starts_with(canonical(dir))
+    temp::resolved(path).starts_with(temp::resolved(dir))
 }
 
 /// The lot as a manifest: a stored one, one built now from `--files`, or none.
@@ -457,6 +448,12 @@ pub fn run(
         .and_then(|scratch| scratch.provider());
     let source = Source::open(gated.root)?;
     let source_top = canonical(source.root());
+    if inside(&home, &source_top) {
+        return Err(usage(format!(
+            "DOKIMASIA_HOME {} is inside the source checkout",
+            home.display()
+        )));
+    }
     let prefix = lot::project_prefix(&source, gated.root)?;
     let checkout_head = source.rev_parse("HEAD")?;
     let base = source.rev_parse(request.base.as_deref().unwrap_or("HEAD"))?;
@@ -667,7 +664,7 @@ impl Context<'_> {
         let Ok(found) = cwd.canonicalize() else {
             return Ok(());
         };
-        let root = canonical(&self.repo()).join(self.prefix);
+        let root = canonical(&self.repo().join(self.prefix));
         if found.starts_with(&root) {
             Ok(())
         } else {
@@ -812,6 +809,14 @@ fn prepare(
         "remote".into(),
         "remove".into(),
         "origin".into(),
+    ])?;
+    ctx.git(&[
+        "-C".into(),
+        ctx.repo().into_os_string(),
+        "reflog".into(),
+        "expire".into(),
+        "--expire=now".into(),
+        "--all".into(),
     ])?;
     ctx.git(&[
         "-C".into(),

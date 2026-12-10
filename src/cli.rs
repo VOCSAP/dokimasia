@@ -146,12 +146,15 @@ struct Opened {
 
 pub fn run(cli: Cli) -> Result<ExitCode, Failure> {
     let started = (SystemTime::now(), Instant::now());
-    let mut failure_json = cli.json.clone();
+    if let (Command::Gate(_), Some(json)) = (&cli.command, &cli.json) {
+        gate::refuse_json_in_source(&current_dir()?, json)?;
+    }
+    let failure_json = cli.json.clone();
     let kind = kind(&cli.command);
     let mut project = None;
     Cancel::on_console_interrupt()
         .map_err(|e| Failure::new(ExitCode::Environment, e))
-        .and_then(|cancel| execute(cli, started, &mut project, &mut failure_json, &cancel))
+        .and_then(|cancel| execute(cli, started, &mut project, &cancel))
         .inspect_err(|failure| {
             if let Some(path) = &failure_json {
                 write_failure(path, kind, project.clone(), started, failure);
@@ -159,18 +162,15 @@ pub fn run(cli: Cli) -> Result<ExitCode, Failure> {
         })
 }
 
-/// `project` is set as soon as the config is open, for the envelope of a later failure;
-/// `failure_json` is cleared when that envelope must not be written where `--json` points.
+/// `project` is set as soon as the config is open, for the envelope of a later failure.
 /// A command that finds `cancel` raised at its end exits `Interrupted`.
 fn execute(
     cli: Cli,
     started: (SystemTime, Instant),
     project: &mut Option<Project>,
-    failure_json: &mut Option<PathBuf>,
     cancel: &Cancel,
 ) -> Result<ExitCode, Failure> {
-    let cwd = std::env::current_dir()
-        .map_err(|e| Failure::new(ExitCode::Environment, format!("current directory: {e}")))?;
+    let cwd = current_dir()?;
     match cli.command {
         Command::Help { agent } => {
             if agent {
@@ -254,11 +254,6 @@ fn execute(
             }
             let request = gate_request(args)?;
             let opened = open_project(&cwd, project)?;
-            if let Some(path) = cli.json.as_deref() {
-                gate::refuse_json_in_source(&opened.root, &cwd, path).inspect_err(|_| {
-                    *failure_json = None;
-                })?;
-            }
             gate::run(
                 gate::Gated {
                     root: &opened.root,
@@ -387,6 +382,11 @@ fn open_config(path: &Path) -> Result<Opened, Failure> {
         config,
         project,
     })
+}
+
+fn current_dir() -> Result<PathBuf, Failure> {
+    std::env::current_dir()
+        .map_err(|e| Failure::new(ExitCode::Environment, format!("current directory: {e}")))
 }
 
 fn open_project(cwd: &Path, project: &mut Option<Project>) -> Result<Opened, Failure> {

@@ -239,7 +239,7 @@ fn is_link(meta: &fs::Metadata) -> bool {
 }
 
 /// `path` with links followed as far as it exists, the missing rest appended unchanged.
-fn resolved(path: &Path) -> PathBuf {
+pub fn resolved(path: &Path) -> PathBuf {
     let mut existing = path;
     let mut rest = Vec::new();
     loop {
