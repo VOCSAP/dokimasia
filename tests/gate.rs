@@ -435,6 +435,100 @@ fn status_of_a_vanished_run_is_an_error_never_a_green() {
     assert_eq!(status.envelope["cleanup"]["status"], "left");
 }
 
+fn recorded_cleanup(bench: &Bench, ran: &Ran) -> Value {
+    let state: Value =
+        serde_json::from_slice(&fs::read(bench.runs(&run_id(ran), "state.json")).unwrap()).unwrap();
+    state["cleanup"].clone()
+}
+
+#[test]
+fn finished_run_keeps_its_cleanup_in_the_run_state() {
+    let bench = Bench::new(
+        "cleanup",
+        &format!("[gate]\nsteps = [{}]\n", step("ok", &["exit", "0"])),
+    );
+    let ran = bench.run(&["gate", "--no-lot"]);
+    assert_eq!(ran.code, 0, "{}", ran.envelope);
+    assert_eq!(ran.envelope["cleanup"]["status"], "left");
+    assert_eq!(recorded_cleanup(&bench, &ran), ran.envelope["cleanup"]);
+}
+
+#[test]
+fn work_given_by_the_caller_is_kept_and_recorded() {
+    let bench = Bench::new(
+        "adopt",
+        &format!("[gate]\nsteps = [{}]\n", step("ok", &["exit", "0"])),
+    );
+    let given = scratch("adopt-work");
+    let ran = bench.run(&["gate", "--no-lot", "--work", given.to_str().unwrap()]);
+    assert_eq!(ran.code, 0, "{}", ran.envelope);
+    assert_eq!(work_dir(&ran), given);
+    assert_eq!(ran.envelope["cleanup"]["status"], "kept");
+    assert_eq!(recorded_cleanup(&bench, &ran), ran.envelope["cleanup"]);
+    assert!(given.join("repo").join("a.txt").is_file());
+}
+
+#[cfg(windows)]
+#[test]
+fn ctrl_c_stops_the_gate_kills_its_step_tree_and_records_the_cleanup() {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let bench = Bench::new("ctrl-c", "");
+    let pidfile = bench.home.join("tree.pids");
+    fs::write(
+        bench.repo.join("dokimasia.toml"),
+        format!(
+            "schema = 1\n[gate]\nsteps = [{}, {}]\n",
+            step("slow", &["tree", pidfile.to_str().unwrap(), "stay"]),
+            step("after", &["exit", "0"])
+        ),
+    )
+    .unwrap();
+    let json = bench.home.join("envelope.json");
+    let started = Instant::now();
+    // Its own hidden console: the Ctrl-C reaches the helper and dokimasia, not this test.
+    let output = Command::new(probe_exe())
+        .args(["console-events", "clear"])
+        .arg(&pidfile)
+        .args(["2", "c"])
+        .arg(env!("CARGO_BIN_EXE_dokimasia"))
+        .arg("--json")
+        .arg(&json)
+        .args(["gate", "--no-lot"])
+        .current_dir(&bench.repo)
+        .env("DOKIMASIA_HOME", &bench.home)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .unwrap();
+    let code = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    assert_eq!(code, "130", "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "the interrupt did not stop the step: {:?}",
+        started.elapsed()
+    );
+    let pids = common::read_pids(&pidfile);
+    assert_eq!(pids.len(), 2, "step root and grandchild recorded");
+    assert_eq!(common::survivors(&pids), Vec::<u32>::new());
+
+    let ran = Ran {
+        code: 130,
+        envelope: serde_json::from_slice(&fs::read(&json).unwrap()).unwrap(),
+        stdout: Vec::new(),
+    };
+    assert_eq!(ran.envelope["exit_code"], 130, "{}", ran.envelope);
+    assert_eq!(ran.envelope["verdict"], "error");
+    assert_eq!(
+        statuses(&ran)[1..],
+        [("slow", "fail"), ("after", "skipped")].map(|(a, b)| (a.to_string(), b.to_string()))
+    );
+    let cleanup = recorded_cleanup(&bench, &ran);
+    assert_eq!(cleanup["status"], "left");
+    assert_eq!(cleanup, ran.envelope["cleanup"]);
+    assert!(bench.runs(&run_id(&ran), "done").is_file());
+}
+
 #[test]
 fn bad_requests_are_usage_errors_with_an_envelope() {
     let bench = Bench::new("usage", "");

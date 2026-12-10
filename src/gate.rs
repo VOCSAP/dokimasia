@@ -923,6 +923,10 @@ fn run_steps(ctx: &Context, planned: &[Planned], result: &mut GateResult) -> (Ex
             duration_s: 0.0,
             note: None,
         };
+        if stopped.is_none() && ctx.cancel.is_cancelled() {
+            interrupted = true;
+            stopped = Some("interrupted");
+        }
         if let Some(why) = stopped {
             step.note = Some(why.to_string());
             result.steps.push(step);
