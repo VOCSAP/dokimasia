@@ -212,26 +212,46 @@ struct LockOwner {
     pid: u32,
 }
 
-fn acquire(home: &Path, run_id: &str, wait: Option<u64>) -> Result<Lock, Failure> {
+/// Win32 share flags: without `FILE_SHARE_DELETE` the held lock file cannot be renamed or
+/// deleted, so a second gate always meets the same file.
+#[cfg(windows)]
+const LOCK_SHARE_MODE: u32 = 0x1 | 0x2;
+
+fn acquire(home: &Path, run_id: &str, wait: Option<u64>, cancel: &Cancel) -> Result<Lock, Failure> {
     let env = |what: &Path, e: std::io::Error| {
         Failure::new(ExitCode::Environment, format!("{}: {e}", what.display()))
     };
+    let interrupted = || {
+        Failure::new(
+            ExitCode::Interrupted,
+            "interrupted while waiting for the gate lock",
+        )
+    };
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(wait.unwrap_or(0)))
+        .ok_or_else(|| usage(format!("--wait {}: too large", wait.unwrap_or(0))))?;
     fs::create_dir_all(home).map_err(|e| env(home, e))?;
     let path = home.join(LOCK_FILE);
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-        .map_err(|e| env(&path, e))?;
-    let deadline = Instant::now() + Duration::from_secs(wait.unwrap_or(0));
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, LOCK_SHARE_MODE);
+    let file = options.open(&path).map_err(|e| env(&path, e))?;
+    let owner_path = home.join(LOCK_OWNER_FILE);
     loop {
+        if cancel.is_cancelled() {
+            return Err(interrupted());
+        }
         match file.try_lock() {
             Ok(()) => break,
-            Err(TryLockError::WouldBlock) if Instant::now() < deadline => thread::sleep(LOCK_POLL),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(LOCK_POLL);
+                if cancel.is_cancelled() {
+                    return Err(interrupted());
+                }
+            }
             Err(TryLockError::WouldBlock) => {
-                let owner = fs::read(home.join(LOCK_OWNER_FILE))
+                let owner = fs::read(&owner_path)
                     .ok()
                     .and_then(|bytes| serde_json::from_slice::<LockOwner>(&bytes).ok())
                     .map(|o| format!("run {} (pid {})", o.run_id, o.pid))
@@ -244,11 +264,15 @@ fn acquire(home: &Path, run_id: &str, wait: Option<u64>) -> Result<Lock, Failure
             Err(TryLockError::Error(e)) => return Err(env(&path, e)),
         }
     }
+    // The previous holder's owner file would name it to a waiter until ours replaces it.
+    match fs::remove_file(&owner_path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(env(&owner_path, e)),
+        _ => {}
+    }
     let owner = LockOwner {
         run_id: run_id.to_string(),
         pid: std::process::id(),
     };
-    let owner_path = home.join(LOCK_OWNER_FILE);
     contract::write_json_atomic(&owner_path, &owner).map_err(|e| env(&owner_path, e))?;
     Ok(Lock { _file: file })
 }
@@ -323,6 +347,54 @@ fn carry_names(config: &Config) -> Result<Vec<String>, Failure> {
         }
     }
     Ok(names)
+}
+
+/// `{work}` reaches argv that may be a shell command line (`["bash", "-c", "... {work}"]`),
+/// so its path must not carry characters a shell or cmd.exe would interpret.
+const SHELL_METACHARACTERS: &[char] =
+    &['"', '\'', '$', '&', '|', ';', '<', '>', '^', '%', '!', '`'];
+
+fn refuse_metacharacters(work: &Path) -> Result<(), Failure> {
+    match work
+        .to_string_lossy()
+        .chars()
+        .find(|c| SHELL_METACHARACTERS.contains(c))
+    {
+        Some(c) => Err(usage(format!(
+            "work directory {}: the shell metacharacter {c:?} is refused",
+            work.display()
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// `path` canonicalized; when it does not exist yet, its parent canonicalized and joined
+/// with its file name.
+fn resolved(path: &Path) -> PathBuf {
+    if let Ok(found) = path.canonicalize() {
+        return found;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => canonical(parent).join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// `--json` under the source checkout or its git dir is refused: the gate writes nothing
+/// there, not even its result. The caller must then not write a failure envelope either.
+pub fn refuse_json_in_source(root: &Path, cwd: &Path, json: &Path) -> Result<(), Failure> {
+    let source = Source::open(root)?;
+    let target = resolved(&cwd.join(json));
+    for dir in [canonical(source.root()), canonical(&source.git_dir()?)] {
+        if target.starts_with(&dir) {
+            return Err(usage(format!(
+                "--json {}: inside the source {}, where the gate writes nothing",
+                json.display(),
+                dir.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn canonical(path: &Path) -> PathBuf {
@@ -410,9 +482,10 @@ pub fn run(
             planned_root.display()
         )));
     }
+    refuse_metacharacters(&planned_root)?;
 
     let run_id = state::new_run_id(KIND, started.0);
-    let _lock = acquire(&home, &run_id, request.wait)?;
+    let _lock = acquire(&home, &run_id, request.wait, cancel)?;
     let files = RunFiles::new(&state::runs_dir(&home), &run_id);
     let mut run_state =
         RunState::for_current_process(&run_id, KIND, gated.project.clone(), started.0);
@@ -472,7 +545,16 @@ pub fn run(
         ),
     };
     let (code, reason, cleanup) = match work {
-        Err(failure) => (failure.code, Some(failure.reason), Cleanup::none()),
+        // A directory adopted or created before the failure was finalized when it was
+        // dropped; that result is in the run state.
+        Err(failure) => (
+            failure.code,
+            Some(failure.reason),
+            state::read_state(&files)
+                .ok()
+                .and_then(|s| s.cleanup)
+                .unwrap_or_else(Cleanup::none),
+        ),
         Ok(work) => {
             result.isolation.work_dir = work.path().to_string_lossy().into_owned();
             let context = Context {
@@ -499,21 +581,24 @@ pub fn run(
                     work.path().display()
                 )))
             } else {
-                execute(
-                    &context,
-                    manifest.as_ref(),
-                    &planned,
-                    &mut result,
-                    &mut warnings,
-                )
+                refuse_metacharacters(work.path()).and_then(|()| {
+                    execute(
+                        &context,
+                        manifest.as_ref(),
+                        &planned,
+                        &mut result,
+                        &mut warnings,
+                    )
+                })
             };
-            let cleanup = if request.keep {
+            let logs_only_in_work = matches!(outcome, Ok((_, true)));
+            let cleanup = if request.keep || logs_only_in_work {
                 work.keep()
             } else {
                 work.finish()
             };
             match outcome {
-                Ok(code) => (code, None, cleanup),
+                Ok((code, _)) => (code, None, cleanup),
                 Err(failure) => (failure.code, Some(failure.reason), cleanup),
             }
         }
@@ -581,6 +666,24 @@ impl Context<'_> {
 
     fn clone_project(&self) -> PathBuf {
         self.repo().join(self.prefix)
+    }
+
+    /// Refuses a spawn cwd that resolves, through a link or junction, out of the project in
+    /// the clone. A cwd that does not exist is left to the spawn, which reports it.
+    fn confine(&self, cwd: &Path) -> Result<(), String> {
+        let Ok(found) = cwd.canonicalize() else {
+            return Ok(());
+        };
+        let root = canonical(&self.repo()).join(self.prefix);
+        if found.starts_with(&root) {
+            Ok(())
+        } else {
+            Err(format!(
+                "cwd {} resolves to {}, outside the project in the clone",
+                cwd.display(),
+                found.display()
+            ))
+        }
     }
 
     fn logs(&self) -> PathBuf {
@@ -660,14 +763,15 @@ impl Context<'_> {
 }
 
 /// Everything between the work directory and the verdict. `Ok` is a run that reached its
-/// steps; `Err` stopped before them (integrity, environment, interruption).
+/// steps, with whether a log exists only in the work directory; `Err` stopped before them
+/// (integrity, environment, interruption).
 fn execute(
     ctx: &Context,
     manifest: Option<&LotManifest>,
     planned: &[Planned],
     result: &mut GateResult,
     warnings: &mut Vec<String>,
-) -> Result<ExitCode, Failure> {
+) -> Result<(ExitCode, bool), Failure> {
     let started = Instant::now();
     let prepared = prepare(ctx, manifest, result);
     result.steps.push(Step {
@@ -686,11 +790,11 @@ fn execute(
     });
     prepared?;
     check_toolchain(ctx, result)?;
-    let (code, complete) = run_steps(ctx, planned, result);
-    if complete {
+    let ran = run_steps(ctx, planned, result, warnings);
+    if ran.complete {
         harvest(ctx, warnings);
     }
-    Ok(code)
+    Ok((ran.code, ran.logs_only_in_work))
 }
 
 /// Clone, overlay of the lot with every copy checked, `git add`/`git rm` in the clone, carry.
@@ -708,6 +812,13 @@ fn prepare(
         "--".into(),
         ctx.source.root().as_os_str().to_os_string(),
         ctx.repo().into_os_string(),
+    ])?;
+    ctx.git(&[
+        "-C".into(),
+        ctx.repo().into_os_string(),
+        "remote".into(),
+        "remove".into(),
+        "origin".into(),
     ])?;
     ctx.git(&[
         "-C".into(),
@@ -856,13 +967,14 @@ fn check_toolchain(ctx: &Context, result: &mut GateResult) -> Result<(), Failure
                 limit: CAPTURE_LIMIT,
             },
         };
+        ctx.confine(&root).map_err(integrity)?;
         let run = runner::run(&spec, ctx.cancel);
         if run.outcome == Outcome::Interrupted {
             return Err(Failure::new(ExitCode::Interrupted, "interrupted"));
         }
         let actual = match &run.outcome {
-            Outcome::Exited { code: 0 } => String::from_utf8_lossy(&run.stdout).trim().to_string(),
-            other => format!("probe failed: {other:?}"),
+            Outcome::Exited { code: 0 } => probe_line(&String::from_utf8_lossy(&run.stdout)),
+            other => probe_line(&format!("probe failed: {other:?}")),
         };
         let probed = run.outcome == Outcome::Exited { code: 0 };
         let (expected, ok) = match (&t.equals_file, &t.matches) {
@@ -900,16 +1012,43 @@ fn check_toolchain(ctx: &Context, result: &mut GateResult) -> Result<(), Failure
     }
 }
 
+/// Longest probe output kept in the verdict.
+const PROBE_LINE_LIMIT: usize = 200;
+
+/// The first non-empty line of a probe's output, without control characters and capped, so
+/// the verdict never carries what else a probe printed.
+fn probe_line(output: &str) -> String {
+    output
+        .lines()
+        .map(|line| line.chars().filter(|c| !c.is_control()).collect::<String>())
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.trim().chars().take(PROBE_LINE_LIMIT).collect())
+        .unwrap_or_default()
+}
+
 fn substitute(text: &str, work: &str) -> String {
     text.replace("{work}", work)
 }
 
-/// Returns the exit code and whether every step got its turn.
-fn run_steps(ctx: &Context, planned: &[Planned], result: &mut GateResult) -> (ExitCode, bool) {
+struct StepsRun {
+    code: ExitCode,
+    /// Every step got its turn.
+    complete: bool,
+    /// A log of a step that did not pass could not be copied under `runs/`.
+    logs_only_in_work: bool,
+}
+
+fn run_steps(
+    ctx: &Context,
+    planned: &[Planned],
+    result: &mut GateResult,
+    warnings: &mut Vec<String>,
+) -> StepsRun {
     let work = ctx.work.to_string_lossy().into_owned();
     let deadline = ctx.budget.map(|budget| Instant::now() + budget);
     let mut stopped: Option<&'static str> = None;
-    let (mut interrupted, mut spawn_failed) = (false, false);
+    let (mut interrupted, mut spawn_failed, mut escaped) = (false, false, false);
+    let mut logs_only_in_work = false;
     for p in planned {
         let argv: Vec<String> = p.argv.iter().map(|a| substitute(a, &work)).collect();
         let cwd = ctx.clone_project().join(&p.cwd);
@@ -929,6 +1068,14 @@ fn run_steps(ctx: &Context, planned: &[Planned], result: &mut GateResult) -> (Ex
         }
         if let Some(why) = stopped {
             step.note = Some(why.to_string());
+            result.steps.push(step);
+            continue;
+        }
+        if let Err(why) = ctx.confine(&cwd) {
+            step.status = StepStatus::Fail;
+            step.note = Some(why);
+            escaped = true;
+            stopped = Some("a step cwd left the project");
             result.steps.push(step);
             continue;
         }
@@ -991,8 +1138,19 @@ fn run_steps(ctx: &Context, planned: &[Planned], result: &mut GateResult) -> (Ex
                 stopped = Some("an install failed");
             }
             let kept = ctx.files.log(log_kind, &p.name);
-            if log.is_file() && fs::copy(&log, &kept).is_ok() {
-                result.logs.push(kept.to_string_lossy().into_owned());
+            if log.is_file() {
+                match fs::copy(&log, &kept) {
+                    Ok(_) => result.logs.push(kept.to_string_lossy().into_owned()),
+                    Err(e) => {
+                        logs_only_in_work = true;
+                        warnings.push(format!(
+                            "log of {:?} not copied to {} ({e}); it stays at {} in the kept work directory",
+                            p.name,
+                            kept.display(),
+                            log.display()
+                        ));
+                    }
+                }
             }
         }
         result.steps.push(step);
@@ -1003,6 +1161,8 @@ fn run_steps(ctx: &Context, planned: &[Planned], result: &mut GateResult) -> (Ex
         .any(|s| matches!(s.status, StepStatus::Fail | StepStatus::Timeout));
     let code = if interrupted {
         ExitCode::Interrupted
+    } else if escaped {
+        ExitCode::Integrity
     } else if spawn_failed {
         ExitCode::Environment
     } else if failed {
@@ -1010,7 +1170,11 @@ fn run_steps(ctx: &Context, planned: &[Planned], result: &mut GateResult) -> (Ex
     } else {
         ExitCode::Green
     };
-    (code, stopped.is_none())
+    StepsRun {
+        code,
+        complete: stopped.is_none(),
+        logs_only_in_work,
+    }
 }
 
 fn short(sha: &str) -> &str {
@@ -1163,10 +1327,35 @@ pub fn status(run_id: &str, json: Option<&Path>) -> Result<ExitCode, Failure> {
             st.pid, st.started_at
         );
         println!("verdict  {}", files.verdict().display());
-        return Err(Failure::new(
-            ExitCode::Busy,
-            format!("run {run_id} is still running (pid {})", st.pid),
-        ));
+        if let Some(path) = json {
+            let now = SystemTime::now();
+            let pending = Envelope {
+                schema: contract::schema_id(KIND),
+                tool_version: TOOL_VERSION.to_string(),
+                run_id: st.run_id.clone(),
+                project: st.project.clone(),
+                started_at: st.started_at.clone(),
+                ended_at: state::rfc3339_utc(now),
+                duration_s: now
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs().saturating_sub(st.started_unix_s))
+                    .unwrap_or(0) as f64,
+                exit_code: ExitCode::Busy,
+                verdict: cli::verdict(ExitCode::Busy),
+                reason: Some(format!("running (pid {})", st.pid)),
+                result: serde_json::Value::Null,
+                cleanup: st.cleanup.clone().unwrap_or(Cleanup {
+                    work_dir: st.work_dir.clone(),
+                    status: CleanupStatus::None,
+                    reason: None,
+                    operator_command: None,
+                }),
+                warnings: Vec::new(),
+            };
+            contract::write_json_atomic(path, &pending)
+                .map_err(|e| environment(format!("{}: {e}", path.display())))?;
+        }
+        return Ok(ExitCode::Busy);
     }
     let bytes = fs::read(files.verdict())
         .map_err(|e| environment(format!("{}: {e}", files.verdict().display())))?;
@@ -1357,13 +1546,13 @@ mod tests {
         };
 
         let started = Instant::now();
-        let (code, complete) = run_steps(&ctx, &steps, &mut result);
+        let ran = run_steps(&ctx, &steps, &mut result, &mut Vec::new());
         assert!(
             started.elapsed() < Duration::from_secs(30),
             "the slow step was not stopped"
         );
-        assert_eq!(code, ExitCode::Red);
-        assert!(!complete);
+        assert_eq!(ran.code, ExitCode::Red);
+        assert!(!ran.complete);
         let statuses: Vec<StepStatus> = result.steps.iter().map(|s| s.status).collect();
         assert_eq!(statuses, [StepStatus::Timeout, StepStatus::Skipped]);
         assert_eq!(result.logs.len(), 1, "{:?}", result.logs);

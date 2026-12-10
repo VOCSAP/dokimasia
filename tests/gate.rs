@@ -2,7 +2,8 @@ mod common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use common::{probe_exe, scratch};
@@ -95,6 +96,35 @@ impl Bench {
                 .map(str::to_string)
                 .collect(),
         }
+    }
+
+    /// Replaces the config in the source worktree; the gate reads it from there.
+    fn configure(&self, config: &str) {
+        fs::write(
+            self.repo.join("dokimasia.toml"),
+            format!("schema = 1\n{config}"),
+        )
+        .unwrap();
+    }
+
+    fn spawn(&self, args: &[&str]) -> Child {
+        Command::new(env!("CARGO_BIN_EXE_dokimasia"))
+            .args(args)
+            .current_dir(&self.repo)
+            .env("DOKIMASIA_HOME", &self.home)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Exit code and stderr of a run without `--json`.
+    fn bare(&self, args: &[&str]) -> (i32, String) {
+        let output = self.spawn(args).wait_with_output().unwrap();
+        (
+            output.status.code().unwrap(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
     }
 
     /// `git status` of the source and the bytes of its index.
@@ -354,18 +384,158 @@ fn missing_program_fails_its_step_as_an_environment_error() {
     );
 }
 
+/// A first gate that holds the lock until `release` exists.
+struct Holder {
+    child: Child,
+    release: PathBuf,
+    run_id: String,
+    pid: u64,
+}
+
+impl Holder {
+    /// Rewrites the source config so its only step waits for the release file, starts the
+    /// gate and returns once its lock owner file names it.
+    fn start(bench: &Bench) -> Holder {
+        let release = bench.home.join("release");
+        bench.configure(&format!(
+            "[gate]\nsteps = [{}]\n",
+            step("hold", &["wait-file", release.to_str().unwrap(), "60"])
+        ));
+        #[allow(
+            clippy::zombie_processes,
+            reason = "Holder::release waits for it once the release file exists"
+        )]
+        let mut child = bench.spawn(&["gate", "--no-lot"]);
+        let sidecar = bench.home.join("gate.lock.json");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let owner = fs::read(&sidecar)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            if let Some(owner) = owner {
+                return Holder {
+                    child,
+                    release,
+                    run_id: owner["run_id"].as_str().unwrap().to_string(),
+                    pid: owner["pid"].as_u64().unwrap(),
+                };
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the first gate never took the lock");
+            }
+            sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn release(mut self) -> i32 {
+        fs::write(&self.release, "").unwrap();
+        self.child.wait().unwrap().code().unwrap()
+    }
+}
+
 #[test]
-fn held_lock_is_busy_even_after_waiting() {
+fn second_gate_names_the_holder_waits_and_then_acquires() {
     let bench = Bench::new("busy", "");
-    let lock = fs::File::create(bench.home.join("gate.lock")).unwrap();
-    lock.lock().unwrap();
+    let holder = Holder::start(&bench);
+    assert_eq!(holder.pid, u64::from(holder.child.id()));
+
+    let busy = bench.run(&["gate", "--no-lot"]);
+    assert_eq!(busy.code, 5, "{}", busy.envelope);
+    assert_eq!(busy.envelope["verdict"], "pending");
+    let reason = busy.envelope["reason"].as_str().unwrap();
+    assert!(
+        reason.contains(&holder.run_id) && reason.contains(&format!("pid {}", holder.pid)),
+        "{reason}"
+    );
+
     let started = Instant::now();
-    let ran = bench.run(&["gate", "--no-lot", "--wait", "1"]);
-    assert_eq!(ran.code, 5, "{}", ran.envelope);
-    assert_eq!(ran.envelope["verdict"], "pending");
+    let expired = bench.run(&["gate", "--no-lot", "--wait", "1"]);
+    assert_eq!(expired.code, 5, "{}", expired.envelope);
     assert!(started.elapsed() >= Duration::from_secs(1));
-    drop(lock);
-    assert_eq!(bench.run(&["gate", "--no-lot"]).code, 0);
+
+    let waiter = bench.spawn(&["gate", "--no-lot", "--wait", "60"]);
+    sleep(Duration::from_millis(500));
+    assert_eq!(holder.release(), 0);
+    let waited = waiter.wait_with_output().unwrap();
+    assert_eq!(waited.status.code(), Some(0));
+}
+
+#[test]
+fn wait_beyond_the_clock_range_is_a_usage_error() {
+    let bench = Bench::new("wait-range", "");
+    let ran = bench.run(&["gate", "--no-lot", "--wait", "18446744073709551615"]);
+    assert_eq!(ran.code, 2, "{}", ran.envelope);
+}
+
+#[test]
+fn held_lock_file_cannot_be_renamed() {
+    let bench = Bench::new("lock-rename", "");
+    let trash = scratch("lock-trash");
+    let lock = bench.home.join("gate.lock");
+    bench.configure(&format!(
+        "[gate]\nsteps = [{}]\n",
+        step(
+            "rename",
+            &[
+                "scratch-remove",
+                trash.to_str().unwrap(),
+                lock.to_str().unwrap()
+            ]
+        )
+    ));
+    let ran = bench.run(&["gate", "--no-lot"]);
+    assert_eq!(statuses(&ran)[1].1, "fail", "{}", ran.envelope);
+    assert!(lock.is_file());
+}
+
+#[test]
+fn status_of_a_live_run_is_pending_under_its_own_run_id() {
+    let bench = Bench::new("status-live", "");
+    let holder = Holder::start(&bench);
+    let status = bench.run(&["gate", "status", &holder.run_id]);
+    assert_eq!(status.code, 5, "{}", status.envelope);
+    assert_eq!(status.envelope["run_id"], holder.run_id.as_str());
+    assert_eq!(status.envelope["verdict"], "pending");
+    assert_eq!(holder.release(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn ctrl_c_interrupts_a_gate_waiting_for_the_lock() {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let bench = Bench::new("wait-ctrl-c", "");
+    let holder = Holder::start(&bench);
+    let signal = bench.home.join("signal.pids");
+    let started = Instant::now();
+    // Its own hidden console: the Ctrl-C reaches the helper and the waiting gate only.
+    let helper = Command::new(probe_exe())
+        .args(["console-events", "clear"])
+        .arg(&signal)
+        .args(["1", "c"])
+        .arg(env!("CARGO_BIN_EXE_dokimasia"))
+        .args(["gate", "--no-lot", "--wait", "60"])
+        .current_dir(&bench.repo)
+        .env("DOKIMASIA_HOME", &bench.home)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    sleep(Duration::from_secs(3));
+    fs::write(&signal, "0 0\n").unwrap();
+    let output = helper.wait_with_output().unwrap();
+    let code = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    assert_eq!(code, "130", "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(holder.release(), 0);
 }
 
 #[test]
@@ -527,6 +697,190 @@ fn ctrl_c_stops_the_gate_kills_its_step_tree_and_records_the_cleanup() {
     assert_eq!(cleanup["status"], "left");
     assert_eq!(cleanup, ran.envelope["cleanup"]);
     assert!(bench.runs(&run_id(&ran), "done").is_file());
+}
+
+#[cfg(windows)]
+#[test]
+fn step_cwd_through_a_junction_out_of_the_clone_is_never_started() {
+    let bench = Bench::new("junction", "");
+    let target = scratch("junction-target");
+    bench.configure(&format!(
+        "[workspace]\ninstall = [{{ name = \"link\", argv = ['cmd', '/c', 'mklink', '/J', 'escape', '{}'] }}]\n\
+         [gate]\nsteps = [{{ name = \"outside\", argv = [{}, 'write', 'marker', 'x'], cwd = \"escape\" }}, {}]\n",
+        target.display(),
+        probe(),
+        step("after", &["exit", "0"])
+    ));
+    let ran = bench.run(&["gate", "--no-lot"]);
+    assert_eq!(ran.code, 4, "{}", ran.envelope);
+    assert_eq!(
+        statuses(&ran)[1..],
+        [("link", "pass"), ("outside", "fail"), ("after", "skipped")]
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+    );
+    assert!(!target.join("marker").exists());
+}
+
+#[test]
+fn work_path_with_a_shell_metacharacter_is_refused() {
+    let bench = Bench::new("metachar", "");
+    let work = scratch("amp&work");
+    let ran = bench.run(&["gate", "--no-lot", "--work", work.to_str().unwrap()]);
+    assert_eq!(ran.code, 2, "{}", ran.envelope);
+    assert!(!work.join("repo").exists());
+}
+
+#[test]
+fn json_inside_the_source_is_refused_and_never_written() {
+    let bench = Bench::new("json-source", "");
+    for target in [
+        bench.repo.join("out.json"),
+        bench.repo.join(".git").join("out.json"),
+    ] {
+        let (code, stderr) = bench.bare(&["--json", target.to_str().unwrap(), "gate", "--no-lot"]);
+        assert_eq!(code, 2, "{stderr}");
+        assert!(!target.exists(), "{}", target.display());
+    }
+}
+
+#[test]
+fn toolchain_actual_is_one_clean_bounded_line() {
+    let bench = Bench::new(
+        "probe-line",
+        &format!(
+            "toolchain = [\
+             {{ name = \"lines\", probe = [{p}, 'argv-echo', 'a', 'b'], matches = '^ARG' }}, \
+             {{ name = \"long\", probe = [{p}, 'print', '500'], matches = '^x+$' }}]\n",
+            p = probe()
+        ),
+    );
+    let ran = bench.run(&["gate", "--no-lot"]);
+    let tools = &ran.envelope["result"]["toolchain"];
+    assert_eq!(tools[0]["actual"], "ARG 61", "{tools}");
+    assert_eq!(tools[1]["actual"].as_str().unwrap().len(), 200, "{tools}");
+}
+
+#[test]
+fn clone_has_no_remote_back_to_the_source() {
+    let bench = Bench::new("remote", "");
+    let ran = bench.run(&["gate", "--no-lot"]);
+    assert_eq!(ran.code, 0, "{}", ran.envelope);
+    assert_eq!(git(&work_dir(&ran).join("repo"), &["remote"]).trim(), "");
+}
+
+#[test]
+fn failed_work_adoption_reports_the_recorded_cleanup() {
+    let bench = Bench::new("adopt-fail", "");
+    let given = scratch("tmp-is-a-file");
+    fs::write(given.join("tmp"), "not a directory").unwrap();
+    let ran = bench.run(&["gate", "--no-lot", "--work", given.to_str().unwrap()]);
+    assert_ne!(ran.code, 0, "{}", ran.envelope);
+    assert_eq!(
+        ran.envelope["cleanup"]["status"], "kept",
+        "{}",
+        ran.envelope
+    );
+    assert_eq!(recorded_cleanup(&bench, &ran), ran.envelope["cleanup"]);
+}
+
+#[test]
+fn red_log_that_cannot_be_kept_keeps_the_work_dir_and_says_where() {
+    let bench = Bench::new("lost-log", "");
+    let runs = bench.home.join("runs");
+    bench.configure(&format!(
+        "[gate]\nsteps = [{}]\n",
+        step("broken", &["occupy-log", runs.to_str().unwrap(), "broken"])
+    ));
+    let ran = bench.run(&["gate", "--no-lot"]);
+    assert_eq!(ran.code, 1, "{}", ran.envelope);
+    assert_eq!(
+        ran.envelope["cleanup"]["status"], "kept",
+        "{}",
+        ran.envelope
+    );
+    let warnings = ran.envelope["warnings"].as_array().unwrap();
+    let logs = work_dir(&ran).join("logs");
+    let named = warnings
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|w| w.contains(logs.to_str().unwrap()))
+        .unwrap_or_else(|| panic!("no warning names {}: {warnings:?}", logs.display()));
+    let kept = named
+        .split_whitespace()
+        .find(|w| w.starts_with(logs.to_str().unwrap()))
+        .unwrap();
+    assert!(Path::new(kept).is_file(), "{named}");
+}
+
+fn modified(path: &Path) -> std::time::SystemTime {
+    fs::metadata(path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .modified()
+        .unwrap()
+}
+
+#[test]
+fn provider_removes_the_work_dir_and_done_comes_after_the_verdict() {
+    let bench = Bench::new(
+        "provider",
+        &format!("[gate]\nsteps = [{}]\n", step("ok", &["exit", "0"])),
+    );
+    let (root, trash) = (scratch("provider-root"), scratch("provider-trash"));
+    fs::write(
+        bench.home.join("config.toml"),
+        format!(
+            "[scratch]\ncreate = [{p}, 'scratch-create', '{}']\nremove = [{p}, 'scratch-remove', '{}']\n",
+            root.display(),
+            trash.display(),
+            p = probe()
+        ),
+    )
+    .unwrap();
+    let ran = bench.run(&["gate", "--no-lot"]);
+    assert_eq!(ran.code, 0, "{}", ran.envelope);
+    assert_eq!(
+        ran.envelope["cleanup"]["status"], "removed",
+        "{}",
+        ran.envelope
+    );
+    assert_eq!(recorded_cleanup(&bench, &ran), ran.envelope["cleanup"]);
+    assert!(!work_dir(&ran).exists());
+
+    let id = run_id(&ran);
+    let (state, verdict, summary, done) = (
+        modified(&bench.runs(&id, "state.json")),
+        modified(&bench.runs(&id, "verdict.json")),
+        modified(&bench.runs(&id, "summary.txt")),
+        modified(&bench.runs(&id, "done")),
+    );
+    assert!(state <= verdict, "cleanup recorded after the verdict");
+    assert!(
+        verdict <= summary && summary <= done,
+        ".done is not the last file"
+    );
+    assert!(verdict < done, ".done written with the verdict");
+}
+
+#[test]
+fn gate_timeout_is_red_and_still_finishes_its_run_files() {
+    let bench = Bench::new(
+        "timeout",
+        &format!(
+            "[gate]\ntimeout_min = 0\nsteps = [{}, {}]\n",
+            step("first", &["exit", "0"]),
+            step("second", &["exit", "0"])
+        ),
+    );
+    let ran = bench.run(&["gate", "--no-lot"]);
+    assert_eq!(ran.code, 1, "{}", ran.envelope);
+    assert_eq!(
+        statuses(&ran)[1..],
+        [("first", "timeout"), ("second", "skipped")].map(|(a, b)| (a.to_string(), b.to_string()))
+    );
+    assert_eq!(recorded_cleanup(&bench, &ran), ran.envelope["cleanup"]);
+    for suffix in ["verdict.json", "summary.txt", "done"] {
+        assert!(bench.runs(&run_id(&ran), suffix).is_file(), "{suffix}");
+    }
 }
 
 #[test]

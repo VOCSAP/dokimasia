@@ -146,25 +146,27 @@ struct Opened {
 
 pub fn run(cli: Cli) -> Result<ExitCode, Failure> {
     let started = (SystemTime::now(), Instant::now());
-    let json = cli.json.clone();
+    let mut failure_json = cli.json.clone();
     let kind = kind(&cli.command);
     let mut project = None;
     Cancel::on_console_interrupt()
         .map_err(|e| Failure::new(ExitCode::Environment, e))
-        .and_then(|cancel| execute(cli, started, &mut project, &cancel))
+        .and_then(|cancel| execute(cli, started, &mut project, &mut failure_json, &cancel))
         .inspect_err(|failure| {
-            if let Some(path) = &json {
+            if let Some(path) = &failure_json {
                 write_failure(path, kind, project.clone(), started, failure);
             }
         })
 }
 
-/// `project` is set as soon as the config is open, for the envelope of a later failure.
+/// `project` is set as soon as the config is open, for the envelope of a later failure;
+/// `failure_json` is cleared when that envelope must not be written where `--json` points.
 /// A command that finds `cancel` raised at its end exits `Interrupted`.
 fn execute(
     cli: Cli,
     started: (SystemTime, Instant),
     project: &mut Option<Project>,
+    failure_json: &mut Option<PathBuf>,
     cancel: &Cancel,
 ) -> Result<ExitCode, Failure> {
     let cwd = std::env::current_dir()
@@ -252,6 +254,11 @@ fn execute(
             }
             let request = gate_request(args)?;
             let opened = open_project(&cwd, project)?;
+            if let Some(path) = cli.json.as_deref() {
+                gate::refuse_json_in_source(&opened.root, &cwd, path).inspect_err(|_| {
+                    *failure_json = None;
+                })?;
+            }
             gate::run(
                 gate::Gated {
                     root: &opened.root,

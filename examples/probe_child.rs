@@ -116,6 +116,25 @@ fn main() {
         }
         "exit" => std::process::exit(rest[0].parse().expect("exit code")),
         "write" => fs::write(&rest[0], &rest[1]).expect("write"),
+        "wait-file" => {
+            let deadline = Instant::now() + Duration::from_secs(rest[1].parse().expect("seconds"));
+            while !Path::new(&rest[0]).exists() && Instant::now() < deadline {
+                sleep(Duration::from_millis(20));
+            }
+        }
+        // Takes the runs/ path the gate would copy this step's log to, then fails.
+        "occupy-log" => {
+            let runs = Path::new(&rest[0]);
+            let state = fs::read_dir(runs)
+                .expect("runs dir")
+                .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+                .find(|name| name.ends_with(".state.json"))
+                .expect("a run state");
+            let run_id = state.trim_end_matches(".state.json");
+            let files = dokimasia::state::RunFiles::new(runs, run_id);
+            fs::create_dir(files.log(dokimasia::state::LogKind::Step, &rest[1])).expect("occupy");
+            std::process::exit(1);
+        }
         "tree" => {
             let pidfile = PathBuf::from(&rest[0]);
             record(&pidfile);
