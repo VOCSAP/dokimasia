@@ -154,6 +154,21 @@ pub fn freeze(
     created_at: String,
 ) -> Result<LotManifest, Failure> {
     let target = store.manifest_path(name)?;
+    let manifest = build(root, base, name, files, tracked, created_at)?;
+    fs::create_dir_all(&store.dir).map_err(|e| io_failure(&store.dir, e))?;
+    contract::write_json_atomic(&target, &manifest).map_err(|e| io_failure(&target, e))?;
+    Ok(manifest)
+}
+
+/// The manifest `freeze` would write, kept in memory.
+pub fn build(
+    root: &Path,
+    base: &str,
+    name: &str,
+    files: &[PathBuf],
+    tracked: &HashSet<PathBuf>,
+    created_at: String,
+) -> Result<LotManifest, Failure> {
     if files.is_empty() {
         return Err(Failure::new(
             ExitCode::Usage,
@@ -196,24 +211,16 @@ pub fn freeze(
         };
         entries.push(entry);
     }
-    let manifest = LotManifest {
+    Ok(LotManifest {
         schema: contract::schema_id(KIND),
         name: name.to_string(),
         created_at,
         base: base.to_string(),
         files: entries,
-    };
-    fs::create_dir_all(&store.dir).map_err(|e| io_failure(&store.dir, e))?;
-    contract::write_json_atomic(&target, &manifest).map_err(|e| io_failure(&target, e))?;
-    Ok(manifest)
+    })
 }
 
-pub fn check(
-    store: &Store,
-    root: &Path,
-    head: &str,
-    name: &str,
-) -> Result<LotCheckResult, Failure> {
+pub fn load(store: &Store, name: &str) -> Result<LotManifest, Failure> {
     let path = store.manifest_path(name)?;
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
@@ -225,16 +232,31 @@ pub fn check(
         }
         Err(e) => return Err(io_failure(&path, e)),
     };
-    let manifest: LotManifest = serde_json::from_slice(&bytes).map_err(|e| {
+    serde_json::from_slice(&bytes).map_err(|e| {
         Failure::new(
             ExitCode::Integrity,
             format!("{}: unreadable manifest: {e}", path.display()),
         )
-    })?;
+    })
+}
+
+/// `root` joined with the manifest path `rel`, or `None` when it leaves `root` lexically or
+/// through a link.
+pub fn confined_path(root: &Path, rel: &str) -> Result<Option<PathBuf>, Failure> {
+    let path = normalize(&root.join(rel));
+    Ok(confined(root, &path)?.then_some(path))
+}
+
+pub fn check(
+    store: &Store,
+    root: &Path,
+    head: &str,
+    name: &str,
+) -> Result<LotCheckResult, Failure> {
+    let manifest = load(store, name)?;
     let mut drift = Vec::new();
     for f in &manifest.files {
-        let path = normalize(&root.join(&f.path));
-        if !confined(root, &path)? {
+        let Some(path) = confined_path(root, &f.path)? else {
             drift.push(Drift {
                 path: f.path.clone(),
                 kind: DriftKind::Outside,
@@ -244,7 +266,7 @@ pub fn check(
                 bytes_now: None,
             });
             continue;
-        }
+        };
         let now = read_file(&path)?;
         let kind = match (&now, f.state) {
             (Some(_), FileState::Deleted) => Some(DriftKind::Reappeared),

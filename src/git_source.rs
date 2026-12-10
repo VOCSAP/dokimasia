@@ -56,6 +56,11 @@ impl Source {
         }
     }
 
+    pub fn git_dir(&self) -> Result<PathBuf, Failure> {
+        let out = git(&self.root, &["rev-parse", "--absolute-git-dir"])?;
+        Ok(PathBuf::from(String::from_utf8_lossy(&out).trim()))
+    }
+
     pub fn tracked_files(&self) -> Result<Vec<PathBuf>, Failure> {
         git(&self.root, &["ls-files", "-z"]).map(|out| split_nul(&out))
     }
