@@ -61,6 +61,25 @@ impl Source {
         Ok(PathBuf::from(String::from_utf8_lossy(&out).trim()))
     }
 
+    /// Short name of the checked-out branch; `None` on a detached HEAD.
+    pub fn branch(&self) -> Result<Option<String>, Failure> {
+        let out = git(&self.root, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+        let name = String::from_utf8_lossy(&out).trim().to_string();
+        Ok((name != "HEAD" && !name.is_empty()).then_some(name))
+    }
+
+    /// Commits reachable from `to` and not from `from`; both are resolved to commits first.
+    pub fn count_commits(&self, from: &str, to: &str) -> Result<u64, Failure> {
+        let range = format!("{}..{}", self.rev_parse(from)?, self.rev_parse(to)?);
+        let out = git(&self.root, &["rev-list", "--count", &range])?;
+        String::from_utf8_lossy(&out).trim().parse().map_err(|_| {
+            Failure::new(
+                ExitCode::Environment,
+                format!("git rev-list --count {range}: not a number"),
+            )
+        })
+    }
+
     pub fn tracked_files(&self) -> Result<Vec<PathBuf>, Failure> {
         git(&self.root, &["ls-files", "-z"]).map(|out| split_nul(&out))
     }
