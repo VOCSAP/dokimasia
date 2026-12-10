@@ -541,8 +541,9 @@ fn workflow(
 struct Details {
     failing: Vec<Failing>,
     passing_jobs: Vec<String>,
-    /// Every failed test of the run; `None` when its log is unreadable or a failed step
-    /// shows no `(fail)` line, so that the run's failures are not known in full.
+    /// Every failed test of the run; `None` when its log is unreadable, no failed step is
+    /// listed, or a failed step shows no `(fail)` line, so that the run's failures are not
+    /// known in full.
     tests: Option<BTreeSet<String>>,
     /// `(fail)` lines beyond the `MAX_TESTS` listed in `failing`.
     unlisted: usize,
@@ -629,7 +630,7 @@ fn details(
             out.unlisted += 1;
         }
     }
-    out.tests = covered.iter().all(|&c| c).then_some(tests);
+    out.tests = (listed > 0 && covered.iter().all(|&c| c)).then_some(tests);
     Ok(out)
 }
 
@@ -885,6 +886,7 @@ mod tests {
     #[test]
     fn fail_marker_counts_only_right_after_the_timestamp() {
         let log = "build\tunit\t2030-01-01T15:00:00.1Z echo 'got (fail) here'\n\
+                   build\tunit\t2030-01-01T15:00:00.2Z echo 2030-01-01T15:00:00.3Z (fail) b > echoed\n\
                    build\tunit\t\u{feff}2030-01-01T15:00:01.1Z (fail) a > counts [1.00ms]\n";
         assert_eq!(
             fail_lines(log),

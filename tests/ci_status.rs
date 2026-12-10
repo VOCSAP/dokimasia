@@ -436,6 +436,43 @@ fn branch_run_on_an_unknown_commit_says_so() {
 }
 
 #[test]
+fn commits_behind_keeps_the_git_reason_when_history_is_unreadable() {
+    let bench = Bench::new("ci-broken-history", CONFIG);
+    let base = bench.head();
+    let middle = bench.commit("second");
+    let head = bench.commit("third");
+    let object = bench
+        .repo
+        .join(".git/objects")
+        .join(&middle[..2])
+        .join(&middle[2..]);
+    fs::remove_file(object).unwrap();
+    bench.script(vec![
+        auth_ok(),
+        head_runs(&head, vec![ok("[]")]),
+        branch_runs(json!([run(
+            5,
+            &base,
+            "completed",
+            "success",
+            "2030-01-01T14:00:00Z"
+        )])),
+    ]);
+    let ran = bench.run(&["ci", "status"], true, &[]);
+    assert_eq!(ran.code, 6, "{}", ran.envelope);
+    assert_eq!(
+        workflow(&ran.envelope)["run"]["commits_behind"],
+        Value::Null
+    );
+    assert!(
+        ran.warned("commits behind unknown: git rev-list --count"),
+        "{}",
+        ran.envelope
+    );
+    assert!(!ran.warned("not in the local history"), "{}", ran.envelope);
+}
+
+#[test]
 fn green_branch_run_still_exits_6_once_the_wait_grace_is_over() {
     let bench = Bench::new("ci-grace-none", CONFIG);
     let base = bench.head();
@@ -466,6 +503,32 @@ fn green_branch_run_still_exits_6_once_the_wait_grace_is_over() {
         .filter(|c| c.contains("--commit"))
         .count();
     assert!(polls >= 2, "the grace was not waited: {:?}", bench.calls());
+}
+
+#[test]
+fn wait_grace_ends_at_the_timeout() {
+    let bench = Bench::new("ci-grace-timeout", CONFIG);
+    let head = bench.head();
+    bench.script(vec![
+        auth_ok(),
+        head_runs(&head, vec![ok("[]")]),
+        branch_runs(json!([])),
+    ]);
+    let started = Instant::now();
+    let ran = bench.run(
+        &["ci", "status", "--wait", "--timeout", "0"],
+        true,
+        &[
+            ("DOKIMASIA_CI_POLL_MS", "50"),
+            ("DOKIMASIA_CI_GRACE_MS", "60000"),
+        ],
+    );
+    assert_eq!(ran.code, 6, "{}", ran.envelope);
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "waited {:?} past --timeout 0",
+        started.elapsed()
+    );
 }
 
 #[test]
@@ -684,8 +747,57 @@ fn unreadable_current_log_invents_no_fixed_test() {
     let w = workflow(&ran.envelope);
     assert_eq!(w["previous"]["id"], 10);
     empty_delta(w);
-    assert!(ran.warned("unavailable"), "{}", ran.envelope);
+    assert!(
+        ran.warned("failed-step log of run 20 unavailable"),
+        "{}",
+        ran.envelope
+    );
     assert!(ran.warned("delta"), "{}", ran.envelope);
+}
+
+#[test]
+fn red_run_without_a_listed_red_step_invents_no_fixed_test() {
+    let cases = [
+        ("ci-delta-startup", "startup_failure", json!([])),
+        (
+            "ci-delta-skipped",
+            "cancelled",
+            json!([{ "name": "build (windows-latest)", "conclusion": "skipped", "steps": [] }]),
+        ),
+    ];
+    for (name, conclusion, current_jobs) in cases {
+        let bench = Bench::new(name, CONFIG);
+        let base = bench.head();
+        let head = bench.commit("second");
+        let current = run(20, &head, "completed", conclusion, "2030-01-01T15:00:00Z");
+        let earlier = run(10, &base, "completed", "failure", "2030-01-01T14:00:00Z");
+        bench.script(vec![
+            auth_ok(),
+            head_runs(&head, vec![ok(json!([current]).to_string())]),
+            branch_runs(json!([current, earlier])),
+            jobs("20", current_jobs),
+            jobs("10", failing_jobs()),
+            log("20", String::new()),
+            log(
+                "10",
+                fail_log(
+                    "build (windows-latest)",
+                    "Bun tests",
+                    &["b > two", "c > three"],
+                ),
+            ),
+        ]);
+        let ran = bench.run(&["ci", "status"], true, &[]);
+        assert_eq!(ran.code, 1, "{conclusion}: {}", ran.envelope);
+        let w = workflow(&ran.envelope);
+        assert_eq!(w["previous"]["id"], 10, "{conclusion}: {w}");
+        empty_delta(w);
+        assert!(
+            ran.warned("no delta against run 10"),
+            "{conclusion}: {}",
+            ran.envelope
+        );
+    }
 }
 
 #[test]
