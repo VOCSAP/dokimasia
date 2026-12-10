@@ -217,7 +217,7 @@ struct LockOwner {
 #[cfg(windows)]
 const LOCK_SHARE_MODE: u32 = 0x1 | 0x2;
 
-fn acquire(home: &Path, run_id: &str, wait: Option<u64>, cancel: &Cancel) -> Result<Lock, Failure> {
+fn acquire(home: &Path, wait: Option<u64>, cancel: &Cancel) -> Result<Lock, Failure> {
     let env = |what: &Path, e: std::io::Error| {
         Failure::new(ExitCode::Environment, format!("{}: {e}", what.display()))
     };
@@ -269,12 +269,19 @@ fn acquire(home: &Path, run_id: &str, wait: Option<u64>, cancel: &Cancel) -> Res
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(env(&owner_path, e)),
         _ => {}
     }
+    Ok(Lock { _file: file })
+}
+
+/// Names the holder beside the lock; called once the run state exists, so a reader of the
+/// owner file can always ask for that run's status.
+fn announce(home: &Path, run_id: &str) -> Result<(), Failure> {
+    let owner_path = home.join(LOCK_OWNER_FILE);
     let owner = LockOwner {
         run_id: run_id.to_string(),
         pid: std::process::id(),
     };
-    contract::write_json_atomic(&owner_path, &owner).map_err(|e| env(&owner_path, e))?;
-    Ok(Lock { _file: file })
+    contract::write_json_atomic(&owner_path, &owner)
+        .map_err(|e| environment(format!("{}: {e}", owner_path.display())))
 }
 
 fn usage(reason: impl Into<String>) -> Failure {
@@ -482,12 +489,13 @@ pub fn run(
     refuse_metacharacters(&planned_root)?;
 
     let run_id = state::new_run_id(KIND, started.0);
-    let _lock = acquire(&home, &run_id, request.wait, cancel)?;
+    let _lock = acquire(&home, request.wait, cancel)?;
     let files = RunFiles::new(&state::runs_dir(&home), &run_id);
     let mut run_state =
         RunState::for_current_process(&run_id, KIND, gated.project.clone(), started.0);
     state::write_state(&files, &run_state)
         .map_err(|e| environment(format!("cannot write run state: {e}")))?;
+    announce(&home, &run_id)?;
     let marker = format!(
         "dokimasia gate: run {run_id} started, verdict {}",
         files.verdict().display()
@@ -543,7 +551,7 @@ pub fn run(
     };
     let (code, reason, cleanup) = match work {
         // A directory adopted or created before the failure was finalized when it was
-        // dropped; that result is in the run state.
+        // dropped, and a refused provider folder was recorded; either is in the run state.
         Err(failure) => (
             failure.code,
             Some(failure.reason),
@@ -1330,7 +1338,7 @@ pub fn status(run_id: &str, json: Option<&Path>) -> Result<ExitCode, Failure> {
             let pending = Envelope {
                 schema: contract::schema_id(KIND),
                 tool_version: TOOL_VERSION.to_string(),
-                run_id: st.run_id.clone(),
+                run_id: run_id.to_string(),
                 project: st.project.clone(),
                 started_at: st.started_at.clone(),
                 ended_at: state::rfc3339_utc(now),

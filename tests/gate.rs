@@ -403,7 +403,7 @@ impl Holder {
         ));
         #[allow(
             clippy::zombie_processes,
-            reason = "Holder::release waits for it once the release file exists"
+            reason = "Holder waits for it on release and on drop"
         )]
         let mut child = bench.spawn(&["gate", "--no-lot"]);
         let sidecar = bench.home.join("gate.lock.json");
@@ -413,6 +413,8 @@ impl Holder {
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
             if let Some(owner) = owner {
+                let run_id = owner["run_id"].as_str().unwrap();
+                assert!(bench.runs(run_id, "state.json").is_file(), "{owner}");
                 return Holder {
                     child,
                     release,
@@ -432,6 +434,14 @@ impl Holder {
     fn release(mut self) -> i32 {
         fs::write(&self.release, "").unwrap();
         self.child.wait().unwrap().code().unwrap()
+    }
+}
+
+/// A failed assertion must not leave the gate alive for its 60 s, holding the probe binary.
+impl Drop for Holder {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.release, "");
+        let _ = self.child.wait();
     }
 }
 
@@ -959,7 +969,20 @@ fn provider_folder_inside_the_source_is_refused_before_anything_is_written() {
     .unwrap();
     let ran = bench.run(&["gate", "--no-lot"]);
     assert_eq!(ran.code, 2, "{}", ran.envelope);
-    // The provider folder may have been removed to the trash since: look in both.
+    let created: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(created.len(), 1, "{created:?}");
+    let folder = created[0].to_string_lossy().into_owned();
+    let cleanup = &ran.envelope["cleanup"];
+    assert_eq!(cleanup["status"], "left", "{cleanup}");
+    assert_eq!(cleanup["work_dir"], folder.as_str(), "{cleanup}");
+    assert_eq!(cleanup["reason"], "inside the source: refused, not used");
+    let command = cleanup["operator_command"].as_str().unwrap();
+    assert!(command.contains("scratch-remove"), "{command}");
+    assert!(command.ends_with(&folder), "{command}");
+    assert_eq!(recorded_cleanup(&bench, &ran), *cleanup);
     for parent in [&root, &trash] {
         for dir in fs::read_dir(parent).unwrap().map(|e| e.unwrap().path()) {
             let inside: Vec<_> = fs::read_dir(&dir).unwrap().collect();

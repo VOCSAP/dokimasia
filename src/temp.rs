@@ -47,8 +47,9 @@ impl WorkDir {
     /// Provider commands run through the shared runner, each bounded by `timeout`, under the
     /// inherited environment minus the reserved keys: the project's `[env]` never reaches the
     /// machine's provider. The folder is set in `state.work_dir` and the state written before
-    /// this returns. A folder under `refuse_under` is refused before anything is written: a
-    /// provider folder there is left to its owner, neither used nor removed.
+    /// this returns. A folder under `refuse_under` is refused before anything is written in
+    /// it: a provider folder there is left to its owner, neither used nor removed, and
+    /// recorded in the state as a `left` cleanup with the provider's remove command.
     pub fn create(
         provider: Option<&ScratchProvider>,
         fallback_root: &Path,
@@ -68,7 +69,17 @@ impl WorkDir {
                     timeout,
                 };
                 let path = provider_create(&provider)?;
-                refuse_inside(&path, refuse_under)?;
+                if let Err(refused) = refuse_inside(&path, refuse_under) {
+                    state.work_dir = Some(display(&path));
+                    state.cleanup = Some(Cleanup {
+                        work_dir: Some(display(&path)),
+                        status: CleanupStatus::Left,
+                        reason: Some("inside the source: refused, not used".to_string()),
+                        operator_command: Some(operator_command(&provider.commands.remove, &path)),
+                    });
+                    let _ = state::write_state(run, state);
+                    return Err(refused);
+                }
                 (path, Origin::Provider(provider))
             }
             None => {

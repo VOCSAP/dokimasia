@@ -334,8 +334,6 @@ fn a_work_dir_inside_the_source_is_refused_before_anything_is_written() {
     )
     .unwrap_err();
     assert_eq!(failure.code, ExitCode::Usage, "{}", failure.reason);
-    assert!(state.work_dir.is_none());
-    assert!(!files.state().exists());
     let created: Vec<PathBuf> = fs::read_dir(&source)
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -345,6 +343,17 @@ fn a_work_dir_inside_the_source_is_refused_before_anything_is_written() {
     assert!(
         !created[0].join("tmp").exists(),
         "tmp created inside the source"
+    );
+    let folder = created[0].to_string_lossy().into_owned();
+    assert_eq!(state.work_dir.as_deref(), Some(folder.as_str()));
+    let cleanup = recorded(&files);
+    assert_eq!(cleanup.status, CleanupStatus::Left);
+    assert_eq!(cleanup.work_dir.as_deref(), Some(folder.as_str()));
+    assert!(
+        cleanup
+            .operator_command
+            .is_some_and(|command| command.ends_with(&folder)),
+        "no remove command for {folder}"
     );
 
     let fallback = source.join("work");
