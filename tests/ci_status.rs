@@ -1546,6 +1546,45 @@ fn a_state_home_inside_the_checkout_is_refused_before_any_write() {
 }
 
 #[test]
+fn a_state_home_inside_the_checkout_is_refused_when_git_cannot_run() {
+    let bench = reminding_bench("ci-home-inside-no-git");
+    // The config above a repository that is not itself in one: only the cwd names it.
+    let loose = bench.repo.with_file_name("loose");
+    let inner = loose.join("inner");
+    fs::create_dir_all(&inner).unwrap();
+    git(&inner, &["init", "-q"]);
+    fs::copy(
+        bench.repo.join("dokimasia.toml"),
+        loose.join("dokimasia.toml"),
+    )
+    .unwrap();
+    // A repository below the config: only the project root reaches the one around it.
+    let vendored = bench.repo.join("vendored");
+    fs::create_dir_all(&vendored).unwrap();
+    git(&vendored, &["init", "-q"]);
+
+    for (cwd, home) in [
+        (&bench.repo, bench.repo.join(".state")),
+        (&inner, inner.join(".state")),
+        (&vendored, bench.repo.join(".state")),
+    ] {
+        let output = bench
+            .command(false, &[])
+            // No directory here holds a git.
+            .env("PATH", &bench.bin)
+            .env("DOKIMASIA_HOME", &home)
+            .current_dir(cwd)
+            .args(["ci", "status"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains("is inside the source checkout"), "{stderr}");
+        assert!(!home.exists(), "{}: {stderr}", home.display());
+    }
+}
+
+#[test]
 fn the_reset_writes_nothing_through_a_hooks_link_into_the_checkout() {
     let bench = reminding_bench("ci-hooks-linked");
     let held = bench.repo.join("held");

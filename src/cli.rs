@@ -11,7 +11,7 @@ use crate::contract::{self, Cleanup, Envelope, ExitCode, Failure, Project, TOOL_
 use crate::git_source::Source;
 use crate::runner::Cancel;
 use crate::{
-    affected, battery, ci, doctor, gate, hook, lot, mutate, schema, selected_run, state, temp,
+    affected, battery, ci, doctor, gate, hook, lot, mutate, schema, selected_run, state,
     user_config,
 };
 
@@ -441,10 +441,7 @@ fn execute(
         Command::Ci(CiCommand::Status { sha, wait, timeout }) => {
             let opened = open_project(&cwd, project)?;
             let home = state::home()?;
-            // A checkout git cannot read is left to `ci_status`, which records it in the verdict.
-            if let Ok(source) = Source::open(&opened.root)
-                && temp::resolved(&home).starts_with(temp::resolved(source.root()))
-            {
+            if hook::inside_repository_of(&home, &[&cwd, &opened.root]) {
                 return Err(Failure::new(
                     ExitCode::Usage,
                     format!(
