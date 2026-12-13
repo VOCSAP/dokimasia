@@ -1503,6 +1503,60 @@ fn a_verdict_waits_for_the_reminder_that_holds_the_hook_state() {
     assert_eq!(pushes_after_a_push(&bench, "a"), "1");
 }
 
+fn link_dir(link: &Path, target: &Path) {
+    #[cfg(windows)]
+    {
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap()
+            .status;
+        assert!(status.success(), "mklink /J failed");
+    }
+    #[cfg(not(windows))]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[test]
+fn a_state_home_inside_the_checkout_is_refused_before_any_write() {
+    let mut bench = reminding_bench("ci-home-inside");
+    bench.script(green_runs(&bench.head()));
+    let linked = bench.repo.with_file_name("linked");
+    link_dir(&linked, &bench.repo);
+    for home in [bench.repo.join(".state"), linked.join(".state")] {
+        bench.home = home;
+        let output = bench
+            .command(true, &[])
+            .args(["ci", "status"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        let reason = format!(
+            "DOKIMASIA_HOME {} is inside the source checkout",
+            bench.home.display()
+        );
+        assert!(stderr.contains(&reason), "{stderr}");
+        assert!(!bench.repo.join(".state").exists(), "{stderr}");
+        assert_eq!(git(&bench.repo, &["status", "--porcelain"]), "");
+    }
+    assert!(bench.calls().is_empty(), "{:?}", bench.calls());
+}
+
+#[test]
+fn the_reset_writes_nothing_through_a_hooks_link_into_the_checkout() {
+    let bench = reminding_bench("ci-hooks-linked");
+    let held = bench.repo.join("held");
+    fs::create_dir_all(&held).unwrap();
+    link_dir(&bench.home.join("hooks"), &held);
+    bench.script(green_runs(&bench.head()));
+    let ran = bench.run(&["ci", "status"], true, &[]);
+    assert_eq!(ran.code, 0, "{}", ran.envelope);
+    assert_eq!(fs::read_dir(&held).unwrap().count(), 0);
+}
+
 #[test]
 fn a_verdict_of_head_restarts_the_push_count() {
     let bench = reminding_bench("ci-pushes");

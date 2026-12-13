@@ -452,8 +452,8 @@ fn read_json<T: DeserializeOwned>(file: &Path) -> Option<T> {
     serde_json::from_slice(&fs::read(file).ok()?).ok()
 }
 
-pub(crate) fn forget_pushes(project_id: &str) {
-    let Some((_lock, dir)) = locked_state(&[]) else {
+pub(crate) fn forget_pushes(project_id: &str, client: &Path) {
+    let Some((_lock, dir)) = locked_state(&[client]) else {
         return;
     };
     let counter = counter(&dir, project_id);

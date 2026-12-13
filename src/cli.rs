@@ -11,7 +11,7 @@ use crate::contract::{self, Cleanup, Envelope, ExitCode, Failure, Project, TOOL_
 use crate::git_source::Source;
 use crate::runner::Cancel;
 use crate::{
-    affected, battery, ci, doctor, gate, hook, lot, mutate, schema, selected_run, state,
+    affected, battery, ci, doctor, gate, hook, lot, mutate, schema, selected_run, state, temp,
     user_config,
 };
 
@@ -440,7 +440,20 @@ fn execute(
         }
         Command::Ci(CiCommand::Status { sha, wait, timeout }) => {
             let opened = open_project(&cwd, project)?;
-            let files = state::RunFiles::new(&state::runs_dir(&state::home()?), run_id);
+            let home = state::home()?;
+            // A checkout git cannot read is left to `ci_status`, which records it in the verdict.
+            if let Ok(source) = Source::open(&opened.root)
+                && temp::resolved(&home).starts_with(temp::resolved(source.root()))
+            {
+                return Err(Failure::new(
+                    ExitCode::Usage,
+                    format!(
+                        "DOKIMASIA_HOME {} is inside the source checkout",
+                        home.display()
+                    ),
+                ));
+            }
+            let files = state::RunFiles::new(&state::runs_dir(&home), run_id);
             // A Ctrl-C can end a gh child before the flag is read: the run is interrupted
             // whatever that child's exit said.
             let outcome = match ci_status(&opened, sha.as_deref(), wait, timeout, cancel) {
@@ -461,7 +474,7 @@ fn execute(
                         Some(&files),
                     )?;
                     if of_checkout_head && matches!(code, ExitCode::Green | ExitCode::Red) {
-                        hook::forget_pushes(&opened.project.id);
+                        hook::forget_pushes(&opened.project.id, &opened.root);
                     }
                     Ok(code)
                 })
