@@ -37,9 +37,19 @@ dokimasia affected src/server.ts config/settings.json
 dokimasia affected --from-lot fix --run
 ```
 
-Lists the test files a change reaches: by import (`certain`), because a test reads a changed file as text or names a `--symbol` (`probable`), or because a rule or `--wide` says so (`declared`). Each entry carries the chain that explains it. `--run` runs them with `run_argv`, in the checkout, under a disposable TEMP; it exits 1 when they fail or pass `timeout_s`.
+Lists the test files a change reaches: by import (`certain`), because a test reads a changed file as text or names a `--symbol` (`probable`), or because a rule or `--wide` says so (`declared`). Each entry carries the chain that explains it. `--run` runs them with `run_argv`, in the checkout, under a disposable TEMP; it exits 1 when they fail or pass `timeout_s`, and 3 when the runner reports that 0 tests ran. `affected.tests` matching no file is a configuration error (exit 2).
 
-The verdict is `gate` when the list cannot be trusted: `dokimasia.toml`, a `package.json` or a `tsconfig` changed, a rule says so, a `tsconfig` chain is broken, a file reached by a test has a parse error or an import that does not resolve, or a changed file is gone and no earlier run saw it. `--run` then launches nothing and exits 5.
+The verdict is `gate` when the list cannot be trusted:
+
+- `dokimasia.toml`, a `package.json` or a `tsconfig` changed, or a rule says so;
+- a `tsconfig` chain is broken or leaves the checkout, or a `package.json` does not parse;
+- a `tsconfig` outside the checkout would be read, except one sitting above a project that has its own;
+- a file of the project cannot be read, disappears while being read, or leads outside the checkout;
+- a file reached by a test has a parse error, or an import that does not resolve or leads to code outside the checkout;
+- a test reaches a file matching `affected.exclude`;
+- a changed file is gone and there is no graph of an earlier run to tell what reached it.
+
+`--run` then launches nothing and exits 5.
 
 ```toml
 [affected]
