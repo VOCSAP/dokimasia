@@ -799,6 +799,24 @@ fn a_file_monitor_set_in_the_repository_is_never_run() {
 }
 
 #[test]
+fn test_globs_that_match_no_file_are_a_configuration_error() {
+    let shop = Shop::new("affected-no-test");
+    shop.write(
+        "dokimasia.toml",
+        &CONFIG.replace("tests/**/*.test.ts", "spec/**/*.test.ts"),
+    );
+    let ran = shop.run(&["src/util.ts"]);
+    assert_eq!(ran.code, 2, "{}", ran.envelope);
+    assert!(
+        ran.envelope
+            .to_string()
+            .contains("affected.tests matches no file"),
+        "{}",
+        ran.envelope
+    );
+}
+
+#[test]
 fn a_run_that_executes_no_test_is_not_green() {
     let shop = runnable("affected-run-empty", "", "");
     let ran = shop.run(&["src/util.ts", "--run"]);

@@ -213,10 +213,14 @@ pub fn run(target: &Target, cwd: &Path, request: &Request) -> Result<Report, Fai
         .filter(|f| test_globs.matches(f))
         .map(|f| f.to_string())
         .collect();
-    let mut warnings = Vec::new();
+    // An empty selection would then pass for "no test is concerned".
     if tests.is_empty() {
-        warnings.push("affected.tests matches no file".to_string());
+        return Err(usage(format!(
+            "affected.tests matches no file: {}",
+            affected.tests.join(", ")
+        )));
     }
+    let mut warnings = Vec::new();
     let graph = graph::build(&graph::Inputs {
         root: target.root,
         files: &files,
