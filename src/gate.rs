@@ -1019,11 +1019,16 @@ fn summary(e: &Envelope<GateResult>, files: &RunFiles) -> Vec<String> {
 }
 
 /// The marker line is already printed; the summary takes the remaining lines of the 20.
-/// A truncation keeps its last two lines, the total and the verdict.
+/// A truncation keeps the footer: the error line when there is one, the total and the verdict.
 fn capped_after_marker(marker: String, lines: Vec<String>) -> Vec<String> {
+    let error = lines
+        .iter()
+        .rev()
+        .nth(2)
+        .is_some_and(|line| line.starts_with("error  "));
     let mut all = vec![marker];
     all.extend(lines);
-    contract::cap_keeping_tail(all, 2).split_off(1)
+    contract::cap_keeping_tail(all, 2 + usize::from(error)).split_off(1)
 }
 
 fn exit_code(code: u64) -> ExitCode {
@@ -1307,6 +1312,87 @@ mod tests {
         assert_eq!(capped.len(), SUMMARY_LINES - 1);
         assert_eq!(capped[SUMMARY_LINES - 4], "... 22 more (see --json)");
         assert_eq!(capped[SUMMARY_LINES - 3..], ["line 38", "line 39"]);
+    }
+
+    #[test]
+    fn a_truncated_summary_keeps_the_error_line_with_its_footer() {
+        let envelope = Envelope {
+            schema: contract::schema_id(KIND),
+            tool_version: TOOL_VERSION.to_string(),
+            run_id: "run".to_string(),
+            project: Project {
+                root: String::new(),
+                id: String::new(),
+                config_md5: String::new(),
+            },
+            started_at: String::new(),
+            ended_at: String::new(),
+            duration_s: 1.0,
+            exit_code: ExitCode::Environment,
+            verdict: cli::verdict(ExitCode::Environment),
+            reason: Some("boom".to_string()),
+            result: GateResult {
+                base: "0".repeat(40),
+                checkout_head: String::new(),
+                lot: LotInfo {
+                    source: LotSource::None,
+                    name: None,
+                    files: 0,
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                },
+                toolchain: Vec::new(),
+                steps: (0..30)
+                    .map(|i| Step {
+                        name: format!("s{i}"),
+                        kind: StepKind::Gate,
+                        argv: Vec::new(),
+                        cwd: String::new(),
+                        exit: Some(0),
+                        status: StepStatus::Pass,
+                        duration_s: 0.0,
+                        note: None,
+                    })
+                    .collect(),
+                failures: Vec::new(),
+                baseline: Baseline {
+                    mode: BaselineMode::None,
+                    regressions: 0,
+                    pre_existing: 0,
+                    unknown: 0,
+                    not_checked: 0,
+                    deps_from_lot: false,
+                    comparison_valid: false,
+                    reasons: Vec::new(),
+                },
+                isolation: Isolation {
+                    work_dir: String::new(),
+                    source_git_optional_locks: false,
+                    children_cwd_in_source: 0,
+                },
+                logs: Vec::new(),
+            },
+            cleanup: Cleanup::none(),
+            warnings: Vec::new(),
+        };
+        let files = RunFiles::new(Path::new("runs"), "run");
+
+        let capped = capped_after_marker("marker".into(), summary(&envelope, &files));
+
+        assert_eq!(capped.len(), SUMMARY_LINES - 1);
+        assert!(
+            capped[SUMMARY_LINES - 5].ends_with("more (see --json)"),
+            "{capped:?}"
+        );
+        assert_eq!(capped[SUMMARY_LINES - 4], "error  boom", "{capped:?}");
+        assert!(
+            capped[SUMMARY_LINES - 3].starts_with("total "),
+            "{capped:?}"
+        );
+        assert!(
+            capped[SUMMARY_LINES - 2].starts_with("verdict  "),
+            "{capped:?}"
+        );
     }
 
     #[test]
