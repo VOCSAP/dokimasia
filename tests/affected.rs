@@ -1102,6 +1102,26 @@ fn a_referenced_tsconfig_outside_the_checkout_asks_for_the_gate() {
 }
 
 #[test]
+fn a_workflow_glob_rule_adds_its_tests_for_a_changed_workflow() {
+    let config = CONFIG.replace(
+        r#"{ when = ["ci/release.yml"], add = ["tests/tree-*.test.ts"] },"#,
+        r#"{ when = [".github/workflows/**"], add = ["tests/ci-*.test.ts"] },"#,
+    );
+    let shop = Shop::with(
+        "affected-workflow-rule",
+        &[
+            ("dokimasia.toml", config.as_str()),
+            (".github/workflows/build.yml", "name: build\n"),
+            ("tests/ci-glob.test.ts", "export const checked = 1\n"),
+        ],
+    );
+    shop.write(".github/workflows/build.yml", "name: built\n");
+    let ran = shop.run(&[".github/workflows/build.yml"]);
+    assert_eq!(ran.scope(), "targeted", "{}", ran.reasons());
+    assert_eq!(ran.tests(), pairs(&[("tests/ci-glob.test.ts", "rule")]));
+}
+
+#[test]
 fn a_root_test_using_the_alias_of_a_sub_folder_is_targeted() {
     let config = format!("{CONFIG}tsconfig = [\"app/tsconfig.web.json\"]\n");
     let shop = Shop::with(
