@@ -51,7 +51,7 @@ cp "$binary" "$stage_dir/plugin/bin/dokimasia.exe"
 archive_name="dokimasia-$package_version-$target.zip"
 archive_path="$release_dir/$archive_name"
 plugin_name="dokimasia-$target"
-powershell.exe -NoProfile -NonInteractive -File "$repo_root/scripts/compress-plugin.ps1" -Source "$stage_dir/plugin" -Destination "$archive_path"
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$repo_root/scripts/compress-plugin.ps1" -Source "$stage_dir/plugin" -Destination "$archive_path"
 sha256=$(sha256sum "$archive_path" | cut -d ' ' -f 1)
 printf '%s  %s\n' "$sha256" "$archive_name" >"$archive_path.sha256"
 mkdir -p "$release_dir/.claude-plugin"
