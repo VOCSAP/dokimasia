@@ -227,6 +227,18 @@ fn json_inside_the_checkout_is_refused_and_never_written() {
 }
 
 #[test]
+fn a_project_that_does_not_open_leaves_no_verdict_in_the_checkout() {
+    let bench = Bench::new("guard-broken-config");
+    fs::write(bench.repo.join("dokimasia.toml"), "not toml [").unwrap();
+    let before = bench.snapshot();
+    let home = bench.repo.join(".state");
+    let (code, stderr) = bench.run(&bench.repo, &home, true, &["ci", "status"]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("is inside the source checkout"), "{stderr}");
+    assert_eq!(bench.snapshot(), before);
+}
+
+#[test]
 fn json_inside_the_git_dir_of_a_linked_worktree_is_refused() {
     let bench = Bench::new("guard-json-worktree");
     let tree = bench.top.join("tree");

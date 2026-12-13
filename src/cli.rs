@@ -443,20 +443,22 @@ fn execute(
             Ok(code)
         }
         Command::Ci(CiCommand::Status { sha, wait, timeout }) => {
-            let opened = open_project(&cwd, project)?;
+            // The home is checked before the project is opened: a project that does not
+            // open still leaves its error verdict under `runs/`.
+            let found = config::discover(&cwd).ok();
+            let root = found.as_deref().and_then(Path::parent).unwrap_or(&cwd);
             let home = state::home()?;
-            state::refuse_home_in_source(&home, &[&cwd, &opened.root])?;
+            state::refuse_home_in_source(&home, &[&cwd, root])?;
             let files = state::RunFiles::new(&state::runs_dir(&home), run_id);
-            // A Ctrl-C can end a gh child before the flag is read: the run is interrupted
-            // whatever that child's exit said.
-            let outcome = match ci_status(&opened, sha.as_deref(), wait, timeout, cancel) {
-                _ if cancel.is_cancelled() => {
-                    Err(Failure::new(ExitCode::Interrupted, "interrupted"))
-                }
-                outcome => outcome,
-            };
-            outcome
-                .and_then(|(outcome, of_checkout_head)| {
+            open_project(&cwd, project)
+                .and_then(|opened| {
+                    let ran = ci_status(&opened, sha.as_deref(), wait, timeout, cancel);
+                    // A Ctrl-C can end a gh child before the flag is read: the run is
+                    // interrupted whatever that child's exit said.
+                    if cancel.is_cancelled() {
+                        return Err(Failure::new(ExitCode::Interrupted, "interrupted"));
+                    }
+                    let (outcome, of_checkout_head) = ran?;
                     let code = finish(
                         cli.json.as_deref(),
                         "ci",
@@ -473,7 +475,7 @@ fn execute(
                 })
                 .inspect_err(|failure| {
                     let envelope =
-                        failure_envelope("ci", run_id, Some(opened.project), started, failure);
+                        failure_envelope("ci", run_id, project.clone(), started, failure);
                     match state::write_verdict(&files, &envelope) {
                         Ok(()) => println!(
                             "exit {}   verdict {}",

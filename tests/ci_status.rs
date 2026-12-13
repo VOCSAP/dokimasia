@@ -382,6 +382,33 @@ fn missing_ci_section_is_a_usage_error() {
 }
 
 #[test]
+fn a_project_that_cannot_be_opened_still_gets_an_error_verdict() {
+    let cases = [
+        ("ci-config-broken", Some("not toml ["), 2),
+        (
+            "ci-config-too-new",
+            Some("schema = 1\nrequires = \">=999\"\n"),
+            3,
+        ),
+        ("ci-config-absent", None, 2),
+    ];
+    for (name, config, code) in cases {
+        let bench = Bench::new(name, config.unwrap_or(CONFIG));
+        if config.is_none() {
+            fs::remove_file(bench.repo.join("dokimasia.toml")).unwrap();
+        }
+        let ran = bench.run(&["ci", "status"], true, &[]);
+        assert_eq!(ran.code, code, "{name}: {}", ran.envelope);
+        let verdict = ran.verdict();
+        assert_eq!(verdict["verdict"], "error", "{name}: {verdict}");
+        assert_eq!(verdict["run_id"], ran.envelope["run_id"], "{name}");
+        assert_eq!(verdict["reason"], ran.envelope["reason"], "{name}");
+        assert_eq!(verdict["project"], ran.envelope["project"], "{name}");
+        assert!(bench.calls().is_empty(), "{name}: {:?}", bench.calls());
+    }
+}
+
+#[test]
 fn green_branch_run_is_context_only_and_exits_6_without_a_run_for_head() {
     let bench = Bench::new("ci-behind", CONFIG);
     let base = bench.head();
