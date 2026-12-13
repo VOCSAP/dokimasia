@@ -150,18 +150,38 @@ fn git(repo: &Path, args: &[&str]) {
 
 impl Shop {
     fn new(name: &str) -> Shop {
+        Shop::with(name, FILES)
+    }
+
+    fn with(name: &str, files: &[(&str, &str)]) -> Shop {
         let top = common::scratch(name);
         let shop = Shop {
             repo: top.join("repo"),
             home: top.join("home"),
         };
-        for (path, content) in FILES {
+        for (path, content) in files {
             shop.write(path, content);
         }
         git(&shop.repo, &["init", "-q"]);
         git(&shop.repo, &["add", "-A"]);
         git(&shop.repo, &["commit", "-q", "-m", "base"]);
         shop
+    }
+
+    /// The same checkout asked by someone who has no previous graph.
+    fn cold(&self, args: &[&str]) -> Ran {
+        let top = common::scratch("affected-cold");
+        self.run_in(
+            &self.repo,
+            &top.join("home"),
+            &top.join("result.json"),
+            args,
+        )
+    }
+
+    /// A rename or a deletion by the file system, as an edit in progress leaves it.
+    fn rename(&self, from: &str, to: &str) {
+        fs::rename(self.repo.join(from), self.repo.join(to)).unwrap();
     }
 
     fn write(&self, path: &str, content: &str) {
@@ -453,4 +473,180 @@ fn a_path_is_read_from_the_cwd_and_in_the_case_of_the_file() {
         ran.envelope["result"]["changed"],
         serde_json::json!(["src/util.ts"])
     );
+}
+
+#[test]
+fn a_renamed_file_keeps_the_tests_that_reached_it() {
+    let shop = Shop::new("affected-rename");
+    assert_eq!(shop.run(&["src/util.ts"]).scope(), "targeted");
+    shop.rename("src/util.ts", "src/limits.ts");
+    shop.write(
+        "src/server.ts",
+        "import { limit } from './limits'\nexport function serve() { return limit }\n",
+    );
+    let expected = pairs(&[("tests/unit.test.ts", "import")]);
+    for round in 0..2 {
+        let ran = shop.run(&["src/util.ts"]);
+        assert_eq!(ran.scope(), "targeted", "{round}: {}", ran.reasons());
+        assert_eq!(ran.tests(), expected, "{round}");
+        assert_eq!(
+            ran.chain("tests/unit.test.ts"),
+            ["tests/unit.test.ts", "src/server.ts", "src/util.ts"]
+        );
+    }
+    let cold = shop.cold(&["src/util.ts"]);
+    assert_eq!(cold.scope(), "gate");
+    assert!(cold.reasons().contains("src/util.ts"), "{}", cold.reasons());
+}
+
+#[test]
+fn a_graph_from_another_configuration_is_not_trusted() {
+    let shop = Shop::new("affected-epoch");
+    let first = shop.run(&["src/util.ts"]);
+    shop.write(
+        "package.json",
+        "{ \"name\": \"shop\", \"type\": \"module\" }\n",
+    );
+    shop.rename("src/util.ts", "src/limits.ts");
+    shop.write(
+        "src/server.ts",
+        "import { limit } from './limits'\nexport function serve() { return limit }\n",
+    );
+    let after = shop.run(&["src/util.ts"]);
+    assert_eq!(after.scope(), "gate", "{}", after.envelope);
+    let epoch = |ran: &Ran| ran.envelope["result"]["completeness"]["cache_epoch"].clone();
+    assert_ne!(epoch(&first), epoch(&after));
+}
+
+/// Changes of configuration and of the set of files, each asked twice: with the graph of the
+/// previous step and with none. A targeted answer must not depend on it.
+#[test]
+fn a_change_of_configuration_or_topology_answers_as_a_cold_read() {
+    let base = r#"{ "compilerOptions": { "paths": { "@lib/*": ["./lib/*"] } } }"#;
+    let shop = Shop::with(
+        "affected-transitions",
+        &[
+            ("dokimasia.toml", CONFIG),
+            ("tsconfig.json", r#"{ "extends": "./tsconfig.base.json" }"#),
+            ("tsconfig.base.json", base),
+            ("lib/a.ts", "export const a = 1\n"),
+            ("lib/b.ts", "export const b = 1\n"),
+            ("lib/c.ts", "export const c = 1\n"),
+            ("tests/t1.test.ts", "import '@lib/c'\n"),
+        ],
+    );
+    let imports = |spec: &str| shop.write("tests/t1.test.ts", &format!("import '{spec}'\n"));
+    let check = |step: &str, changed: &str, scope: &str| {
+        let cold = shop.cold(&[changed]);
+        let warm = shop.run(&[changed]);
+        assert_eq!(cold.scope(), scope, "{step}: {}", cold.reasons());
+        assert_eq!(warm.scope(), scope, "{step}: {}", warm.reasons());
+        if scope == "targeted" {
+            let expected = pairs(&[("tests/t1.test.ts", "import")]);
+            assert_eq!(cold.tests(), expected, "{step}");
+            assert_eq!(warm.tests(), expected, "{step}");
+        }
+    };
+    check("start", "lib/c.ts", "targeted");
+
+    shop.write("lib2/c.ts", "export const c = 2\n");
+    shop.write(
+        "tsconfig.base.json",
+        r#"{ "compilerOptions": { "paths": { "@lib/*": ["./lib2/*"] } } }"#,
+    );
+    check("paths changed in the base", "lib2/c.ts", "targeted");
+
+    shop.write("lib3/c.ts", "export const c = 3\n");
+    shop.write(
+        "tsconfig.alt.json",
+        r#"{ "compilerOptions": { "paths": { "@lib/*": ["./lib3/*"] } } }"#,
+    );
+    shop.write("tsconfig.json", r#"{ "extends": "./tsconfig.alt.json" }"#);
+    check("extends retargeted", "lib3/c.ts", "targeted");
+
+    imports("../lib/missing");
+    check("target absent", "lib/a.ts", "gate");
+    shop.write("lib/missing.ts", "export const m = 1\n");
+    check("target added", "lib/missing.ts", "targeted");
+
+    imports("../lib/b");
+    check("before the deletion", "lib/b.ts", "targeted");
+    fs::rename(shop.repo.join("lib/b.ts"), shop.repo.join("lib/b.old")).unwrap();
+    check("target deleted", "lib/b.ts", "gate");
+
+    imports("../lib/zz");
+    shop.write("lib/zz/index.ts", "export const z = 1\n");
+    check("directory index added", "lib/zz/index.ts", "targeted");
+
+    shop.write(
+        "package.json",
+        r##"{ "imports": { "#lib/*": "./lib/*.ts" } }"##,
+    );
+    imports("#lib/c");
+    check("package imports added", "lib/c.ts", "targeted");
+
+    shop.write(
+        "tsconfig.json",
+        r#"{ "extends": "@tsconfig/not-installed/tsconfig.json" }"#,
+    );
+    check("extends an unknown package", "lib/c.ts", "gate");
+
+    shop.write("tsconfig.json", r#"{ "compilerOptions": { "paths": "#);
+    check("tsconfig truncated", "lib/c.ts", "gate");
+
+    shop.write(
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "baseUrl": "./lib" } }"#,
+    );
+    imports("c");
+    check("base url only", "lib/c.ts", "targeted");
+}
+
+#[test]
+fn on_a_thousand_files_a_deletion_still_reaches_its_tests() {
+    const CHAINS: usize = 60;
+    const DEPTH: usize = 10;
+    const TESTS: usize = 600;
+    let mut files = vec![("dokimasia.toml".to_string(), CONFIG.to_string())];
+    for chain in 0..CHAINS {
+        for at in 0..DEPTH {
+            let next = if at + 1 < DEPTH {
+                format!("import './m{}'\n", at + 1)
+            } else {
+                String::new()
+            };
+            files.push((
+                format!("src/c{chain}/m{at}.ts"),
+                format!("{next}export const v{at} = {at}\n"),
+            ));
+        }
+    }
+    for test in 0..TESTS {
+        files.push((
+            format!("tests/t{test}.test.ts"),
+            format!("import '../src/c{}/m0'\n", test % CHAINS),
+        ));
+    }
+    let borrowed: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, content)| (path.as_str(), content.as_str()))
+        .collect();
+    let shop = Shop::with("affected-scale", &borrowed);
+    let last = "src/c0/m9.ts";
+    let first = shop.run(&[last]);
+    assert_eq!(first.scope(), "targeted", "{}", first.reasons());
+    assert_eq!(first.tests().len(), TESTS / CHAINS);
+
+    fs::rename(shop.repo.join(last), shop.repo.join("src/c0/m9.old")).unwrap();
+    shop.write("src/c0/m8.ts", "export const v8 = 8\n");
+    let started = std::time::Instant::now();
+    let warm = shop.run(&[last]);
+    println!(
+        "affected with a previous graph on {} files: {} ms",
+        files.len(),
+        started.elapsed().as_millis()
+    );
+    assert_eq!(warm.scope(), "targeted", "{}", warm.reasons());
+    assert_eq!(warm.tests(), first.tests());
+    assert_eq!(shop.cold(&[last]).scope(), "gate");
 }

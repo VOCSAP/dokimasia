@@ -11,6 +11,7 @@ pub mod gate;
 pub mod git_source;
 pub mod glob;
 pub mod graph;
+pub mod incidence;
 pub mod lock;
 pub mod lot;
 pub mod mirror;

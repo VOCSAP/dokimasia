@@ -84,6 +84,19 @@ impl Source {
         git(&self.root, &["ls-files", "-z"]).map(|out| split_nul(&out))
     }
 
+    /// Tracked and untracked paths, ignored ones left out, in one git process: starting one
+    /// costs far more than the listing.
+    pub fn listed_files(&self) -> Result<Vec<PathBuf>, Failure> {
+        let args = [
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ];
+        git(&self.root, &args).map(|out| split_nul(&out))
+    }
+
     /// `rev` is resolved first, so a value starting with `-` can never reach git as an option.
     pub fn cat_file(&self, rev: &str, path: &str) -> Result<Vec<u8>, Failure> {
         let sha = self.rev_parse(rev)?;

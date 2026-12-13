@@ -12,6 +12,7 @@ use crate::contract::{ExitCode, Failure, Project, TOOL_VERSION};
 use crate::git_source::Source;
 use crate::glob::Globs;
 use crate::graph::{self, Graph};
+use crate::incidence::{self, Incidence};
 use crate::select::{self, Selection};
 use crate::{lot, state, temp};
 
@@ -138,9 +139,7 @@ pub fn run(target: &Target, cwd: &Path, request: &Request) -> Result<Report, Fai
     }
 
     let prefix = lot::project_prefix(&source, target.root)?;
-    let mut listed = source.tracked_files()?;
-    listed.extend(source.untracked_files()?);
-    let listed: BTreeSet<String> = lot::under_prefix(listed, &prefix)
+    let listed: BTreeSet<String> = lot::under_prefix(source.listed_files()?, &prefix)
         .iter()
         .map(|path| lot::slash_path(path))
         .collect();
@@ -181,12 +180,6 @@ pub fn run(target: &Target, cwd: &Path, request: &Request) -> Result<Report, Fai
                 changed.insert(graph::project_relative(&canonical, path).unwrap_or(relative));
             }
             Err(_) => {
-                let in_head = lot::slash_path(&prefix.join(&relative));
-                if !listed.contains(&relative) && source.cat_file("HEAD", &in_head).is_err() {
-                    return Err(usage(format!(
-                        "{relative}: no such file, on disk, tracked or in HEAD"
-                    )));
-                }
                 gone.push(relative.clone());
                 changed.insert(relative);
             }
@@ -195,19 +188,19 @@ pub fn run(target: &Target, cwd: &Path, request: &Request) -> Result<Report, Fai
     let changed: Vec<String> = changed.into_iter().collect();
 
     let exclude = Globs::new("affected.exclude", &affected.exclude)?;
-    let tests = Globs::new("affected.tests", &affected.tests)?;
+    let test_globs = Globs::new("affected.tests", &affected.tests)?;
     let helpers = Globs::new("affected.helpers", &affected.helpers)?;
     let sources = Globs::new("affected.sources", &affected.sources)?;
     let wide = Globs::new("affected.wide_readers", &affected.wide_readers)?;
     let kept: Vec<&String> = files.iter().filter(|f| !exclude.matches(f)).collect();
     let entries: Vec<String> = kept
         .iter()
-        .filter(|f| tests.matches(f) || helpers.matches(f) || sources.matches(f))
+        .filter(|f| test_globs.matches(f) || helpers.matches(f) || sources.matches(f))
         .map(|f| f.to_string())
         .collect();
     let tests: BTreeSet<String> = kept
         .iter()
-        .filter(|f| tests.matches(f))
+        .filter(|f| test_globs.matches(f))
         .map(|f| f.to_string())
         .collect();
     let mut warnings = Vec::new();
@@ -223,6 +216,21 @@ pub fn run(target: &Target, cwd: &Path, request: &Request) -> Result<Report, Fai
         read_calls: &affected.text_read_calls,
     })?;
 
+    let configuration = configuration(target.root, affected, &graph);
+    let graph_path = incidence::path(&home, &target.project.id);
+    let previous = incidence::load(&graph_path, &configuration);
+    for file in &gone {
+        let known = listed.contains(file)
+            || previous.as_ref().is_some_and(|p| p.knows(file))
+            || source
+                .cat_file("HEAD", &lot::slash_path(&prefix.join(file)))
+                .is_ok();
+        if !known {
+            return Err(usage(format!(
+                "{file}: no such file, on disk, tracked, in HEAD or seen before"
+            )));
+        }
+    }
     let Selection {
         tests: selected,
         gate: mut reasons,
@@ -233,6 +241,7 @@ pub fn run(target: &Target, cwd: &Path, request: &Request) -> Result<Report, Fai
         rule_hits,
     } = select::select(&select::Inputs {
         graph: &graph,
+        previous: previous.as_ref().map(|p| &p.imports),
         changed: &changed,
         tests: &tests,
         files: &files,
@@ -242,10 +251,29 @@ pub fn run(target: &Target, cwd: &Path, request: &Request) -> Result<Report, Fai
         include_wide: request.wide,
         mentions: &mentions(target.root, &tests, &request.symbols),
     })?;
+    // A file that could be imported and that no earlier run saw: its importers are unknown.
     reasons.extend(
         gone.iter()
-            .map(|file| format!("{file}: gone, and nothing tells what reached it")),
+            .filter(|file| {
+                !exclude.matches(file)
+                    && !test_globs.matches(file)
+                    && (sources.matches(file) || helpers.matches(file))
+                    && !previous.as_ref().is_some_and(|p| p.knows(file))
+            })
+            .map(|file| format!("{file}: gone, and no previous graph tells what reached it")),
     );
+    // A graph built on a broken configuration would be trusted later.
+    if graph.broken.is_empty() {
+        let next = Incidence::next(previous.as_ref(), &graph, &configuration, |file| {
+            target.root.join(file).is_file()
+        });
+        if let Err(e) = incidence::save(&graph_path, &next) {
+            warnings.push(format!(
+                "cannot keep the graph at {}: {e}",
+                graph_path.display()
+            ));
+        }
+    }
 
     let result = AffectedResult {
         changed,
@@ -259,7 +287,9 @@ pub fn run(target: &Target, cwd: &Path, request: &Request) -> Result<Report, Fai
             files_scanned: graph.nodes.len(),
             parse_errors,
             resolver_contract: RESOLVER_CONTRACT.to_string(),
-            cache_epoch: epoch(target.root, affected, &graph, &files),
+            cache_epoch: config::md5_hex(
+                format!("{configuration}\n{}", files.join("\n")).as_bytes(),
+            ),
             fallback_reasons: reasons,
             unresolved_dynamic_imports: computed_imports,
             computed_read_paths: computed_reads,
@@ -308,7 +338,8 @@ fn mentions(root: &Path, tests: &BTreeSet<String>, symbols: &[String]) -> Vec<(S
         .collect()
 }
 
-fn epoch(root: &Path, affected: &Affected, graph: &Graph, files: &[String]) -> String {
+/// What an earlier graph must share with this one for its edges to mean the same.
+fn configuration(root: &Path, affected: &Affected, graph: &Graph) -> String {
     let mut seed = format!(
         "{TOOL_VERSION}\n{}\n",
         serde_json::to_string(affected).unwrap_or_default()
@@ -317,7 +348,6 @@ fn epoch(root: &Path, affected: &Affected, graph: &Graph, files: &[String]) -> S
         let content = fs::read(root.join(file)).unwrap_or_default();
         seed.push_str(&format!("{file} {}\n", config::md5_hex(&content)));
     }
-    seed.push_str(&files.join("\n"));
     config::md5_hex(seed.as_bytes())
 }
 

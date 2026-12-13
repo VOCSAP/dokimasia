@@ -7,10 +7,13 @@ use crate::config::Rule;
 use crate::contract::Failure;
 use crate::glob::Globs;
 use crate::graph::{self, Graph};
+use crate::incidence::Imports;
 
 /// Every path is project relative, with forward slashes.
 pub struct Inputs<'a> {
     pub graph: &'a Graph,
+    /// Imports of the previous run, joined to those of `graph`.
+    pub previous: Option<&'a Imports>,
     pub changed: &'a [String],
     pub tests: &'a BTreeSet<String>,
     /// Every existing file of the project.
@@ -142,8 +145,14 @@ fn reachable<'a>(graph: &Graph, from: impl Iterator<Item = &'a String>) -> BTree
 
 fn by_import(inputs: &Inputs, chosen: &mut Chosen) {
     let mut importers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for (file, node) in &inputs.graph.nodes {
-        for target in &node.imports {
+    let now = inputs
+        .graph
+        .nodes
+        .iter()
+        .map(|(file, n)| (file, &n.imports));
+    let before = inputs.previous.into_iter().flatten();
+    for (file, targets) in now.chain(before) {
+        for target in targets {
             importers.entry(target).or_default().push(file);
         }
     }
