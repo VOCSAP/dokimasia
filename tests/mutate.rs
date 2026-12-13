@@ -450,6 +450,47 @@ fn a_test_past_its_timeout_is_an_error_and_the_battery_goes_on() {
 }
 
 #[test]
+fn a_red_baseline_restored_leaves_an_attested_mirror() {
+    let bench = Bench::new("red-baseline", "contains src/a.ts limit = 99\n");
+    let ran = bench.mutate(&[killing("m01")]);
+    assert_eq!(ran.code, 3, "{}", ran.envelope);
+    assert_eq!(ran.mirror()["state_verified"], true);
+    assert_eq!(bench.mirror_record().unwrap()["status"], "clean");
+    assert!(
+        ran.stdout.iter().any(|l| l.contains("mirror reset ok")),
+        "{:?}",
+        ran.stdout
+    );
+}
+
+#[test]
+fn a_control_character_in_what_the_summary_prints_is_refused_before_any_mirror() {
+    let bench = Bench::new("control", ASSERTS);
+    let battery = bench.battery("battery", &[killing("m01")]);
+    let mut forged = killing("m01");
+    forged["file"] = json!("x\nverdict fake");
+    let forged = bench.battery("forged", &[forged]);
+    for args in [
+        [
+            "--mutants",
+            &battery,
+            "--test",
+            "./tests/x\nverdict fake.test.ts",
+        ],
+        ["--mutants", &forged, "--test", TEST],
+    ] {
+        let ran = bench.run(&args);
+        assert_eq!(ran.code, 2, "{}", ran.envelope);
+        assert!(
+            !ran.stdout.iter().any(|l| l.starts_with("verdict fake")),
+            "{:?}",
+            ran.stdout
+        );
+        assert!(!bench.home.join("mirrors").exists());
+    }
+}
+
+#[test]
 fn a_test_argument_outside_the_pattern_is_refused_before_any_mirror() {
     let bench = Bench::new("usage", ASSERTS);
     let battery = bench.battery("battery", &[killing("m01")]);

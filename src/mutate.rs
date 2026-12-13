@@ -447,7 +447,7 @@ fn session(
         install_s: mirror.install_time().as_secs_f64(),
         clean_s: mirror.clean_time().as_secs_f64(),
         attest_s: mirror.attest_time().as_secs_f64(),
-        state_verified: outcome.is_ok(),
+        state_verified: mirror.is_verified(),
     });
     outcome
 }

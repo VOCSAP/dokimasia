@@ -317,6 +317,22 @@ fn main() {
             fs::create_dir_all(&dir).expect("scratch dir");
             println!("{}", dir.display());
         }
+        "scratch-create-link" => {
+            let link = Path::new(&rest[0]).join(unique("link"));
+            #[cfg(windows)]
+            {
+                let made = std::process::Command::new("cmd")
+                    .args(["/c", "mklink", "/J"])
+                    .arg(&link)
+                    .arg(&rest[1])
+                    .output()
+                    .expect("mklink");
+                assert!(made.status.success(), "mklink {}", link.display());
+            }
+            #[cfg(not(windows))]
+            std::os::unix::fs::symlink(&rest[1], &link).expect("symlink");
+            println!("{}", link.display());
+        }
         "scratch-create-unless-env" => {
             if env::var_os(&rest[0]).is_some() {
                 eprintln!("{} leaked into the provider", rest[0]);

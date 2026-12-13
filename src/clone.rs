@@ -134,7 +134,14 @@ pub fn git(
         output: Output::Capture { limit },
     };
     let run = runner::run(&spec, cancel);
-    let what = args
+    // Leading `-c <setting>` pairs would hide which command failed.
+    let mut named = args;
+    while let [flag, _, rest @ ..] = named
+        && flag == "-c"
+    {
+        named = rest;
+    }
+    let what = named
         .iter()
         .take(3)
         .map(|a| a.to_string_lossy().into_owned())

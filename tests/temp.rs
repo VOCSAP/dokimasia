@@ -321,6 +321,29 @@ fn adopt_refuses_a_linked_repo_tmp_or_logs() {
 }
 
 #[test]
+fn a_provider_folder_that_is_a_link_is_refused_before_anything_is_written() {
+    let (root, target) = (scratch("linked-root"), scratch("linked-target"));
+    let probe = probe_exe();
+    let provider = ScratchProvider {
+        create: argv(&[
+            probe.as_os_str(),
+            "scratch-create-link".as_ref(),
+            root.as_os_str(),
+            target.as_os_str(),
+        ]),
+        remove: argv(&[probe.as_os_str(), "scratch-refuse".as_ref()]),
+    };
+
+    let failure = create(Some(&provider), &root, LIMIT).unwrap_err();
+    assert_eq!(failure.code, ExitCode::Environment, "{}", failure.reason);
+    assert!(failure.reason.contains("link"), "{}", failure.reason);
+    let failure =
+        dokimasia::temp::create_persistent(Some(&provider), &root, LIMIT, None).unwrap_err();
+    assert_eq!(failure.code, ExitCode::Environment, "{}", failure.reason);
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+}
+
+#[test]
 fn a_work_dir_inside_the_source_is_refused_before_anything_is_written() {
     let (provider, source) = provider("remove");
     let (files, mut state) = run_state("inside-provider");

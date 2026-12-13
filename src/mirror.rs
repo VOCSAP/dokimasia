@@ -200,6 +200,7 @@ pub struct Mirror<'a> {
     /// Tracked files at base plus lot.
     tracked: Manifest,
     moved: u64,
+    verified: bool,
 }
 
 /// What `prepare` found besides the mirror itself.
@@ -220,12 +221,14 @@ enum Built {
 /// Reuses the project's mirror when it is clean, unchanged and installed from the same
 /// inputs; otherwise hands it to the provider and builds a new one.
 pub fn prepare<'a>(request: Request<'a>, report: &mut Report) -> Result<Mirror<'a>, Failure> {
-    for name in ["tmp", "logs", "discard"] {
+    real_folder(request.work).map_err(refused)?;
+    for name in RUN_FOLDERS {
         let path = request.work.join(name);
         fs::create_dir_all(&path).map_err(|e| environment(&path, e))?;
     }
+    run_folders(request.work).map_err(refused)?;
     let checked = Instant::now();
-    let mut candidate = reusable(&request, report);
+    let mut candidate = reusable(&request, report)?;
     let mut attest = checked.elapsed();
     loop {
         let (top, known) = match candidate.take() {
@@ -238,12 +241,14 @@ pub fn prepare<'a>(request: Request<'a>, report: &mut Report) -> Result<Mirror<'
                     PROVIDER_TIMEOUT,
                     Some(request.source_top),
                 )?;
+                mirror_folders(&top).map_err(refused)?;
                 (top, None)
             }
         };
         let mut mirror = Mirror {
             request,
             top,
+            verified: false,
             stamp: String::new(),
             reused: known.is_some(),
             install: Duration::ZERO,
@@ -269,27 +274,71 @@ pub fn prepare<'a>(request: Request<'a>, report: &mut Report) -> Result<Mirror<'
     }
 }
 
-/// The recorded mirror with its attested manifest, checked before any command runs in it.
-fn reusable(request: &Request, report: &mut Report) -> Option<(PathBuf, Record, Manifest)> {
-    let record = record(request.home, request.project_id)?;
-    let top = PathBuf::from(&record.path);
-    if !top.is_dir() {
-        return None;
+/// Folders of a run the mirror writes into; `nohooks` stays empty and stands for git's hooks.
+const RUN_FOLDERS: [&str; 4] = ["tmp", "logs", "discard", NO_HOOKS];
+const NO_HOOKS: &str = "nohooks";
+
+/// What is written through a link lands elsewhere.
+fn real_folder(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !temp::is_link(&meta) => Ok(()),
+        _ => Err(format!("{}: not a folder, or a link", path.display())),
     }
+}
+
+fn run_folders(work: &Path) -> Result<(), String> {
+    real_folder(work)?;
+    for name in RUN_FOLDERS {
+        real_folder(&work.join(name))?;
+    }
+    let hooks = work.join(NO_HOOKS);
+    match fs::read_dir(&hooks).map(|mut entries| entries.next().is_none()) {
+        Ok(true) => Ok(()),
+        _ => Err(format!("{}: not empty", hooks.display())),
+    }
+}
+
+/// The mirror folder and its clone, which a new mirror does not have yet.
+fn mirror_folders(top: &Path) -> Result<(), String> {
+    real_folder(top)?;
+    let repo = top.join("repo");
+    match fs::symlink_metadata(&repo) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ => real_folder(&repo),
+    }
+}
+
+fn refused(why: String) -> Failure {
+    Failure::new(ExitCode::Environment, why)
+}
+
+/// The recorded mirror with its attested manifest, checked before any command runs in it.
+fn reusable(
+    request: &Request,
+    report: &mut Report,
+) -> Result<Option<(PathBuf, Record, Manifest)>, Failure> {
+    let Some(record) = record(request.home, request.project_id) else {
+        return Ok(None);
+    };
+    let top = PathBuf::from(&record.path);
+    if fs::symlink_metadata(&top).is_err() {
+        return Ok(None);
+    }
+    mirror_folders(&top).map_err(refused)?;
     if temp::resolved(&top).starts_with(temp::resolved(request.source_top)) {
         report.warnings.push(format!(
             "mirror {} is inside the source: left alone",
             top.display()
         ));
-        return None;
+        return Ok(None);
     }
     let why = match attested(request, &top, &record) {
-        Ok(kept) => return Some((top, record, kept)),
+        Ok(kept) => return Ok(Some((top, record, kept))),
         Err(why) => why,
     };
     report.warnings.push(format!("mirror not reused: {why}"));
     discard(request, &top, report);
-    None
+    Ok(None)
 }
 
 fn attested(request: &Request, top: &Path, record: &Record) -> Result<Manifest, String> {
@@ -394,18 +443,18 @@ impl Mirror<'_> {
     }
 
     /// Puts base plus lot back after a command ran, and proves it: the git dir parts and the
-    /// reused folders are compared before any git command, tracked files after the restore.
+    /// reused folders are compared before any git command and again after the restore, since
+    /// a filter named in the git config still runs at checkout; tracked files after it.
     pub fn restore(&mut self) -> Result<(), Failure> {
-        let started = Instant::now();
-        let kept = kept_manifest(&self.request, &self.repo()).map_err(attest_fail)?;
-        if let Some(change) = attest::difference(&self.kept, &kept) {
-            return Err(attest_fail(change));
-        }
-        self.attest += started.elapsed();
+        run_folders(self.request.work)
+            .and_then(|()| mirror_folders(&self.top))
+            .map_err(attest_fail)?;
+        self.unchanged_kept()?;
         let started = Instant::now();
         self.checkout()?;
         self.purge()?;
         self.clean += started.elapsed();
+        self.unchanged_kept()?;
         let started = Instant::now();
         let tracked = self.tracked_manifest()?;
         self.attest += started.elapsed();
@@ -415,7 +464,23 @@ impl Mirror<'_> {
         }
     }
 
-    pub fn mark(&self, status: Status) -> Result<(), Failure> {
+    fn unchanged_kept(&mut self) -> Result<(), Failure> {
+        let started = Instant::now();
+        let kept = kept_manifest(&self.request, &self.repo()).map_err(attest_fail)?;
+        self.attest += started.elapsed();
+        match attest::difference(&self.kept, &kept) {
+            None => Ok(()),
+            Some(change) => Err(attest_fail(change)),
+        }
+    }
+
+    /// Whether the record says the mirror ended attested, whatever the run's verdict.
+    pub fn is_verified(&self) -> bool {
+        self.verified
+    }
+
+    pub fn mark(&mut self, status: Status) -> Result<(), Failure> {
+        self.verified = status == Status::Clean;
         let path = record_path(self.request.home, self.request.project_id);
         let record = Record {
             schema: SCHEMA.to_string(),
@@ -489,11 +554,16 @@ impl Mirror<'_> {
             })
     }
 
+    /// Every git command of the mirror runs with its hooks off.
     fn git(&self, args: &[OsString]) -> Result<Vec<u8>, Failure> {
+        let mut hooks = OsString::from("core.hooksPath=");
+        hooks.push(self.request.work.join(NO_HOOKS));
+        let mut argv = vec![OsString::from("-c"), hooks];
+        argv.extend_from_slice(args);
         clone::git(
             &self.top,
             &self.request.work.join("tmp"),
-            args,
+            &argv,
             LISTING_LIMIT,
             self.request.cancel,
         )

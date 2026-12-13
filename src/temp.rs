@@ -225,16 +225,30 @@ fn make(
     };
     let provider = provider_of(commands, timeout);
     let path = provider_create(&provider)?;
+    let left = |reason: &str, operator_command| Cleanup {
+        work_dir: Some(display(&path)),
+        status: CleanupStatus::Left,
+        reason: Some(reason.to_string()),
+        operator_command,
+    };
+    if fs::symlink_metadata(&path).is_ok_and(|meta| is_link(&meta)) {
+        // No remove command: a removal could follow the link.
+        return Err(Refused {
+            failure: Failure::new(
+                ExitCode::Environment,
+                format!(
+                    "scratch provider create: {}: a link or junction, refused",
+                    path.display()
+                ),
+            ),
+            left: Some(left("a link or junction: refused, not used", None)),
+        });
+    }
     if let Err(failure) = refuse_inside(&path, refuse_under) {
-        let left = Cleanup {
-            work_dir: Some(display(&path)),
-            status: CleanupStatus::Left,
-            reason: Some("inside the source: refused, not used".to_string()),
-            operator_command: Some(operator_command(&provider.commands.remove, &path)),
-        };
+        let command = operator_command(&provider.commands.remove, &path);
         return Err(Refused {
             failure,
-            left: Some(left),
+            left: Some(left("inside the source: refused, not used", Some(command))),
         });
     }
     Ok((path, Origin::Provider(provider)))

@@ -44,6 +44,25 @@ fn git(repo: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
+fn installing(top: &Path, then: Option<&[&str]>) -> Config {
+    let then = then.map_or(String::new(), |argv| {
+        format!(
+            ", {{ name = \"then\", argv = {} }}",
+            serde_json::to_string(argv).unwrap()
+        )
+    });
+    config::parse(
+        format!(
+            "schema = 1\n[mirror]\nstamp_files = [\"deps.lock\"]\nreuse_dirs = [\"deps\"]\n\
+             install = [{{ name = \"deps\", argv = ['{}', \"install\", \"deps\", '{}'] }}{then}]\n",
+            probe_exe().display(),
+            top.join("installs").display(),
+        )
+        .as_bytes(),
+    )
+    .unwrap()
+}
+
 struct Bench {
     top: PathBuf,
     repo: PathBuf,
@@ -60,16 +79,7 @@ impl Bench {
         let (repo, home) = (top.join("source"), top.join("home"));
         fs::create_dir_all(repo.join("src")).unwrap();
         fs::create_dir_all(&home).unwrap();
-        let config = config::parse(
-            format!(
-                "schema = 1\n[mirror]\nstamp_files = [\"deps.lock\"]\nreuse_dirs = [\"deps\"]\n\
-                 install = [{{ name = \"deps\", argv = ['{}', \"install\", \"deps\", '{}'] }}]\n",
-                probe_exe().display(),
-                top.join("installs").display(),
-            )
-            .as_bytes(),
-        )
-        .unwrap();
+        let config = installing(&top, None);
         git(&repo, &["init", "-q"]);
         for (path, text) in [
             // Byte-exact checkouts, whatever the machine's `core.autocrlf`.
@@ -91,6 +101,11 @@ impl Bench {
             provider: None,
             runs: AtomicU32::new(0),
         }
+    }
+
+    /// Adds an install step after the dependency one.
+    fn also_install(&mut self, argv: &[&str]) {
+        self.config = installing(&self.top, Some(argv));
     }
 
     fn head(&self) -> String {
@@ -321,6 +336,133 @@ fn a_modified_dependency_or_git_hook_fails_the_attestation() {
             })
             .unwrap();
     }
+}
+
+#[test]
+fn no_git_hook_runs_in_the_mirror() {
+    let mut bench = Bench::new("hooks-off");
+    fs::create_dir_all(bench.repo.join("hooks")).unwrap();
+    fs::write(
+        bench.repo.join("hooks").join("post-checkout"),
+        "#!/bin/sh\necho ran >> deps/dep.txt\n",
+    )
+    .unwrap();
+    git(&bench.repo, &["add", "-A"]);
+    git(
+        &bench.repo,
+        &["update-index", "--chmod=+x", "hooks/post-checkout"],
+    );
+    git(&bench.repo, &["commit", "-q", "-m", "hook"]);
+    bench.also_install(&["git", "config", "core.hooksPath", "hooks"]);
+    bench
+        .with(&bench.head(), &Overlay::default(), |m, _, _| {
+            m.restore().unwrap();
+            assert_eq!(read(&m.project().join("deps/dep.txt")), "dependency\n");
+        })
+        .unwrap();
+}
+
+/// A filter driver named in the attested git config runs at checkout, hooks or no hooks.
+fn checkout_writing(name: &str, written: &str, reported: &str) {
+    let mut bench = Bench::new(name);
+    let base = bench.commit(".gitattributes", "* -text\na.txt filter=probe\n");
+    let smudge = format!("mkdir -p .git/info; echo again >> {written}; cat");
+    bench.also_install(&["git", "config", "filter.probe.smudge", &smudge]);
+    bench
+        .with(&base, &Overlay::default(), |m, _, _| {
+            fs::write(m.project().join("a.txt"), "changed\n").unwrap();
+            let failure = m.restore().unwrap_err();
+            assert_eq!(failure.code, ExitCode::Integrity, "{failure}");
+            assert!(failure.reason.contains(reported), "{failure}");
+        })
+        .unwrap();
+}
+
+#[test]
+fn what_a_checkout_writes_into_a_reused_folder_fails_the_restore() {
+    checkout_writing("filter-dep", "deps/dep.txt", "deps/dep.txt");
+}
+
+#[test]
+fn what_a_checkout_writes_into_the_git_dir_fails_the_restore() {
+    checkout_writing("filter-git", ".git/info/planted", ".git/info");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_linked_run_folder_is_refused_before_anything_is_written_through_it() {
+    for name in ["", "tmp", "logs", "discard", "nohooks"] {
+        let bench = Bench::new(&format!("linked-run-{name}"));
+        let outside = scratch("linked-run-target");
+        // The folder `with` gives the first run.
+        let work = bench.top.join("work-0");
+        if name.is_empty() {
+            junction(&work, &outside);
+        } else {
+            fs::create_dir_all(&work).unwrap();
+            junction(&work.join(name), &outside);
+        }
+        let refused = bench.with(&bench.head(), &Overlay::default(), |_, _, _| ());
+        let failure = refused.expect_err(name);
+        assert_eq!(failure.code, ExitCode::Environment, "{name}: {failure}");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0, "{name}");
+        assert_eq!(bench.installs(), 0, "{name}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_mirror_folder_turned_into_a_link_is_refused_and_nothing_runs_through_it() {
+    for which in ["top", "repo"] {
+        let bench = Bench::new(&format!("linked-mirror-{which}"));
+        let base = bench.head();
+        bench.cycle(&base);
+        let top = PathBuf::from(mirror::record(&bench.home, PROJECT).unwrap().path);
+        let link = if which == "top" {
+            top
+        } else {
+            top.join("repo")
+        };
+        let moved = bench.top.join("moved");
+        fs::rename(&link, &moved).unwrap();
+        junction(&link, &moved);
+        let refused = bench.with(&base, &Overlay::default(), |_, _, _| ());
+        let failure = refused.expect_err(which);
+        assert_eq!(failure.code, ExitCode::Environment, "{which}: {failure}");
+        assert_eq!(bench.installs(), 1, "{which}");
+        assert_eq!(
+            mirror::record(&bench.home, PROJECT).unwrap().status,
+            Status::Clean,
+            "{which}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_run_folder_changed_between_two_restores_fails_the_restore() {
+    let bench = Bench::new("swapped-discard");
+    let elsewhere = scratch("swapped-discard-target");
+    bench
+        .with(&bench.head(), &Overlay::default(), |m, work, _| {
+            fs::rename(work.join("discard"), bench.top.join("old-discard")).unwrap();
+            junction(&work.join("discard"), &elsewhere);
+            fs::write(m.project().join("left.txt"), "left").unwrap();
+            let failure = m.restore().unwrap_err();
+            assert_eq!(failure.code, ExitCode::Integrity, "{failure}");
+            assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+        })
+        .unwrap();
+
+    let bench = Bench::new("planted-hook");
+    bench
+        .with(&bench.head(), &Overlay::default(), |m, work, _| {
+            fs::create_dir_all(work.join("nohooks")).unwrap();
+            fs::write(work.join("nohooks").join("post-checkout"), "#!/bin/sh\n").unwrap();
+            let failure = m.restore().unwrap_err();
+            assert_eq!(failure.code, ExitCode::Integrity, "{failure}");
+        })
+        .unwrap();
 }
 
 #[test]
