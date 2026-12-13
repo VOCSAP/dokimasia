@@ -1012,6 +1012,96 @@ fn an_import_that_lands_outside_the_checkout_asks_for_the_gate() {
 }
 
 #[test]
+fn an_ignored_tsconfig_that_discovery_reads_is_part_of_the_epoch() {
+    let config = CONFIG.replace("tests/**/*.test.ts", "app/*.test.ts");
+    let alias = r#"{ "compilerOptions": { "paths": { "@x/*": ["./lib/*"] } } }"#;
+    let shop = Shop::with(
+        "affected-ignored",
+        &[
+            ("dokimasia.toml", config.as_str()),
+            (".gitignore", "app/tsconfig.json\n"),
+            ("app/tsconfig.json", alias),
+            ("app/lib/a.ts", "export const a = 1\n"),
+            ("app/use.test.ts", "import '@x/a'\n"),
+        ],
+    );
+    let epoch = |ran: &Ran| ran.envelope["result"]["completeness"]["cache_epoch"].clone();
+    let first = shop.run(&["app/lib/a.ts"]);
+    assert_eq!(first.tests(), pairs(&[("app/use.test.ts", "import")]));
+    shop.write(
+        "app/tsconfig.json",
+        &alias.replace(r#""paths""#, r#""strict": true, "paths""#),
+    );
+    assert_ne!(epoch(&first), epoch(&shop.run(&["app/lib/a.ts"])));
+}
+
+#[test]
+fn a_tsconfig_above_a_checkout_that_has_none_asks_for_the_gate() {
+    let shop = Shop::with(
+        "affected-above",
+        &[
+            ("dokimasia.toml", CONFIG),
+            ("lib/a.ts", "export const a = 1\n"),
+            ("tests/a.test.ts", "import '@up/a'\n"),
+        ],
+    );
+    fs::write(
+        shop.repo.parent().unwrap().join("tsconfig.json"),
+        r#"{ "compilerOptions": { "paths": { "@up/*": ["./repo/lib/*"] } } }"#,
+    )
+    .unwrap();
+    let ran = shop.run(&["lib/a.ts"]);
+    assert_eq!(ran.scope(), "gate", "{}", ran.envelope);
+    assert!(
+        ran.reasons()
+            .contains("tsconfig.json: leads outside the checkout"),
+        "{}",
+        ran.reasons()
+    );
+}
+
+/// A checkout nested in another project: discovery climbs past the root for a file its own
+/// `tsconfig` does not compile.
+#[test]
+fn a_tsconfig_above_a_checkout_that_has_its_own_is_neither_read_nor_a_reason() {
+    let shop = Shop::with(
+        "affected-nested",
+        &[
+            ("dokimasia.toml", CONFIG),
+            ("tsconfig.json", "{}\n"),
+            ("lib/a.ts", "export const a = 1\n"),
+            ("tests/_old.js", "import '../lib/a'\n"),
+            ("tests/a.test.ts", "import './_old.js'\n"),
+        ],
+    );
+    let above = shop.repo.parent().unwrap().join("tsconfig.json");
+    fs::write(&above, "{ nonsense").unwrap();
+    let first = shop.run(&["lib/a.ts"]);
+    assert_eq!(first.scope(), "targeted", "{}", first.reasons());
+    assert_eq!(first.tests(), pairs(&[("tests/a.test.ts", "import")]));
+}
+
+#[test]
+fn a_referenced_tsconfig_outside_the_checkout_asks_for_the_gate() {
+    let shop = Shop::new("affected-reference");
+    let outside = shop.repo.parent().unwrap().join("other");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("tsconfig.json"), "{}\n").unwrap();
+    shop.write(
+        "tsconfig.json",
+        r#"{ "references": [{ "path": "../other" }] }"#,
+    );
+    let ran = shop.run(&["src/util.ts"]);
+    assert_eq!(ran.scope(), "gate", "{}", ran.envelope);
+    assert!(
+        ran.reasons()
+            .contains("tsconfig.json: leads outside the checkout"),
+        "{}",
+        ran.reasons()
+    );
+}
+
+#[test]
 fn a_root_test_using_the_alias_of_a_sub_folder_is_targeted() {
     let config = format!("{CONFIG}tsconfig = [\"app/tsconfig.web.json\"]\n");
     let shop = Shop::with(

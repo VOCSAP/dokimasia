@@ -5,6 +5,7 @@ use std::fs;
 use std::num::NonZero;
 use std::panic;
 use std::path::{Path, PathBuf};
+use std::sync::PoisonError;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
@@ -16,7 +17,8 @@ use oxc_ast::ast::{
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_resolver::{
-    ResolveError, ResolveOptions, Resolver, TsconfigDiscovery, TsconfigOptions, TsconfigReferences,
+    ResolveError, ResolveOptions, ResolverGeneric, TsconfigDiscovery, TsconfigOptions,
+    TsconfigReferences,
 };
 use oxc_span::SourceType;
 use serde::{Deserialize, Serialize};
@@ -25,7 +27,7 @@ use crate::affected::is_word;
 use crate::config;
 use crate::contract::{ExitCode, Failure};
 use crate::glob::Globs;
-use crate::tsconfig;
+use crate::tsconfig::{self, Reads, Watched};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {
@@ -90,10 +92,6 @@ pub fn build(inputs: &Inputs) -> Result<Graph, Failure> {
         .iter()
         .chain(kept().filter(|f| is_tsconfig(f)));
     let chains = tsconfig::read(inputs.root, &trusted, configs);
-    let from_trusted = |path: &Path| {
-        let relative = path.strip_prefix(&trusted).unwrap_or(path);
-        relative.to_string_lossy().replace('\\', "/")
-    };
 
     let is_manifest = |file: &&String| name_of(file) == "package.json";
     let mut broken = chains.broken;
@@ -101,7 +99,7 @@ pub fn build(inputs: &Inputs) -> Result<Graph, Failure> {
     let mut fingerprint: BTreeMap<String, String> = chains
         .files
         .iter()
-        .map(|(path, digest)| (from_trusted(path), digest.clone()))
+        .map(|(path, digest)| (under(&trusted, path), digest.clone()))
         .collect();
     for file in kept().filter(is_manifest) {
         let manifest = read_confined(&trusted, &inputs.root.join(file))
@@ -109,16 +107,16 @@ pub fn build(inputs: &Inputs) -> Result<Graph, Failure> {
         match manifest {
             Ok((name, path, bytes)) => {
                 packages.extend(name);
-                fingerprint.insert(from_trusted(&path), config::md5_hex(&bytes));
+                fingerprint.insert(under(&trusted, &path), config::md5_hex(&bytes));
             }
             Err(why) => broken.push(format!("{file}: {why}")),
         }
     }
-    // The resolver follows a chain wherever it leads, so it gets none when one leaves.
+    // When a chain leaves, no tsconfig applies rather than a part of them.
     let resolvers = if chains.escaped {
-        Resolvers::without_tsconfig()
+        Resolvers::without_tsconfig(&trusted)
     } else {
-        Resolvers::new(inputs.root, inputs.tsconfigs)
+        Resolvers::new(inputs.root, &trusted, inputs.tsconfigs)
     };
 
     let shaping = chains
@@ -163,6 +161,30 @@ pub fn build(inputs: &Inputs) -> Result<Graph, Failure> {
             graph.nodes.insert(file, node);
         }
         wave = found;
+    }
+    // Above the checkout, discovery meets the files of whatever it is nested in; refusing them
+    // changes nothing for a project that brings a tsconfig of its own.
+    let own = reader
+        .canonical
+        .ancestors()
+        .take_while(|dir| dir.starts_with(&reader.trusted))
+        .any(|dir| DISCOVERED.iter().any(|name| dir.join(name).is_file()));
+    for (path, digest) in reader.resolvers.reads() {
+        match digest {
+            Some(digest) => {
+                graph
+                    .shaping
+                    .extend(project_relative(&reader.canonical, &path));
+                graph
+                    .fingerprint
+                    .insert(under(&reader.trusted, &path), digest);
+            }
+            None if own && is_discovered_above(&reader.trusted, &path) => {}
+            None => {
+                let shown = path.display().to_string();
+                unread.push(format!("{}: {OUTSIDE}", shown.trim_start_matches(r"\\?\")));
+            }
+        }
     }
     // The workers finish in no fixed order.
     unread.sort();
@@ -297,6 +319,21 @@ pub(crate) fn read_confined(trusted: &Path, path: &Path) -> Result<(PathBuf, Vec
     Ok((real, bytes))
 }
 
+/// The names discovery looks for, walking up from an importer.
+const DISCOVERED: [&str; 2] = ["tsconfig.json", "jsconfig.json"];
+
+fn is_discovered_above(trusted: &Path, path: &Path) -> bool {
+    path.parent().is_some_and(|dir| trusted.starts_with(dir))
+        && DISCOVERED
+            .iter()
+            .any(|name| path.file_name().is_some_and(|found| found == *name))
+}
+
+fn under(base: &Path, path: &Path) -> String {
+    let relative = path.strip_prefix(base).unwrap_or(path);
+    relative.to_string_lossy().replace('\\', "/")
+}
+
 /// Code that no run can follow: really outside `trusted`, and no installed package.
 fn is_foreign(trusted: &Path, target: &Path) -> bool {
     fs::canonicalize(target).is_ok_and(|real| {
@@ -373,11 +410,24 @@ pub(crate) fn project_relative(canonical_root: &Path, target: &Path) -> Option<S
 struct Resolvers {
     auto: Resolver,
     declared: Vec<(String, Resolver)>,
+    /// What all of them read as a `tsconfig`.
+    reads: Reads,
+}
+
+type Resolver = ResolverGeneric<Watched>;
+
+fn watched(trusted: &Path, reads: &Reads, options: ResolveOptions) -> Resolver {
+    let system = Watched {
+        trusted: trusted.to_path_buf(),
+        reads: reads.clone(),
+    };
+    Resolver::new_with_file_system(system, options)
 }
 
 impl Resolvers {
-    fn new(root: &Path, tsconfigs: &[String]) -> Resolvers {
-        let auto = Resolver::new(options(Some(TsconfigDiscovery::Auto)));
+    fn new(root: &Path, trusted: &Path, tsconfigs: &[String]) -> Resolvers {
+        let reads = Reads::default();
+        let auto = watched(trusted, &reads, options(Some(TsconfigDiscovery::Auto)));
         let declared = tsconfigs
             .iter()
             .map(|config| {
@@ -392,14 +442,25 @@ impl Resolvers {
                 )
             })
             .collect();
-        Resolvers { auto, declared }
+        Resolvers {
+            auto,
+            declared,
+            reads,
+        }
     }
 
-    fn without_tsconfig() -> Resolvers {
+    fn without_tsconfig(trusted: &Path) -> Resolvers {
+        let reads = Reads::default();
         Resolvers {
-            auto: Resolver::new(options(None)),
+            auto: watched(trusted, &reads, options(None)),
             declared: Vec::new(),
+            reads,
         }
+    }
+
+    fn reads(&self) -> BTreeMap<PathBuf, Option<String>> {
+        let reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
+        reads.clone()
     }
 
     /// Every file `spec` may stand for, and whether only the `tsconfig` of another folder gave

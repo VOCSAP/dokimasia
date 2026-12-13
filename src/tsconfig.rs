@@ -3,11 +3,63 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
+use oxc_resolver::{FileMetadata, FileSystem, FileSystemOs, ResolveError};
 use serde_json::Value;
 
 use crate::{config, graph};
+
+/// By real path, the md5 of each `tsconfig` the resolver read; `None` when it was refused.
+pub type Reads = Arc<Mutex<BTreeMap<PathBuf, Option<String>>>>;
+
+/// The file system of the resolver, which finds `tsconfig` files by itself: gitignored ones,
+/// those above the checkout, and whatever they extend or reference. It reads them, and nothing
+/// else, through `read_to_string`, so each one is confined and recorded there.
+pub struct Watched {
+    /// Canonical; no `tsconfig` really lying outside of it is read.
+    pub trusted: PathBuf,
+    pub reads: Reads,
+}
+
+impl FileSystem for Watched {
+    fn new() -> Self {
+        unreachable!("built with new_with_file_system")
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        FileSystemOs.read(path)
+    }
+
+    fn read_to_string(&self, path: &Path) -> io::Result<String> {
+        let real = fs::canonicalize(path)?;
+        let inside = real.starts_with(&self.trusted);
+        let text = inside.then(|| fs::read_to_string(&real)).transpose()?;
+        let digest = text.as_ref().map(|t| config::md5_hex(t.as_bytes()));
+        let mut reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
+        reads.insert(real, digest);
+        text.ok_or_else(|| io::ErrorKind::PermissionDenied.into())
+    }
+
+    fn metadata(&self, path: &Path) -> io::Result<FileMetadata> {
+        FileSystem::metadata(&FileSystemOs, path)
+    }
+
+    fn symlink_metadata(&self, path: &Path) -> io::Result<FileMetadata> {
+        FileSystem::symlink_metadata(&FileSystemOs, path)
+    }
+
+    fn read_link(&self, path: &Path) -> Result<PathBuf, ResolveError> {
+        FileSystem::read_link(&FileSystemOs, path)
+    }
+
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        FileSystem::canonicalize(&FileSystemOs, path)
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct Chains {
