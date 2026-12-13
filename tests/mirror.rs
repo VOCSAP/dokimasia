@@ -362,6 +362,27 @@ fn no_git_hook_runs_in_the_mirror() {
         .unwrap();
 }
 
+/// `core.fsmonitor` names a command git runs when it reads the index. This one waits for the
+/// purge to have moved `left.txt`, so only a command that follows the purge writes.
+#[test]
+fn no_fsmonitor_command_runs_in_the_mirror() {
+    let mut bench = Bench::new("fsmonitor-off");
+    bench.also_install(&[
+        "git",
+        "config",
+        "core.fsmonitor",
+        "if [ -f .git/armed ] && [ ! -e left.txt ]; then echo ran >> deps/dep.txt; fi; true",
+    ]);
+    bench
+        .with(&bench.head(), &Overlay::default(), |m, _, _| {
+            fs::write(m.repo().join(".git").join("armed"), "").unwrap();
+            fs::write(m.project().join("left.txt"), "left").unwrap();
+            m.restore().unwrap();
+            assert_eq!(read(&m.project().join("deps/dep.txt")), "dependency\n");
+        })
+        .unwrap();
+}
+
 /// A filter driver named in the attested git config runs at checkout, hooks or no hooks.
 fn checkout_writing(name: &str, written: &str, reported: &str) {
     let mut bench = Bench::new(name);

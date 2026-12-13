@@ -443,8 +443,8 @@ impl Mirror<'_> {
     }
 
     /// Puts base plus lot back after a command ran, and proves it: the git dir parts and the
-    /// reused folders are compared before any git command and again after the restore, since
-    /// a filter named in the git config still runs at checkout; tracked files after it.
+    /// reused folders are compared before any git command and again after the last one, since
+    /// a command named in the git config can still run then; tracked files with them.
     pub fn restore(&mut self) -> Result<(), Failure> {
         run_folders(self.request.work)
             .and_then(|()| mirror_folders(&self.top))
@@ -454,10 +454,10 @@ impl Mirror<'_> {
         self.checkout()?;
         self.purge()?;
         self.clean += started.elapsed();
-        self.unchanged_kept()?;
         let started = Instant::now();
         let tracked = self.tracked_manifest()?;
         self.attest += started.elapsed();
+        self.unchanged_kept()?;
         match attest::difference(&self.tracked, &tracked) {
             None => Ok(()),
             Some(change) => Err(attest_fail(change)),
@@ -554,11 +554,16 @@ impl Mirror<'_> {
             })
     }
 
-    /// Every git command of the mirror runs with its hooks off.
+    /// Every git command of the mirror runs with its hooks and fsmonitor command off.
     fn git(&self, args: &[OsString]) -> Result<Vec<u8>, Failure> {
         let mut hooks = OsString::from("core.hooksPath=");
         hooks.push(self.request.work.join(NO_HOOKS));
-        let mut argv = vec![OsString::from("-c"), hooks];
+        let mut argv: Vec<OsString> = vec![
+            "-c".into(),
+            hooks,
+            "-c".into(),
+            "core.fsmonitor=false".into(),
+        ];
         argv.extend_from_slice(args);
         clone::git(
             &self.top,
