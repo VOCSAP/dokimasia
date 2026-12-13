@@ -64,6 +64,8 @@ Right after each `git push`, run `dokimasia ci status --wait` as a background sh
 
 Every command prints at most 20 lines; read them before opening anything else. `ci status` and `affected` end with `exit <N>   verdict <path>`; `gate` and `mutate` end with the `total` line and `verdict  <path>`. `--json <file>` writes the full result; for `gate`, `mutate` and `affected` that file must be outside the checkout.
 
+`cleanup left <dir>` on the `total` line of `gate` or `mutate`, or `work dir left <dir>` from `affected --run`, means the run's work directory is still on disk (`cleanup.status` is `left` in the verdict JSON); it does not change the exit code. `cleanup.reason` says why, and `cleanup.operator_command`, present when a scratch provider is configured, is the command that removes it. Tell the user the path and that command; do not delete the directory yourself.
+
 ## 8. What it does not guarantee
 
 - The project's commands (installs, gate steps, tests) run as configured, with your rights and no sandbox. The clone protects your checkout, not the machine.
