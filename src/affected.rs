@@ -14,6 +14,7 @@ use crate::glob::Globs;
 use crate::graph::{self, Graph};
 use crate::incidence::{self, Incidence};
 use crate::select::{self, Selection};
+use crate::selected_run::{self, RunReport};
 use crate::{lot, state, temp};
 
 pub const KIND: &str = "affected";
@@ -86,6 +87,8 @@ pub struct AffectedResult {
     pub verdict: Scope,
     pub tests: Vec<Selected>,
     pub completeness: Completeness,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunReport>,
 }
 
 pub struct Target<'a> {
@@ -100,6 +103,8 @@ pub struct Request {
     pub from_lot: Option<String>,
     pub symbols: Vec<String>,
     pub wide: bool,
+    /// The tests are to be run afterwards.
+    pub run: bool,
 }
 
 pub struct Report {
@@ -121,6 +126,9 @@ pub fn run(target: &Target, cwd: &Path, request: &Request) -> Result<Report, Fai
         .ok_or_else(|| usage("dokimasia.toml has no [affected] section"))?;
     if affected.tests.is_empty() {
         return Err(usage("affected.tests is empty"));
+    }
+    if request.run {
+        selected_run::check(affected)?;
     }
     if let Some(symbol) = request
         .symbols
@@ -301,8 +309,12 @@ pub fn run(target: &Target, cwd: &Path, request: &Request) -> Result<Report, Fai
             ],
             non_guarantees: non_guarantees(affected),
         },
+        run: None,
     };
-    let lines = summary(&result, &rule_hits, request.wide);
+    let mut lines = summary(&result, &rule_hits, request.wide);
+    if !request.run && result.verdict == Scope::Targeted && !result.tests.is_empty() {
+        lines.push(" run it: add --run".to_string());
+    }
     Ok(Report {
         result,
         lines,

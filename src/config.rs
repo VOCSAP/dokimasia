@@ -159,6 +159,8 @@ pub struct Affected {
     pub wide_readers: Vec<String>,
     #[serde(default)]
     pub run_argv: Vec<String>,
+    /// Longest `--run`, in seconds; 600 by default.
+    pub timeout_s: Option<u32>,
     #[serde(default)]
     pub rules: Vec<Rule>,
 }

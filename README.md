@@ -30,6 +30,37 @@ Test results are read from the `bun test` summary; no other runner is supported.
 
 The mirror is a clone kept between batteries. Its `reuse_dirs` are reused only while their content is unchanged; anything else a test run leaves behind is moved out before the next one. A mirror left by an interrupted or failed battery is handed to the scratch provider and built again. Without a provider it stays on disk and is reported.
 
+## Affected tests
+
+```sh
+dokimasia affected src/server.ts config/settings.json
+dokimasia affected --from-lot fix --run
+```
+
+Lists the test files a change reaches: by import (`certain`), because a test reads a changed file as text or names a `--symbol` (`probable`), or because a rule or `--wide` says so (`declared`). Each entry carries the chain that explains it. `--run` runs them with `run_argv`, in the checkout, under a disposable TEMP; it exits 1 when they fail or pass `timeout_s`.
+
+The verdict is `gate` when the list cannot be trusted: `dokimasia.toml`, a `package.json` or a `tsconfig` changed, a rule says so, a `tsconfig` chain is broken, a file reached by a test has a parse error or an import that does not resolve, or a changed file is gone and no earlier run saw it. `--run` then launches nothing and exits 5.
+
+```toml
+[affected]
+tests = ["tests/**/*.test.ts"]
+helpers = ["tests/_*.ts"]
+sources = ["**/*.ts", "**/*.tsx", "**/*.js", "**/*.json"]
+exclude = ["**/node_modules/**", "dist/**"]
+tsconfig = ["app/tsconfig.web.json"]
+text_read_calls = ["readFileSync", "readFile", "Bun.file"]
+wide_readers = ["tests/tree-*.test.ts"]
+run_argv = ["bun", "test", "{files}"]
+timeout_s = 600
+rules = [
+  # Lockfiles and the runtime pin reach every test.
+  { when = ["bun.lock", ".bun-version", "bunfig.toml"], verdict = "gate" },
+  { when = [".github/workflows/**"], add = ["tests/tree-*.test.ts"] },
+]
+```
+
+Globs know `*`, `?` and `**`. Specifiers and paths built at run time cannot be followed: the result lists where they are, and the gate stays the guarantee. The import graph of the last run is kept under the state directory, outside the checkout, so that a deleted or renamed file still selects the tests that reached it.
+
 ## Development
 
 The Rust toolchain is pinned in `rust-toolchain.toml` (1.100.1, with clippy and rustfmt); rustup installs it on the first `cargo` call.

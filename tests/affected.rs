@@ -650,3 +650,137 @@ fn on_a_thousand_files_a_deletion_still_reaches_its_tests() {
     assert_eq!(warm.tests(), first.tests());
     assert_eq!(shop.cold(&[last]).scope(), "gate");
 }
+
+/// The fixture with `run_argv` set to the scripted runner and `lines` added to one test.
+fn runnable(name: &str, extra: &str, lines: &str) -> Shop {
+    let shop = Shop::new(name);
+    let probe = common::probe_exe();
+    shop.write(
+        "dokimasia.toml",
+        &format!(
+            "{CONFIG}run_argv = ['{}', 'bun-like', '{{files}}']\n{extra}",
+            probe.display()
+        ),
+    );
+    shop.write(
+        "tests/unit.test.ts",
+        &format!("{lines}import {{ serve }} from '../src/server'\nserve()\n"),
+    );
+    shop
+}
+
+#[test]
+fn run_launches_the_selected_files_from_the_root_under_a_disposable_temp() {
+    let shop = runnable("affected-run-green", "", "// pass\n// temp\n");
+    let json = shop.repo.parent().unwrap().join("run.json");
+    let cwd = shop.repo.join("src");
+    let ran = shop.run_in(&cwd, &shop.home, &json, &["util.ts", "--run"]);
+    assert_eq!(ran.code, 0, "{}", ran.envelope);
+    let run = &ran.envelope["result"]["run"];
+    assert_eq!(run["pass"], 1, "{run}");
+    assert_eq!(run["fail"], 0, "{run}");
+    let argv = run["argv"].as_array().unwrap();
+    assert_eq!(argv.last().unwrap(), "./tests/unit.test.ts");
+    assert_eq!(argv.len(), 3);
+    let work = ran.envelope["cleanup"]["work_dir"].as_str().unwrap();
+    assert_eq!(ran.envelope["cleanup"]["status"], "left");
+    assert!(Path::new(work).join("tmp").join("seen").is_file(), "{work}");
+    assert!(
+        ran.stdout[1].contains("run: 1 files, 1 pass 0 fail, exit 0"),
+        "{:?}",
+        ran.stdout
+    );
+    let run_id = ran.envelope["run_id"].as_str().unwrap();
+    assert!(
+        shop.home
+            .join("runs")
+            .join(format!("{run_id}.done"))
+            .is_file()
+    );
+}
+
+#[test]
+fn a_red_run_names_its_failures() {
+    let shop = runnable(
+        "affected-run-red",
+        "",
+        "// pass\n// fail serves the limit\n",
+    );
+    let ran = shop.run(&["src/util.ts", "--run"]);
+    assert_eq!(ran.code, 1, "{}", ran.envelope);
+    assert_eq!(ran.envelope["verdict"], "red");
+    assert_eq!(
+        ran.envelope["result"]["run"]["failures"],
+        serde_json::json!([{
+            "file": "tests/unit.test.ts",
+            "name": "serves the limit",
+            "error_lines": ["error: serves the limit broke"],
+        }])
+    );
+    assert!(
+        ran.stdout
+            .iter()
+            .any(|l| l == " fail: tests/unit.test.ts > serves the limit"),
+        "{:?}",
+        ran.stdout
+    );
+}
+
+#[test]
+fn a_run_past_its_time_is_red_and_says_so() {
+    let shop = runnable("affected-run-timeout", "timeout_s = 1\n", "// hang\n");
+    let started = std::time::Instant::now();
+    let ran = shop.run(&["src/util.ts", "--run"]);
+    assert!(started.elapsed().as_secs() < 30);
+    assert_eq!(ran.code, 1, "{}", ran.envelope);
+    let run = &ran.envelope["result"]["run"];
+    assert_eq!(run["reason"], "timeout after 1 s", "{run}");
+    assert!(run["exit"].is_null());
+}
+
+#[test]
+fn run_launches_nothing_on_a_gate_or_on_an_empty_selection() {
+    let shop = runnable("affected-run-nothing", "", "// fail never\n");
+    let gated = shop.run(&["bun.lock", "--run"]);
+    assert_eq!(gated.code, 5, "{}", gated.envelope);
+    assert_eq!(gated.envelope["verdict"], "pending");
+    assert!(gated.envelope["result"]["run"].is_null());
+    assert_eq!(gated.envelope["cleanup"]["status"], "none");
+    let empty = shop.run(&["src/orphan.ts", "--run"]);
+    assert_eq!(empty.code, 0, "{}", empty.envelope);
+    assert!(empty.envelope["result"]["run"].is_null());
+    assert!(
+        empty.stdout.iter().any(|l| l.contains("nothing run")),
+        "{:?}",
+        empty.stdout
+    );
+    assert!(!shop.home.join("work").exists());
+}
+
+#[test]
+fn run_needs_an_argv_that_takes_the_files() {
+    let shop = Shop::new("affected-run-usage");
+    assert_eq!(shop.run(&["src/util.ts", "--run"]).code, 2);
+    shop.write(
+        "dokimasia.toml",
+        &format!("{CONFIG}run_argv = ['bun', 'test']\n"),
+    );
+    assert_eq!(shop.run(&["src/util.ts", "--run"]).code, 2);
+    shop.write(
+        "dokimasia.toml",
+        &format!("{CONFIG}run_argv = ['no-such-runner-here', '{{files}}']\n"),
+    );
+    let ran = shop.run(&["src/util.ts", "--run"]);
+    assert_eq!(ran.code, 3, "{}", ran.envelope);
+    assert!(ran.envelope["result"]["run"]["reason"].is_string());
+}
+
+#[test]
+fn the_configuration_shown_in_the_readme_is_accepted() {
+    let readme = include_str!("../README.md").replace('\r', "");
+    let at = readme.find("[affected]\n").unwrap();
+    let block = &readme[at..at + readme[at..].find("```").unwrap()];
+    let config = dokimasia::config::parse(format!("schema = 1\n{block}").as_bytes()).unwrap();
+    let rules = config.affected.unwrap().rules;
+    assert!(rules.iter().any(|r| r.when.iter().any(|w| w == "bun.lock")));
+}

@@ -19,6 +19,7 @@ pub mod mutate;
 pub mod runner;
 pub mod schema;
 pub mod select;
+pub mod selected_run;
 pub mod state;
 pub mod temp;
 pub mod tsconfig;

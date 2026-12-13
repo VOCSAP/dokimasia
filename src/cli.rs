@@ -10,7 +10,9 @@ use crate::config::{self, Config};
 use crate::contract::{self, Cleanup, Envelope, ExitCode, Failure, Project, TOOL_VERSION, Verdict};
 use crate::git_source::Source;
 use crate::runner::Cancel;
-use crate::{affected, battery, ci, doctor, gate, lot, mutate, schema, state, user_config};
+use crate::{
+    affected, battery, ci, doctor, gate, lot, mutate, schema, selected_run, state, user_config,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "dokimasia", version, about, disable_help_subcommand = true)]
@@ -139,6 +141,9 @@ pub struct AffectedArgs {
     /// Include the tests that enumerate the tree.
     #[arg(long)]
     pub wide: bool,
+    /// Run the selected tests with `[affected].run_argv`.
+    #[arg(long)]
+    pub run: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -181,7 +186,7 @@ Usage
   dokimasia gate status <run_id>                      state or final summary of a run
   dokimasia mutate (--mutants <f.json> | --mutant '<file>:<anchor>=><new>') --test <./t>...
                    [--sep <s>] [--wait <s>] [--base <sha>] [--manifest <lot> | --files <f>...]
-  dokimasia affected <file>... [--from-lot <lot>] [--symbol <s>]... [--wide]  tests to run
+  dokimasia affected <file>... [--from-lot <lot>] [--symbol <s>]... [--wide] [--run]
   dokimasia doctor                                    toolchain, CLI version, gh
   dokimasia ci status [--sha <rev>] [--wait [--timeout <min>]]  CI runs of HEAD via gh
   dokimasia schema <target>                           JSON Schema (config, lot, lot-check, gate, ...)
@@ -194,7 +199,7 @@ Exit codes
   2  usage or invalid config; unknown lot
   3  environment: toolchain, requires/pin, gh
   4  integrity: lot drift, non-conforming restore
-  5  busy: lock held, CI still running
+  5  busy: lock held, CI still running; affected --run on a gate verdict
   6  nothing to read: no CI run
   130 interrupted, children killed by PID
 
@@ -218,6 +223,8 @@ struct Outcome<R> {
     result: R,
     code: ExitCode,
     warnings: Vec<String>,
+    cleanup: Cleanup,
+    reason: Option<String>,
 }
 
 struct Opened {
@@ -325,6 +332,8 @@ fn execute(
                 result: report,
                 code,
                 warnings: vec![],
+                cleanup: Cleanup::none(),
+                reason: None,
             };
             finish(
                 cli.json.as_deref(),
@@ -377,35 +386,56 @@ fn execute(
                 from_lot: args.from_lot,
                 symbols: args.symbol,
                 wide: args.wide,
+                run: args.run,
             };
             let opened = open_project(&cwd, project)?;
-            let report = affected::run(
-                &affected::Target {
-                    root: &opened.root,
-                    config: &opened.config,
-                    project: &opened.project,
-                },
-                &cwd,
-                &request,
-            )?;
+            let target = affected::Target {
+                root: &opened.root,
+                config: &opened.config,
+                project: &opened.project,
+            };
+            let mut report = affected::run(&target, &cwd, &request)?;
             if cancel.is_cancelled() {
                 return Err(Failure::new(ExitCode::Interrupted, "interrupted"));
             }
             let files = state::RunFiles::new(&state::runs_dir(&state::home()?), run_id);
-            finish(
+            let ran = request
+                .run
+                .then(|| {
+                    selected_run::run(&target, &report.result, &files, run_id, started.0, cancel)
+                })
+                .transpose()?;
+            let (code, reason, cleanup) = match ran {
+                Some(ran) => {
+                    report.result.run = ran.report;
+                    // Under the first line, so the cap never hides what the tests said.
+                    report.lines.splice(1..1, ran.lines);
+                    (ran.code, ran.reason, ran.cleanup)
+                }
+                None => (ExitCode::Green, None, Cleanup::none()),
+            };
+            let code = finish(
                 cli.json.as_deref(),
                 affected::KIND,
                 run_id.to_string(),
-                Some(opened.project),
+                Some(opened.project.clone()),
                 started,
                 Outcome {
                     lines: report.lines,
                     result: report.result,
-                    code: ExitCode::Green,
+                    code,
                     warnings: report.warnings,
+                    cleanup,
+                    reason,
                 },
                 Some(&files),
-            )
+            )?;
+            if request.run {
+                state::mark_done(&files).map_err(|e| {
+                    Failure::new(ExitCode::Environment, format!("cannot write .done: {e}"))
+                })?;
+            }
+            Ok(code)
         }
         Command::Ci(CiCommand::Status { sha, wait, timeout }) => {
             let opened = open_project(&cwd, project)?;
@@ -463,6 +493,8 @@ fn execute(
                         result: manifest,
                         code: ExitCode::Green,
                         warnings: vec![],
+                        cleanup: Cleanup::none(),
+                        reason: None,
                     };
                     finish(
                         cli.json.as_deref(),
@@ -482,6 +514,8 @@ fn execute(
                         code: result.exit_code(),
                         result,
                         warnings: vec![],
+                        cleanup: Cleanup::none(),
+                        reason: None,
                     };
                     finish(
                         cli.json.as_deref(),
@@ -627,6 +661,8 @@ fn ci_status(
         lines: ci::summary(&report),
         code: report.code,
         warnings: report.warnings,
+        cleanup: Cleanup::none(),
+        reason: None,
         result: report.result,
     })
 }
@@ -689,10 +725,11 @@ fn finish<R: Serialize>(
         project,
         started,
         outcome.code,
-        None,
+        outcome.reason,
         outcome.result,
     );
     envelope.warnings = outcome.warnings;
+    envelope.cleanup = outcome.cleanup;
     let write_json = || match json {
         Some(path) => contract::write_json_atomic(path, &envelope)
             .map_err(|e| Failure::new(ExitCode::Environment, format!("{}: {e}", path.display()))),

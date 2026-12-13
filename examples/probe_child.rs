@@ -229,6 +229,36 @@ fn fake_test(files: &[String]) {
     std::process::exit(i32::from(fail > 0));
 }
 
+/// A stand-in for `bun test`: `// pass`, `// fail <name>`, `// temp` and `// hang` lines of the
+/// given files are what their tests do.
+fn bun_like(files: &[String]) {
+    let (mut pass, mut fail) = (0u32, 0u32);
+    for file in files {
+        eprintln!("\n{}:", file.trim_start_matches("./"));
+        for line in fs::read_to_string(file).expect("test file").lines() {
+            let Some(line) = line.strip_prefix("// ") else {
+                continue;
+            };
+            match line.split_once(' ').unwrap_or((line, "")) {
+                ("pass", _) => pass += 1,
+                ("fail", name) => {
+                    fail += 1;
+                    eprintln!("error: {name} broke\n(fail) {name} [1.00ms]");
+                }
+                ("temp", _) => fs::write(env::temp_dir().join("seen"), "x").expect("temp"),
+                ("hang", _) => sleep(Duration::from_secs(60)),
+                _ => {}
+            }
+        }
+    }
+    let ran = pass + fail;
+    eprintln!(
+        "\n {pass} pass\n {fail} fail\nRan {ran} tests across {} files. [1.0s]",
+        files.len()
+    );
+    std::process::exit(i32::from(fail > 0));
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let exe = env::current_exe().expect("exe");
@@ -238,6 +268,7 @@ fn main() {
     let rest = &args[1..];
     match args[0].as_str() {
         "fake-test" => fake_test(rest),
+        "bun-like" => bun_like(rest),
         "argv-echo" => {
             for arg in rest {
                 let hex: String = arg.bytes().map(|b| format!("{b:02x}")).collect();

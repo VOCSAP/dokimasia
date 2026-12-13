@@ -152,7 +152,7 @@ static FAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(\d+) fail$").u
 static RAN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^Ran \d+ tests? across (\d+) files?\.").unwrap());
 
-/// The only reader of a runner's format. The last matching lines win, so a test that prints
+/// The only reader of the counts of a runner. The last matching lines win, so a test that prints
 /// look-alikes does not stand in for the runner.
 pub fn parse_summary(output: &str) -> Option<Summary> {
     let lines: Vec<String> = output.lines().map(uncoloured).collect();
@@ -167,6 +167,54 @@ pub fn parse_summary(output: &str) -> Option<Summary> {
         fail: last(&FAIL)?,
         files: last(&RAN)?,
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct FailedTest {
+    /// The test file of the block the failure was printed in.
+    pub file: Option<String>,
+    pub name: String,
+    /// At most 5, from the first `error:` line.
+    pub error_lines: Vec<String>,
+}
+
+static FILE_HEADER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(\S.*\.[cm]?[jt]sx?):$").unwrap());
+static FAILED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\(fail\) (.*?)(?: \[[0-9.]+m?s\])?$").unwrap());
+static RECAP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d+ tests? failed:$").unwrap());
+
+/// The failures a `bun test` run names, each with the error printed above it.
+pub fn parse_failures(output: &str) -> Vec<FailedTest> {
+    let mut failures = Vec::new();
+    let mut file = None;
+    let mut error_lines: Vec<String> = Vec::new();
+    for line in output.lines().map(uncoloured) {
+        let line = line.trim_end();
+        // What follows repeats the failures already read.
+        if RECAP.is_match(line) {
+            break;
+        }
+        if let Some(header) = FILE_HEADER.captures(line) {
+            let path = header[1].replace('\\', "/");
+            file = Some(path.trim_start_matches("./").to_string());
+            error_lines.clear();
+        } else if let Some(failed) = FAILED.captures(line) {
+            failures.push(FailedTest {
+                file: file.clone(),
+                name: clone::probe_line(&failed[1]),
+                error_lines: std::mem::take(&mut error_lines),
+            });
+        } else if line.starts_with("(pass)") || line.starts_with("(skip)") {
+            error_lines.clear();
+        } else if (line.starts_with("error:") || !error_lines.is_empty())
+            && !line.trim().is_empty()
+            && error_lines.len() < 5
+        {
+            error_lines.push(clone::probe_line(line));
+        }
+    }
+    failures
 }
 
 /// `line` without ANSI colour sequences.
@@ -449,6 +497,42 @@ mod tests {
             assert_eq!(refused.code, ExitCode::Environment);
             assert!(refused.reason.contains(why), "{refused}");
         }
+    }
+
+    #[test]
+    fn failures_carry_their_file_and_the_error_above_them() {
+        let output = "tests/a.test.ts:\n\
+                      (pass) adds [0.1ms]\n\
+                      error: expect(received).toBe(expected)\n\
+                      \n\
+                      Expected: 2\n\
+                      (fail) math > subtracts [1.20ms]\n\
+                      \n\
+                      .\\tests\\b.test.ts:\n\
+                      (fail) loads\n\
+                      \n\
+                      2 tests failed:\n\
+                      (fail) math > subtracts [1.20ms]\n\
+                      (fail) loads\n";
+        let failures = parse_failures(output);
+        assert_eq!(
+            failures,
+            [
+                FailedTest {
+                    file: Some("tests/a.test.ts".to_string()),
+                    name: "math > subtracts".to_string(),
+                    error_lines: vec![
+                        "error: expect(received).toBe(expected)".to_string(),
+                        "Expected: 2".to_string(),
+                    ],
+                },
+                FailedTest {
+                    file: Some("tests/b.test.ts".to_string()),
+                    name: "loads".to_string(),
+                    error_lines: vec![],
+                },
+            ]
+        );
     }
 
     #[test]
