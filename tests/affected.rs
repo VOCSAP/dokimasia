@@ -784,3 +784,34 @@ fn the_configuration_shown_in_the_readme_is_accepted() {
     let rules = config.affected.unwrap().rules;
     assert!(rules.iter().any(|r| r.when.iter().any(|w| w == "bun.lock")));
 }
+
+#[test]
+fn a_root_test_using_the_alias_of_a_sub_folder_is_targeted() {
+    let config = format!("{CONFIG}tsconfig = [\"app/tsconfig.web.json\"]\n");
+    let shop = Shop::with(
+        "affected-borrowed",
+        &[
+            ("dokimasia.toml", config.as_str()),
+            (
+                "app/tsconfig.web.json",
+                r#"{ "compilerOptions": { "paths": { "@app/*": ["./src/*"] } } }"#,
+            ),
+            ("app/src/list.ts", "export const list = []\n"),
+            (
+                "tests/list.test.ts",
+                "mock.module('@app/list', () => ({}))\n",
+            ),
+        ],
+    );
+    let ran = shop.run(&["app/src/list.ts"]);
+    assert_eq!(ran.scope(), "targeted", "{}", ran.reasons());
+    assert_eq!(ran.tests(), pairs(&[("tests/list.test.ts", "import")]));
+    let done = &ran.envelope["result"]["completeness"];
+    assert_eq!(done["alias_fallbacks"], 1, "{done}");
+    assert!(
+        done["non_guarantees"]
+            .to_string()
+            .contains("another folder"),
+        "{done}"
+    );
+}

@@ -76,6 +76,8 @@ pub struct Completeness {
     pub fallback_reasons: Vec<String>,
     pub unresolved_dynamic_imports: Vec<Location>,
     pub computed_read_paths: Vec<Location>,
+    /// Aliases that only the `tsconfig` of another folder resolves.
+    pub alias_fallbacks: usize,
     pub wide_readers: Vec<String>,
     pub guarantees: Vec<String>,
     pub non_guarantees: Vec<String>,
@@ -245,6 +247,7 @@ pub fn run(target: &Target, cwd: &Path, request: &Request) -> Result<Report, Fai
         parse_errors,
         computed_imports,
         computed_reads,
+        alias_fallbacks,
         wide_readers,
         rule_hits,
     } = select::select(&select::Inputs {
@@ -301,13 +304,14 @@ pub fn run(target: &Target, cwd: &Path, request: &Request) -> Result<Report, Fai
             fallback_reasons: reasons,
             unresolved_dynamic_imports: computed_imports,
             computed_read_paths: computed_reads,
+            alias_fallbacks,
             wide_readers,
             guarantees: vec![
                 "every test reaching a changed file through literal specifiers that resolve \
                  is listed"
                     .to_string(),
             ],
-            non_guarantees: non_guarantees(affected),
+            non_guarantees: non_guarantees(affected, alias_fallbacks),
         },
         run: None,
     };
@@ -363,12 +367,19 @@ fn configuration(root: &Path, affected: &Affected, graph: &Graph) -> String {
     config::md5_hex(seed.as_bytes())
 }
 
-fn non_guarantees(affected: &Affected) -> Vec<String> {
+fn non_guarantees(affected: &Affected, alias_fallbacks: usize) -> Vec<String> {
     let mut limits = vec![
         "a file reached only through a computed specifier or a computed path".to_string(),
         "child processes, global state and dynamic registries".to_string(),
         "a path read as text that is not written as literals".to_string(),
     ];
+    if alias_fallbacks > 0 {
+        limits.push(
+            "an alias resolved by the tsconfig of another folder may name another file at run \
+             time"
+                .to_string(),
+        );
+    }
     if affected.text_read_calls.is_empty() {
         limits.push("no text read at all: affected.text_read_calls is empty".to_string());
     }

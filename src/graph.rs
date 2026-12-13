@@ -31,6 +31,8 @@ pub struct Node {
     pub imports: BTreeSet<String>,
     /// Lines of the specifiers built at run time, which make no edge.
     pub computed: Vec<u32>,
+    /// Specifiers that only the `tsconfig` of another folder resolves.
+    pub borrowed: usize,
     pub parse_error: Option<String>,
     /// Specifiers naming project code that no configuration resolves.
     pub unresolved: Vec<String>,
@@ -200,16 +202,18 @@ impl Reader<'_> {
                 .collect();
         }
         for (spec, at) in found.specifiers {
-            let Some(targets) = self.resolvers.targets(file, &path, &spec) else {
+            let Some((targets, borrowed)) = self.resolvers.targets(file, &path, &spec) else {
                 if is_internal(&spec, &self.aliases, &self.packages) {
                     node.unresolved
                         .push(format!("line {}: cannot resolve {spec:?}", line(at)));
                 }
                 continue;
             };
-            let inside = targets
+            let inside: Vec<String> = targets
                 .iter()
-                .filter_map(|target| project_relative(&self.canonical, target));
+                .filter_map(|target| project_relative(&self.canonical, target))
+                .collect();
+            node.borrowed += usize::from(borrowed && !inside.is_empty());
             node.imports.extend(inside);
         }
         Some(node)
@@ -293,28 +297,39 @@ impl Resolvers {
         Resolvers { auto, declared }
     }
 
-    /// Every file `spec` may stand for; `None` when no configuration resolves it. A builtin
-    /// resolves to no file.
-    fn targets(&self, file: &str, path: &Path, spec: &str) -> Option<Vec<PathBuf>> {
-        let declared = self
-            .declared
-            .iter()
-            .filter(|(folder, _)| file.starts_with(folder.as_str()))
-            .map(|(_, resolver)| resolver);
-        let mut found: Option<Vec<PathBuf>> = None;
-        for resolver in std::iter::once(&self.auto).chain(declared) {
-            match resolver.resolve_file(path, spec) {
-                Ok(resolution) => found
-                    .get_or_insert_default()
-                    .push(resolution.path().to_path_buf()),
-                Err(ResolveError::Builtin { .. }) => {
-                    found.get_or_insert_default();
-                }
-                Err(_) => {}
-            }
+    /// Every file `spec` may stand for, and whether only the `tsconfig` of another folder gave
+    /// it; `None` when no configuration resolves it. A builtin resolves to no file.
+    fn targets(&self, file: &str, path: &Path, spec: &str) -> Option<(Vec<PathBuf>, bool)> {
+        let under = |(folder, _): &&(String, Resolver)| file.starts_with(folder.as_str());
+        let own = self.declared.iter().filter(under).map(|(_, r)| r);
+        if let Some(found) = union(std::iter::once(&self.auto).chain(own), path, spec) {
+            return Some((found, false));
         }
-        found
+        // A test imports or mocks an alias that only the code it drives declares.
+        let others = self.declared.iter().filter(|d| !under(d)).map(|(_, r)| r);
+        union(others, path, spec).map(|found| (found, true))
     }
+}
+
+/// What all of `resolvers` give, not the first success: one alias may name several files.
+fn union<'a>(
+    resolvers: impl Iterator<Item = &'a Resolver>,
+    path: &Path,
+    spec: &str,
+) -> Option<Vec<PathBuf>> {
+    let mut found: Option<Vec<PathBuf>> = None;
+    for resolver in resolvers {
+        match resolver.resolve_file(path, spec) {
+            Ok(resolution) => found
+                .get_or_insert_default()
+                .push(resolution.path().to_path_buf()),
+            Err(ResolveError::Builtin { .. }) => {
+                found.get_or_insert_default();
+            }
+            Err(_) => {}
+        }
+    }
+    found
 }
 
 fn options(tsconfig: TsconfigDiscovery) -> ResolveOptions {

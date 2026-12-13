@@ -35,6 +35,8 @@ pub struct Selection {
     pub parse_errors: Vec<String>,
     pub computed_imports: Vec<Location>,
     pub computed_reads: Vec<Location>,
+    /// Specifiers resolved by the `tsconfig` of another folder, among the files tests reach.
+    pub alias_fallbacks: usize,
     pub wide_readers: Vec<String>,
     /// `(changed file, added globs, tests added)`.
     pub rule_hits: Vec<(String, String, usize)>,
@@ -90,6 +92,7 @@ pub fn select(inputs: &Inputs) -> Result<Selection, Failure> {
         for unresolved in &node.unresolved {
             selection.gate.push(format!("{file}: {unresolved}"));
         }
+        selection.alias_fallbacks += node.borrowed;
         selection
             .computed_imports
             .extend(node.computed.iter().map(|line| Location {

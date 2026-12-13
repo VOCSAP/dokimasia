@@ -317,3 +317,25 @@ fn a_declared_tsconfig_that_is_not_there_is_broken() {
     let graph = project.graph(&[], &["tsconfig.web.json"]);
     assert_eq!(graph.broken.len(), 1, "{:?}", graph.broken);
 }
+
+#[test]
+fn an_alias_of_another_folder_reaches_every_file_it_may_name() {
+    let paths = |dir: &str| {
+        format!("{{ \"compilerOptions\": {{ \"paths\": {{ \"@x/*\": [\"./{dir}/*\"] }} }} }}\n")
+    };
+    let (app, tools) = (paths("src"), paths("lib"));
+    let project = Project::new(
+        "graph-borrowed",
+        &[
+            ("app/tsconfig.web.json", &app),
+            ("tools/tsconfig.web.json", &tools),
+            ("tests/a.test.ts", "mock.module('@x/one', () => ({}))\n"),
+            ("app/src/one.ts", "export const a = 1\n"),
+            ("tools/lib/one.ts", "export const t = 1\n"),
+        ],
+    );
+    let graph = project.graph(&[], &["app/tsconfig.web.json", "tools/tsconfig.web.json"]);
+    let test = node(&graph, "tests/a.test.ts");
+    assert_eq!(test.imports, set(&["app/src/one.ts", "tools/lib/one.ts"]));
+    assert!(test.unresolved.is_empty(), "{:?}", test.unresolved);
+}
