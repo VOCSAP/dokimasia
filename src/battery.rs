@@ -274,8 +274,12 @@ pub fn judge(run: &Execution, weak: &[Regex]) -> Judged {
             "output past the capture limit".to_string(),
         );
     }
+    // In the order of the patterns, so that a specific one names the line over a catch-all.
     let weak_line = (code != 0)
-        .then(|| first_line_where(&run.output, |line| weak.iter().any(|w| w.is_match(line))))
+        .then(|| {
+            weak.iter()
+                .find_map(|w| first_line_where(&run.output, |line| w.is_match(line)))
+        })
         .flatten();
     let ran = judged.pass + judged.fail > 0;
     if let Some(line) = weak_line {
@@ -394,6 +398,12 @@ mod tests {
             let without_summary = judge(&run(1, line), &weak());
             assert_eq!(without_summary.status, Status::KilledWeak, "{line}");
         }
+        let specific_first = [weak(), vec![Regex::new("Unhandled error").unwrap()]].concat();
+        let both = "# Unhandled error between tests\nerror: Cannot find module './x'\n";
+        assert_eq!(
+            judge(&run(1, both), &specific_first).decisive_line,
+            "error: Cannot find module './x'"
+        );
         let green = judge(
             &run(0, &format!("SyntaxError is handled\n{GREEN}")),
             &weak(),

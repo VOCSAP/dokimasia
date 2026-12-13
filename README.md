@@ -23,10 +23,10 @@ install = [{ name = "dependencies", argv = ["bun", "install", "--backend=copyfil
 test_argv = ["bun", "test"]
 test_arg_pattern = "^\\./tests/[^/]+\\.test\\.ts$"
 timeout_s = 300
-weak_kill_patterns = ["Cannot find module", "Export named .* not found", "SyntaxError"]
+weak_kill_patterns = ["Cannot find module", "Export named .* not found", "SyntaxError", "Unhandled error between tests"]
 ```
 
-Test results are read from the `bun test` summary; no other runner is supported.
+Test results are read from the `bun test` summary; no other runner is supported. `bun` reports a parse error as `error: Unexpected ...` rather than `SyntaxError`: the last pattern catches every source that fails to load.
 
 The mirror is a clone kept between batteries. Its `reuse_dirs` are reused only while their content is unchanged; anything else a test run leaves behind is moved out before the next one. A mirror left by an interrupted or failed battery is handed to the scratch provider and built again. Without a provider it stays on disk and is reported.
 
