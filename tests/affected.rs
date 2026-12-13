@@ -1001,6 +1001,7 @@ fn an_import_that_lands_outside_the_checkout_asks_for_the_gate() {
     let package = top.join("node_modules").join("pkg");
     fs::create_dir_all(&package).unwrap();
     fs::write(package.join("index.js"), "module.exports = 1\n").unwrap();
+    fs::write(package.join("package.json"), "{ \"main\": \"index.js\" }").unwrap();
 
     let ran = shop.run(&["src/core.ts"]);
     assert_eq!(ran.scope(), "gate", "{}", ran.envelope);
@@ -1119,6 +1120,61 @@ fn a_workflow_glob_rule_adds_its_tests_for_a_changed_workflow() {
     let ran = shop.run(&[".github/workflows/build.yml"]);
     assert_eq!(ran.scope(), "targeted", "{}", ran.reasons());
     assert_eq!(ran.tests(), pairs(&[("tests/ci-glob.test.ts", "rule")]));
+}
+
+#[test]
+fn a_manifest_the_resolver_reads_is_part_of_the_epoch_unless_installed() {
+    let shop = Shop::with(
+        "affected-manifest-read",
+        &[
+            ("dokimasia.toml", CONFIG),
+            (".gitignore", "generated/\nnode_modules/\n"),
+            ("generated/package.json", r#"{ "main": "./a.ts" }"#),
+            ("generated/a.ts", "export const a = 1\n"),
+            ("node_modules/pkg/package.json", r#"{ "main": "index.js" }"#),
+            ("node_modules/pkg/index.js", "module.exports = 1\n"),
+            ("src/core.ts", "export const core = 1\n"),
+            ("tests/a.test.ts", "import '../generated'\nimport 'pkg'\n"),
+        ],
+    );
+    let epoch = |ran: &Ran| ran.envelope["result"]["completeness"]["cache_epoch"].clone();
+    let first = shop.run(&["src/core.ts"]);
+    assert_eq!(first.scope(), "targeted", "{}", first.reasons());
+    shop.write(
+        "node_modules/pkg/package.json",
+        r#"{ "main": "index.js", "version": "2.0.0" }"#,
+    );
+    assert_eq!(epoch(&first), epoch(&shop.run(&["src/core.ts"])));
+    shop.write(
+        "generated/package.json",
+        r#"{ "main": "./a.ts", "private": true }"#,
+    );
+    assert_ne!(epoch(&first), epoch(&shop.run(&["src/core.ts"])));
+}
+
+#[test]
+fn a_manifest_above_the_checkout_that_the_resolver_would_read_asks_for_the_gate() {
+    let shop = Shop::with(
+        "affected-manifest-above",
+        &[
+            ("dokimasia.toml", CONFIG),
+            ("src/core.ts", "export const core = 1\n"),
+            ("tests/a.test.ts", "import '../src/core'\n"),
+        ],
+    );
+    fs::write(
+        shop.repo.parent().unwrap().join("package.json"),
+        r#"{ "name": "above" }"#,
+    )
+    .unwrap();
+    let ran = shop.run(&["src/core.ts"]);
+    assert_eq!(ran.scope(), "gate", "{}", ran.envelope);
+    assert!(
+        ran.reasons()
+            .contains("package.json: leads outside the checkout"),
+        "{}",
+        ran.reasons()
+    );
 }
 
 #[test]

@@ -336,9 +336,12 @@ fn under(base: &Path, path: &Path) -> String {
 
 /// Code that no run can follow: really outside `trusted`, and no installed package.
 fn is_foreign(trusted: &Path, target: &Path) -> bool {
-    fs::canonicalize(target).is_ok_and(|real| {
-        !real.starts_with(trusted) && !real.components().any(|c| c.as_os_str() == "node_modules")
-    })
+    fs::canonicalize(target).is_ok_and(|real| !real.starts_with(trusted) && !installed(&real))
+}
+
+/// Whether `path` lies in an installed package.
+pub(crate) fn installed(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str() == "node_modules")
 }
 
 pub(crate) fn left_the_checkout(why: &str) -> bool {

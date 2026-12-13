@@ -13,14 +13,15 @@ use serde_json::Value;
 
 use crate::{config, graph};
 
-/// By real path, the md5 of each `tsconfig` the resolver read; `None` when it was refused.
+/// By real path, the md5 of each file the resolver read; `None` when it was refused.
 pub type Reads = Arc<Mutex<BTreeMap<PathBuf, Option<String>>>>;
 
-/// The file system of the resolver, which finds `tsconfig` files by itself: gitignored ones,
-/// those above the checkout, and whatever they extend or reference. It reads them, and nothing
-/// else, through `read_to_string`, so each one is confined and recorded there.
+/// The file system of the resolver, which finds manifests and `tsconfig` files by itself:
+/// gitignored ones, those above the checkout, and whatever they extend or reference. Each read
+/// is confined and recorded, except that of an installed manifest: they number in thousands, and
+/// installs are for the lockfile rules.
 pub struct Watched {
-    /// Canonical; no `tsconfig` really lying outside of it is read.
+    /// Canonical; nothing really lying outside of it is read but an installed manifest.
     pub trusted: PathBuf,
     pub reads: Reads,
 }
@@ -31,17 +32,24 @@ impl FileSystem for Watched {
     }
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        FileSystemOs.read(path)
+        let real = fs::canonicalize(path)?;
+        let inside = real.strip_prefix(&self.trusted).ok();
+        let package = real.file_name().is_some_and(|name| name == "package.json")
+            && graph::installed(inside.unwrap_or(&real));
+        if inside.is_none() && !package {
+            self.record(real, None);
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let bytes = fs::read(&real)?;
+        if !package {
+            self.record(real, Some(config::md5_hex(&bytes)));
+        }
+        Ok(bytes)
     }
 
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
-        let real = fs::canonicalize(path)?;
-        let inside = real.starts_with(&self.trusted);
-        let text = inside.then(|| fs::read_to_string(&real)).transpose()?;
-        let digest = text.as_ref().map(|t| config::md5_hex(t.as_bytes()));
-        let mut reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
-        reads.insert(real, digest);
-        text.ok_or_else(|| io::ErrorKind::PermissionDenied.into())
+        String::from_utf8(self.read(path)?)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
     fn metadata(&self, path: &Path) -> io::Result<FileMetadata> {
@@ -58,6 +66,13 @@ impl FileSystem for Watched {
 
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
         FileSystem::canonicalize(&FileSystemOs, path)
+    }
+}
+
+impl Watched {
+    fn record(&self, path: PathBuf, digest: Option<String>) {
+        let mut reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
+        reads.insert(path, digest);
     }
 }
 
