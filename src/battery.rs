@@ -284,7 +284,7 @@ pub fn judge(run: &Execution, weak: &[Regex]) -> Judged {
                 .find_map(|w| first_line_where(&run.output, |line| w.is_match(line)))
         })
         .flatten();
-    let ran = judged.pass + judged.fail > 0;
+    let ran = judged.pass != 0 || judged.fail != 0;
     if let Some(line) = weak_line {
         judged.status = Status::KilledWeak;
         judged.decisive_line = line;
@@ -326,7 +326,7 @@ pub fn judge_baseline(run: &Execution) -> Result<Summary, Failure> {
             last_line(&run.output)
         )));
     };
-    if summary.pass + summary.fail == 0 {
+    if summary.pass == 0 && summary.fail == 0 {
         return Err(red("0 tests ran".to_string()));
     }
     if run.outcome != (Outcome::Exited { code: 0 }) || summary.fail > 0 {
@@ -449,6 +449,14 @@ mod tests {
             assert_eq!(refused.code, ExitCode::Environment);
             assert!(refused.reason.contains(why), "{refused}");
         }
+    }
+
+    #[test]
+    fn counts_past_the_integer_range_are_still_judged() {
+        let huge = format!(" {} pass\n 1 fail\nRan 1 test across 1 file.\n", u32::MAX);
+        assert_eq!(judge(&run(1, &huge), &weak()).status, Status::Killed);
+        let refused = judge_baseline(&run(1, &huge)).unwrap_err();
+        assert_eq!(refused.code, ExitCode::Environment);
     }
 
     #[test]
