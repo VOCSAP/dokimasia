@@ -1,0 +1,455 @@
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::SystemTime;
+
+use common::{probe_exe, scratch};
+use dokimasia::config::{self, Config};
+use dokimasia::contract::{ExitCode, Failure};
+use dokimasia::git_source::Source;
+use dokimasia::lot;
+use dokimasia::mirror::{self, Mirror, Overlay, Report, Request, Status};
+use dokimasia::runner::{Cancel, EnvPolicy};
+use dokimasia::state::RunFiles;
+use dokimasia::temp::ScratchProvider;
+
+const PROJECT: &str = "project";
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "-c",
+            "user.name=probe",
+            "-c",
+            "user.email=probe@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.autocrlf=false",
+        ])
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+struct Bench {
+    top: PathBuf,
+    repo: PathBuf,
+    home: PathBuf,
+    config: Config,
+    provider: Option<ScratchProvider>,
+    runs: AtomicU32,
+}
+
+impl Bench {
+    /// A source repository whose mirror installs `deps/` and counts its installs.
+    fn new(name: &str) -> Bench {
+        let top = scratch(name);
+        let (repo, home) = (top.join("source"), top.join("home"));
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let config = config::parse(
+            format!(
+                "schema = 1\n[mirror]\nstamp_files = [\"deps.lock\"]\nreuse_dirs = [\"deps\"]\n\
+                 install = [{{ name = \"deps\", argv = ['{}', \"install\", \"deps\", '{}'] }}]\n",
+                probe_exe().display(),
+                top.join("installs").display(),
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        git(&repo, &["init", "-q"]);
+        for (path, text) in [
+            // Byte-exact checkouts, whatever the machine's `core.autocrlf`.
+            (".gitattributes", "* -text\n"),
+            ("a.txt", "alpha\n"),
+            ("src/b.txt", "beta\n"),
+            ("deps.lock", "one\n"),
+            (".gitignore", "deps/\n.env\n.cache/\n"),
+        ] {
+            fs::write(repo.join(path), text).unwrap();
+        }
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "base"]);
+        Bench {
+            top,
+            repo,
+            home,
+            config,
+            provider: None,
+            runs: AtomicU32::new(0),
+        }
+    }
+
+    fn head(&self) -> String {
+        git(&self.repo, &["rev-parse", "HEAD"])
+    }
+
+    fn commit(&self, path: &str, text: &str) -> String {
+        fs::write(self.repo.join(path), text).unwrap();
+        git(&self.repo, &["add", "-A"]);
+        git(&self.repo, &["commit", "-q", "-m", path]);
+        self.head()
+    }
+
+    fn installs(&self) -> usize {
+        fs::read_to_string(self.top.join("installs"))
+            .map(|log| log.lines().count())
+            .unwrap_or(0)
+    }
+
+    /// Prepares the mirror for `base` in a fresh run folder and hands it to `body`.
+    fn with<R>(
+        &self,
+        base: &str,
+        overlay: &Overlay,
+        body: impl FnOnce(&mut Mirror, &Path, &Report) -> R,
+    ) -> Result<R, Failure> {
+        let run = self.runs.fetch_add(1, Ordering::SeqCst);
+        let work = self.top.join(format!("work-{run}"));
+        fs::create_dir_all(&work).unwrap();
+        let source = Source::open(&self.repo).unwrap();
+        let source_top = source.root().canonicalize().unwrap();
+        let files = RunFiles::new(&self.home.join("runs"), &format!("run-{run}"));
+        fs::create_dir_all(self.home.join("runs")).unwrap();
+        let env = EnvPolicy {
+            inherit: true,
+            ..EnvPolicy::default()
+        };
+        let cancel = Cancel::new();
+        let request = Request {
+            home: &self.home,
+            project_id: PROJECT,
+            source: &source,
+            source_top: &source_top,
+            prefix: Path::new(""),
+            base,
+            overlay,
+            config: &self.config,
+            env: &env,
+            provider: self.provider.as_ref(),
+            work: &work,
+            files: &files,
+            cancel: &cancel,
+        };
+        let mut report = Report::default();
+        let mut mirror = mirror::prepare(request, &mut report)?;
+        Ok(body(&mut mirror, &work, &report))
+    }
+
+    /// One whole use of the mirror, ending clean.
+    fn cycle(&self, base: &str) -> (bool, PathBuf, Vec<String>) {
+        self.with(base, &Overlay::default(), |m, _, report| {
+            m.restore().unwrap();
+            m.mark(Status::Clean).unwrap();
+            (m.reused(), m.project(), report.warnings.clone())
+        })
+        .unwrap()
+    }
+}
+
+fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+#[test]
+fn a_clean_mirror_is_reused_without_installing_and_leaves_the_source_untouched() {
+    let bench = Bench::new("reuse");
+    let index = || fs::read(bench.repo.join(".git").join("index")).unwrap();
+    let first = bench.head();
+    let (reused, project, _) = bench.cycle(&first);
+    assert!(!reused);
+    assert_eq!(read(&project.join("deps").join("dep.txt")), "dependency\n");
+    assert_eq!(bench.installs(), 1);
+
+    let second = bench.commit("a.txt", "second\n");
+    fs::write(bench.repo.join("untracked.txt"), "mine\n").unwrap();
+    let status = git(&bench.repo, &["status", "--porcelain=v1"]);
+    let before = index();
+    let (reused, again, warnings) = bench.cycle(&second);
+    assert!(reused, "{warnings:?}");
+    assert_eq!(again, project);
+    assert_eq!(read(&project.join("a.txt")), "second\n");
+    assert_eq!(bench.installs(), 1);
+    assert_eq!(index(), before);
+    assert_eq!(git(&bench.repo, &["status", "--porcelain=v1"]), status);
+}
+
+#[test]
+fn a_changed_stamp_file_installs_again_in_a_new_mirror() {
+    let bench = Bench::new("stamp");
+    let (_, first, _) = bench.cycle(&bench.head());
+    let changed = bench.commit("deps.lock", "two\n");
+    let (reused, second, warnings) = bench.cycle(&changed);
+    assert!(!reused);
+    assert_ne!(second, first);
+    assert_eq!(bench.installs(), 2);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("install inputs changed")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn going_back_to_an_earlier_base_gives_the_same_tree() {
+    let bench = Bench::new("aba");
+    let a = bench.head();
+    let tree = |project: &Path| {
+        let mut manifest = dokimasia::attest::Manifest::new();
+        dokimasia::attest::add(
+            &mut manifest,
+            project,
+            ["a.txt", "src", "deps", "deps.lock", "new.txt"],
+            dokimasia::attest::Links::Anywhere,
+        )
+        .unwrap();
+        manifest
+    };
+    let (_, project, _) = bench.cycle(&a);
+    let first = tree(&project);
+    let b = bench.commit("new.txt", "added later\n");
+    bench.cycle(&b);
+    assert!(project.join("new.txt").is_file());
+    let (reused, _, _) = bench.cycle(&a);
+    assert!(reused);
+    assert_eq!(tree(&project), first);
+    assert_eq!(bench.installs(), 1);
+}
+
+#[test]
+fn restore_moves_every_leftover_aside_and_puts_tracked_files_back() {
+    let bench = Bench::new("purge");
+    let base = bench.head();
+    bench
+        .with(&base, &Overlay::default(), |m, work, _| {
+            let project = m.project();
+            fs::write(project.join(".env"), "LEFT=1\n").unwrap();
+            fs::create_dir_all(project.join(".cache").join("deep")).unwrap();
+            fs::write(project.join(".cache").join("deep").join("x"), "x").unwrap();
+            fs::create_dir_all(project.join("empty").join("nested")).unwrap();
+            fs::write(project.join("src").join("extra.txt"), "extra").unwrap();
+            fs::write(project.join("a.txt"), "changed\n").unwrap();
+            fs::remove_file(project.join("src").join("b.txt")).unwrap();
+
+            m.restore().unwrap();
+
+            for gone in [".env", ".cache", "empty", "src/extra.txt"] {
+                assert!(!project.join(gone).exists(), "{gone}");
+            }
+            assert_eq!(read(&project.join("a.txt")), "alpha\n");
+            assert_eq!(read(&project.join("src").join("b.txt")), "beta\n");
+            assert!(fs::read_dir(work.join("discard")).unwrap().count() >= 4);
+        })
+        .unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn a_leftover_junction_is_moved_aside_as_a_link_and_its_target_is_untouched() {
+    let bench = Bench::new("junction-leftover");
+    let outside = scratch("junction-leftover-target");
+    fs::write(outside.join("keep.txt"), "keep").unwrap();
+    bench
+        .with(&bench.head(), &Overlay::default(), |m, work, _| {
+            let link = m.project().join("escape");
+            junction(&link, &outside);
+            m.restore().unwrap();
+            assert!(!link.exists());
+            assert_eq!(read(&outside.join("keep.txt")), "keep");
+            for entry in fs::read_dir(work.join("discard")).unwrap() {
+                let path = entry.unwrap().path();
+                if path.to_string_lossy().ends_with("-escape") {
+                    fs::remove_dir(path).unwrap();
+                }
+            }
+        })
+        .unwrap();
+}
+
+#[cfg(windows)]
+fn junction(link: &Path, target: &Path) {
+    let made = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "mklink {}", link.display());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_reused_folder_linking_out_of_the_mirror_fails_the_attestation() {
+    let bench = Bench::new("junction-deps");
+    let outside = scratch("junction-deps-target");
+    bench
+        .with(&bench.head(), &Overlay::default(), |m, _, _| {
+            let link = m.project().join("deps").join("linked");
+            junction(&link, &outside);
+            let failure = m.restore().unwrap_err();
+            fs::remove_dir(&link).unwrap();
+            assert_eq!(failure.code, ExitCode::Integrity);
+            assert!(failure.reason.contains("leaves the mirror"), "{failure}");
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_modified_dependency_or_git_hook_fails_the_attestation() {
+    for (name, path) in [
+        ("dep", vec!["deps", "dep.txt"]),
+        ("hook", vec![".git", "hooks", "post-checkout"]),
+    ] {
+        let bench = Bench::new(&format!("attest-{name}"));
+        bench
+            .with(&bench.head(), &Overlay::default(), |m, _, _| {
+                let target = path.iter().fold(m.repo(), |dir, part| dir.join(part));
+                fs::create_dir_all(target.parent().unwrap()).unwrap();
+                fs::write(&target, "#!/bin/sh\nexit 1\n").unwrap();
+                let failure = m.restore().unwrap_err();
+                assert_eq!(failure.code, ExitCode::Integrity, "{failure}");
+                assert!(failure.reason.starts_with("ATTEST-FAIL"), "{failure}");
+                assert!(failure.reason.contains(path.last().unwrap()), "{failure}");
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_mirror_that_did_not_end_clean_or_changed_since_is_replaced() {
+    let bench = Bench::new("not-clean");
+    let base = bench.head();
+    // Left dirty, as an interrupted run leaves it.
+    let first = bench
+        .with(&base, &Overlay::default(), |m, _, _| m.project())
+        .unwrap();
+    assert_eq!(
+        mirror::record(&bench.home, PROJECT).unwrap().status,
+        Status::Dirty
+    );
+    let (reused, second, warnings) = bench.cycle(&base);
+    assert!(!reused);
+    assert_ne!(second, first);
+    assert!(
+        warnings.iter().any(|w| w.contains("did not end clean")),
+        "{warnings:?}"
+    );
+    assert_eq!(bench.installs(), 2);
+
+    fs::write(second.join("deps").join("dep.txt"), "tampered\n").unwrap();
+    let (reused, _, warnings) = bench.cycle(&base);
+    assert!(!reused);
+    assert!(
+        warnings.iter().any(|w| w.contains("dep.txt: changed")),
+        "{warnings:?}"
+    );
+    assert_eq!(bench.installs(), 3);
+}
+
+#[test]
+fn the_lot_is_applied_from_bytes_frozen_at_the_start() {
+    let bench = Bench::new("overlay");
+    let base = bench.head();
+    fs::write(bench.repo.join("a.txt"), "from the lot\r\n").unwrap();
+    fs::write(bench.repo.join("new.txt"), "new\n").unwrap();
+    fs::remove_file(bench.repo.join("src").join("b.txt")).unwrap();
+    let tracked = ["a.txt", "src/b.txt"].map(PathBuf::from).into();
+    let files = ["a.txt", "new.txt", "src/b.txt"].map(PathBuf::from);
+    let manifest = lot::build(
+        &bench.repo,
+        &base,
+        "lot",
+        &files,
+        &tracked,
+        format!("{:?}", SystemTime::now()),
+    )
+    .unwrap();
+    let overlay = Overlay::freeze(&bench.repo, Some(&manifest)).unwrap();
+    fs::write(bench.repo.join("a.txt"), "edited meanwhile\n").unwrap();
+    bench
+        .with(&base, &overlay, |m, _, _| {
+            let project = m.project();
+            for _ in 0..2 {
+                assert_eq!(read(&project.join("a.txt")), "from the lot\r\n");
+                assert_eq!(read(&project.join("new.txt")), "new\n");
+                assert!(!project.join("src").join("b.txt").exists());
+                m.restore().unwrap();
+            }
+        })
+        .unwrap();
+
+    let drifted = Overlay::freeze(&bench.repo, Some(&manifest)).unwrap_err();
+    assert_eq!(drifted.code, ExitCode::Integrity);
+}
+
+#[test]
+fn a_replaced_mirror_is_handed_whole_to_the_scratch_provider() {
+    let mut bench = Bench::new("provider");
+    let (root, trash) = (bench.top.join("folders"), bench.top.join("trash"));
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&trash).unwrap();
+    let command =
+        |mode: &str, dir: &Path| vec![probe_exe().into_os_string(), mode.into(), dir.into()];
+    bench.provider = Some(ScratchProvider {
+        create: command("scratch-create", &root),
+        remove: command("scratch-remove", &trash),
+    });
+    let base = bench.head();
+    let first = bench
+        .with(&base, &Overlay::default(), |m, _, _| m.top().to_path_buf())
+        .unwrap();
+    assert!(first.starts_with(&root));
+    let (_, _, warnings) = bench.cycle(&base);
+    assert!(!first.exists(), "{warnings:?}");
+    assert_eq!(fs::read_dir(&trash).unwrap().count(), 1);
+    assert!(
+        !warnings.iter().any(|w| w.contains("left at")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn a_mirror_nothing_can_be_moved_out_of_is_an_environment_error_before_any_command() {
+    let bench = Bench::new("volume");
+    let base = bench.head();
+    bench.cycle(&base);
+    let top = PathBuf::from(mirror::record(&bench.home, PROJECT).unwrap().path);
+    // Stands in for another volume: the probe file cannot be renamed there.
+    fs::create_dir_all(top.join(".volume-probe").join("taken")).unwrap();
+    let failure = bench
+        .with(&base, &Overlay::default(), |_, _, _| ())
+        .unwrap_err();
+    assert_eq!(failure.code, ExitCode::Environment, "{failure}");
+    assert!(failure.reason.contains("share a volume"), "{failure}");
+}
+
+#[test]
+fn mirror_paths_outside_the_project_or_in_the_git_dir_are_refused() {
+    for section in [
+        "reuse_dirs = [\"../deps\"]",
+        "reuse_dirs = [\".\"]",
+        "reuse_dirs = [\".git\"]",
+        "reuse_dirs = [\"a/.GIT/b\"]",
+        "stamp_files = [\"../lock\"]",
+        "install = [{ name = \"d\", argv = [\"x\"], cwd = \"..\" }]",
+    ] {
+        let config =
+            config::parse(format!("schema = 1\n[mirror]\n{section}\n").as_bytes()).unwrap();
+        let refused = mirror::validate(config.mirror.as_ref()).unwrap_err();
+        assert_eq!(refused.code, ExitCode::Usage, "{section}");
+    }
+}

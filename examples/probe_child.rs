@@ -180,6 +180,17 @@ fn main() {
         }
         "exit" => std::process::exit(rest[0].parse().expect("exit code")),
         "write" => fs::write(&rest[0], &rest[1]).expect("write"),
+        // A package install: fills a dependency folder and counts itself in a log.
+        "install" => {
+            fs::create_dir_all(&rest[0]).expect("dependency folder");
+            fs::write(Path::new(&rest[0]).join("dep.txt"), "dependency\n").expect("dependency");
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&rest[1])
+                .and_then(|mut log| writeln!(log, "install"))
+                .expect("install count");
+        }
         "wait-file" => {
             let deadline = Instant::now() + Duration::from_secs(rest[1].parse().expect("seconds"));
             while !Path::new(&rest[0]).exists() && Instant::now() < deadline {

@@ -58,36 +58,17 @@ impl WorkDir {
         run: &RunFiles,
         state: &mut RunState,
     ) -> Result<WorkDir, Failure> {
-        let (path, origin) = match provider {
-            Some(commands) => {
-                let provider = Provider {
-                    commands: commands.clone(),
-                    env: EnvPolicy {
-                        inherit: true,
-                        ..EnvPolicy::default()
-                    },
-                    timeout,
-                };
-                let path = provider_create(&provider)?;
-                if let Err(refused) = refuse_inside(&path, refuse_under) {
-                    state.work_dir = Some(display(&path));
-                    state.cleanup = Some(Cleanup {
-                        work_dir: Some(display(&path)),
-                        status: CleanupStatus::Left,
-                        reason: Some("inside the source: refused, not used".to_string()),
-                        operator_command: Some(operator_command(&provider.commands.remove, &path)),
-                    });
+        match make(provider, fallback_root, timeout, refuse_under) {
+            Ok((path, origin)) => WorkDir::start(path, origin, run, state),
+            Err(refused) => {
+                if let Some(left) = refused.left {
+                    state.work_dir = left.work_dir.clone();
+                    state.cleanup = Some(left);
                     let _ = state::write_state(run, state);
-                    return Err(refused);
                 }
-                (path, Origin::Provider(provider))
+                Err(refused.failure)
             }
-            None => {
-                refuse_inside(fallback_root, refuse_under)?;
-                (fallback_create(fallback_root)?, Origin::Fallback)
-            }
-        };
-        WorkDir::start(path, origin, run, state)
+        }
     }
 
     /// An existing directory given by the caller; every finalization reports it `kept`. Its
@@ -190,14 +171,7 @@ impl WorkDir {
     fn release(&self) -> Cleanup {
         match &self.origin {
             Origin::Provider(provider) => provider_remove(provider, &self.path),
-            Origin::Fallback => Cleanup {
-                work_dir: Some(display(&self.path)),
-                status: CleanupStatus::Left,
-                reason: Some(
-                    "no scratch provider configured: the work directory is kept".to_string(),
-                ),
-                operator_command: None,
-            },
+            Origin::Fallback => left_without_provider(&self.path),
             Origin::Caller => self.kept(),
         }
     }
@@ -210,6 +184,88 @@ impl Drop for WorkDir {
             let cleanup = self.release();
             self.record(&cleanup);
         }
+    }
+}
+
+/// A folder that was not used, with the `left` cleanup to report when it was created.
+struct Refused {
+    failure: Failure,
+    left: Option<Cleanup>,
+}
+
+impl From<Failure> for Refused {
+    fn from(failure: Failure) -> Self {
+        Refused {
+            failure,
+            left: None,
+        }
+    }
+}
+
+fn provider_of(commands: &ScratchProvider, timeout: Duration) -> Provider {
+    Provider {
+        commands: commands.clone(),
+        env: EnvPolicy {
+            inherit: true,
+            ..EnvPolicy::default()
+        },
+        timeout,
+    }
+}
+
+fn make(
+    provider: Option<&ScratchProvider>,
+    fallback_root: &Path,
+    timeout: Duration,
+    refuse_under: Option<&Path>,
+) -> Result<(PathBuf, Origin), Refused> {
+    let Some(commands) = provider else {
+        refuse_inside(fallback_root, refuse_under)?;
+        return Ok((fallback_create(fallback_root)?, Origin::Fallback));
+    };
+    let provider = provider_of(commands, timeout);
+    let path = provider_create(&provider)?;
+    if let Err(failure) = refuse_inside(&path, refuse_under) {
+        let left = Cleanup {
+            work_dir: Some(display(&path)),
+            status: CleanupStatus::Left,
+            reason: Some("inside the source: refused, not used".to_string()),
+            operator_command: Some(operator_command(&provider.commands.remove, &path)),
+        };
+        return Err(Refused {
+            failure,
+            left: Some(left),
+        });
+    }
+    Ok((path, Origin::Provider(provider)))
+}
+
+/// A folder that outlives the run, created like a work directory and released by `remove`.
+pub fn create_persistent(
+    provider: Option<&ScratchProvider>,
+    fallback_root: &Path,
+    timeout: Duration,
+    refuse_under: Option<&Path>,
+) -> Result<PathBuf, Failure> {
+    make(provider, fallback_root, timeout, refuse_under)
+        .map(|(path, _)| path)
+        .map_err(|refused| refused.failure)
+}
+
+/// Removes a folder through the provider; without one it is left where it is.
+pub fn remove(provider: Option<&ScratchProvider>, path: &Path, timeout: Duration) -> Cleanup {
+    match provider {
+        Some(commands) => provider_remove(&provider_of(commands, timeout), path),
+        None => left_without_provider(path),
+    }
+}
+
+fn left_without_provider(path: &Path) -> Cleanup {
+    Cleanup {
+        work_dir: Some(display(path)),
+        status: CleanupStatus::Left,
+        reason: Some("no scratch provider configured: the work directory is kept".to_string()),
+        operator_command: None,
     }
 }
 
@@ -243,7 +299,7 @@ pub fn check_adoptable(path: &Path, refuse_under: Option<&Path>) -> Result<(), F
 }
 
 /// Any reparse point on Windows (symbolic link, junction, mount point), a symbolic link elsewhere.
-fn is_link(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

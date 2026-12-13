@@ -1,0 +1,760 @@
+//! The persistent mirror of a project: a clone with its installed dependencies, reused only
+//! while a content manifest proves that they did not change. Nothing in it is ever deleted:
+//! what a command left behind is moved into the run's work directory, and a mirror that cannot
+//! be trusted is handed whole to the scratch provider.
+
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::attest::{self, Links, Manifest};
+use crate::clone::{self, ToolchainCheck};
+use crate::config::{self, Config, md5_hex};
+use crate::contract::{self, CleanupStatus, ExitCode, Failure};
+use crate::git_source::Source;
+use crate::lot::{self, FileState, LotManifest};
+use crate::runner::{self, Cancel, EnvPolicy, Outcome, Output, Spec};
+use crate::state::{self, LogKind, RunFiles};
+use crate::temp::{self, ScratchProvider};
+
+const SCHEMA: &str = "dokimasia.mirror/1";
+const PROVIDER_TIMEOUT: Duration = Duration::from_secs(60);
+const LISTING_LIMIT: usize = 256 * 1024 * 1024;
+/// Attempts to move an entry that another program, a virus scanner say, still holds open.
+const MOVE_ATTEMPTS: u32 = 20;
+const MOVE_PAUSE: Duration = Duration::from_millis(100);
+/// Parts of the clone's git dir that could change what a later git command runs.
+const GIT_PARTS: [&str; 3] = [".git/config", ".git/hooks", ".git/info"];
+
+pub fn dir(home: &Path) -> PathBuf {
+    home.join("mirrors")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    /// Restored and attested at the end of its last run: the only reusable state.
+    Clean,
+    /// Written before anything runs in the mirror.
+    Dirty,
+    /// An attestation failed.
+    Poisoned,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    pub schema: String,
+    pub path: String,
+    pub status: Status,
+    pub stamp: String,
+}
+
+fn record_path(home: &Path, project_id: &str) -> PathBuf {
+    dir(home).join(format!("{project_id}.json"))
+}
+
+fn manifest_path(home: &Path, project_id: &str) -> PathBuf {
+    dir(home).join(format!("{project_id}.manifest.json"))
+}
+
+pub fn record(home: &Path, project_id: &str) -> Option<Record> {
+    let bytes = fs::read(record_path(home, project_id)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Refuses a `[mirror]` section whose paths could leave the project or reach the git dir.
+pub fn validate(section: Option<&config::Mirror>) -> Result<(), Failure> {
+    let Some(section) = section else {
+        return Ok(());
+    };
+    let usage = |reason: String| Failure::new(ExitCode::Usage, reason);
+    for dir in &section.reuse_dirs {
+        let normal = slashed(Path::new(dir));
+        let in_git = Path::new(&normal)
+            .components()
+            .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"));
+        if !clone::plain_relative(dir) || normal.is_empty() || in_git {
+            return Err(usage(format!(
+                "mirror.reuse_dirs {dir:?}: a folder inside the project, outside .git"
+            )));
+        }
+    }
+    for file in &section.stamp_files {
+        if !clone::plain_relative(file) {
+            return Err(usage(format!(
+                "mirror.stamp_files {file:?}: a file inside the project"
+            )));
+        }
+    }
+    for install in &section.install {
+        if !clone::plain_relative(&install.cwd) {
+            return Err(usage(format!(
+                "mirror.install {:?}: cwd {:?} must be a relative path inside the project",
+                install.name, install.cwd
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `path` without `.` components, `/`-separated.
+fn slashed(path: &Path) -> String {
+    path.components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OverlayFile {
+    path: String,
+    /// `None` for a file the lot deletes.
+    bytes: Option<Vec<u8>>,
+    new: bool,
+}
+
+/// The lot's content, read once: the checkout may change while the mirror is in use.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Overlay {
+    files: Vec<OverlayFile>,
+}
+
+impl Overlay {
+    /// Reads the files of `manifest` under `root` and refuses any that drifted from it.
+    pub fn freeze(root: &Path, manifest: Option<&LotManifest>) -> Result<Overlay, Failure> {
+        let integrity = |reason: String| Failure::new(ExitCode::Integrity, reason);
+        let mut files = Vec::new();
+        for f in manifest.iter().flat_map(|m| &m.files) {
+            let source = lot::confined_path(root, &f.path)?
+                .ok_or_else(|| integrity(format!("{}: resolves outside the project", f.path)))?;
+            let bytes = if f.state == FileState::Deleted {
+                None
+            } else {
+                let bytes = fs::read(&source)
+                    .map_err(|e| integrity(format!("{}: cannot read the lot file: {e}", f.path)))?;
+                if bytes.len() as u64 != f.bytes || md5_hex(&bytes) != f.md5 {
+                    return Err(integrity(format!(
+                        "{}: differs from the frozen lot",
+                        f.path
+                    )));
+                }
+                Some(bytes)
+            };
+            files.push(OverlayFile {
+                path: f.path.clone(),
+                bytes,
+                new: f.state == FileState::New,
+            });
+        }
+        Ok(Overlay { files })
+    }
+
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+}
+
+/// What a mirror is prepared from.
+#[derive(Clone, Copy)]
+pub struct Request<'a> {
+    pub home: &'a Path,
+    pub project_id: &'a str,
+    pub source: &'a Source,
+    pub source_top: &'a Path,
+    /// The project root below the git top level.
+    pub prefix: &'a Path,
+    pub base: &'a str,
+    pub overlay: &'a Overlay,
+    pub config: &'a Config,
+    /// Environment of the project's commands, without TEMP redirection.
+    pub env: &'a EnvPolicy,
+    pub provider: Option<&'a ScratchProvider>,
+    /// Disposable folder of the run; the mirror uses its `tmp`, `logs` and `discard`.
+    pub work: &'a Path,
+    pub files: &'a RunFiles,
+    pub cancel: &'a Cancel,
+}
+
+/// A mirror at base plus lot, installed and attested.
+pub struct Mirror<'a> {
+    request: Request<'a>,
+    top: PathBuf,
+    stamp: String,
+    reused: bool,
+    install: Duration,
+    clean: Duration,
+    attest: Duration,
+    /// Git dir parts and `reuse_dirs`, unchanged for as long as the mirror lives.
+    kept: Manifest,
+    /// Tracked files at base plus lot.
+    tracked: Manifest,
+    moved: u64,
+}
+
+/// What `prepare` found besides the mirror itself.
+#[derive(Debug, Default)]
+pub struct Report {
+    pub toolchain: Vec<ToolchainCheck>,
+    pub warnings: Vec<String>,
+    /// Logs of failed installs, copied under `runs/`.
+    pub logs: Vec<String>,
+}
+
+/// Why the recorded mirror cannot serve this run.
+enum Built {
+    Ready,
+    Stale(String),
+}
+
+/// Reuses the project's mirror when it is clean, unchanged and installed from the same
+/// inputs; otherwise hands it to the provider and builds a new one.
+pub fn prepare<'a>(request: Request<'a>, report: &mut Report) -> Result<Mirror<'a>, Failure> {
+    for name in ["tmp", "logs", "discard"] {
+        let path = request.work.join(name);
+        fs::create_dir_all(&path).map_err(|e| environment(&path, e))?;
+    }
+    let checked = Instant::now();
+    let mut candidate = reusable(&request, report);
+    let mut attest = checked.elapsed();
+    loop {
+        let (top, known) = match candidate.take() {
+            Some((top, record, kept)) => (top, Some((record, kept))),
+            None => {
+                attest = Duration::ZERO;
+                let top = temp::create_persistent(
+                    request.provider,
+                    &state::work_root(request.home),
+                    PROVIDER_TIMEOUT,
+                    Some(request.source_top),
+                )?;
+                (top, None)
+            }
+        };
+        let mut mirror = Mirror {
+            request,
+            top,
+            stamp: String::new(),
+            reused: known.is_some(),
+            install: Duration::ZERO,
+            clean: Duration::ZERO,
+            attest,
+            kept: Manifest::new(),
+            tracked: Manifest::new(),
+            moved: 0,
+        };
+        if let Some((record, kept)) = known {
+            mirror.stamp = record.stamp;
+            mirror.kept = kept;
+        }
+        mirror.mark(Status::Dirty)?;
+        match mirror.build(report)? {
+            Built::Ready => return Ok(mirror),
+            Built::Stale(why) => {
+                report.warnings.push(format!("mirror not reused: {why}"));
+                discard(&request, &mirror.top, report);
+                report.toolchain.clear();
+            }
+        }
+    }
+}
+
+/// The recorded mirror with its attested manifest, checked before any command runs in it.
+fn reusable(request: &Request, report: &mut Report) -> Option<(PathBuf, Record, Manifest)> {
+    let record = record(request.home, request.project_id)?;
+    let top = PathBuf::from(&record.path);
+    if !top.is_dir() {
+        return None;
+    }
+    if temp::resolved(&top).starts_with(temp::resolved(request.source_top)) {
+        report.warnings.push(format!(
+            "mirror {} is inside the source: left alone",
+            top.display()
+        ));
+        return None;
+    }
+    let why = match attested(request, &top, &record) {
+        Ok(kept) => return Some((top, record, kept)),
+        Err(why) => why,
+    };
+    report.warnings.push(format!("mirror not reused: {why}"));
+    discard(request, &top, report);
+    None
+}
+
+fn attested(request: &Request, top: &Path, record: &Record) -> Result<Manifest, String> {
+    if record.schema != SCHEMA || record.status != Status::Clean {
+        return Err("its last run did not end clean".to_string());
+    }
+    let repo = top.join("repo");
+    for path in [repo.clone(), repo.join(".git")] {
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !temp::is_link(&m)) {
+            return Err(format!("{} is not a folder", path.display()));
+        }
+    }
+    let stored: Manifest = fs::read(manifest_path(request.home, request.project_id))
+        .map_err(|e| format!("manifest: {e}"))
+        .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| format!("manifest: {e}")))?;
+    match attest::difference(&stored, &kept_manifest(request, &repo)?) {
+        None => Ok(stored),
+        Some(change) => Err(change),
+    }
+}
+
+fn kept_manifest(request: &Request, repo: &Path) -> Result<Manifest, String> {
+    let mut manifest = Manifest::new();
+    attest::add(&mut manifest, repo, GIT_PARTS, Links::InsideRoot)?;
+    let reuse = reuse_dirs(request);
+    attest::add(
+        &mut manifest,
+        repo,
+        reuse.iter().map(String::as_str),
+        Links::InsideRoot,
+    )?;
+    Ok(manifest)
+}
+
+/// `reuse_dirs` relative to the clone, `/`-separated.
+fn reuse_dirs(request: &Request) -> Vec<String> {
+    request
+        .config
+        .mirror
+        .iter()
+        .flat_map(|m| &m.reuse_dirs)
+        .map(|dir| slashed(&request.prefix.join(dir)))
+        .collect()
+}
+
+fn discard(request: &Request, top: &Path, report: &mut Report) {
+    let cleanup = temp::remove(request.provider, top, PROVIDER_TIMEOUT);
+    if cleanup.status != CleanupStatus::Removed {
+        report.warnings.push(format!(
+            "previous mirror left at {}: {}",
+            top.display(),
+            cleanup
+                .operator_command
+                .or(cleanup.reason)
+                .unwrap_or_default()
+        ));
+    }
+}
+
+fn environment(path: &Path, e: io::Error) -> Failure {
+    Failure::new(ExitCode::Environment, format!("{}: {e}", path.display()))
+}
+
+fn attest_fail(what: impl std::fmt::Display) -> Failure {
+    Failure::new(ExitCode::Integrity, format!("ATTEST-FAIL: {what}"))
+}
+
+impl Mirror<'_> {
+    pub fn top(&self) -> &Path {
+        &self.top
+    }
+
+    pub fn repo(&self) -> PathBuf {
+        self.top.join("repo")
+    }
+
+    /// The project root in the mirror.
+    pub fn project(&self) -> PathBuf {
+        self.repo().join(self.request.prefix)
+    }
+
+    pub fn stamp(&self) -> &str {
+        &self.stamp
+    }
+
+    pub fn reused(&self) -> bool {
+        self.reused
+    }
+
+    pub fn install_time(&self) -> Duration {
+        self.install
+    }
+
+    /// Time spent putting the tracked files back and moving leftovers aside.
+    pub fn clean_time(&self) -> Duration {
+        self.clean
+    }
+
+    /// Time spent reading content manifests.
+    pub fn attest_time(&self) -> Duration {
+        self.attest
+    }
+
+    /// Puts base plus lot back after a command ran, and proves it: the git dir parts and the
+    /// reused folders are compared before any git command, tracked files after the restore.
+    pub fn restore(&mut self) -> Result<(), Failure> {
+        let started = Instant::now();
+        let kept = kept_manifest(&self.request, &self.repo()).map_err(attest_fail)?;
+        if let Some(change) = attest::difference(&self.kept, &kept) {
+            return Err(attest_fail(change));
+        }
+        self.attest += started.elapsed();
+        let started = Instant::now();
+        self.checkout()?;
+        self.purge()?;
+        self.clean += started.elapsed();
+        let started = Instant::now();
+        let tracked = self.tracked_manifest()?;
+        self.attest += started.elapsed();
+        match attest::difference(&self.tracked, &tracked) {
+            None => Ok(()),
+            Some(change) => Err(attest_fail(change)),
+        }
+    }
+
+    pub fn mark(&self, status: Status) -> Result<(), Failure> {
+        let path = record_path(self.request.home, self.request.project_id);
+        let record = Record {
+            schema: SCHEMA.to_string(),
+            path: self.top.to_string_lossy().into_owned(),
+            status,
+            stamp: self.stamp.clone(),
+        };
+        fs::create_dir_all(dir(self.request.home))
+            .and_then(|()| contract::write_json_atomic(&path, &record))
+            .map_err(|e| environment(&path, e))
+    }
+
+    fn build(&mut self, report: &mut Report) -> Result<Built, Failure> {
+        self.probe_volume()?;
+        if self.reused {
+            self.fetch()?;
+        } else {
+            self.clone()?;
+        }
+        self.checkout()?;
+        clone::check_toolchain(
+            &self.request.config.toolchain,
+            &self.project(),
+            &self.command_env(),
+            self.request.cancel,
+            &mut report.toolchain,
+        )?;
+        let stamp = self.compute_stamp(&report.toolchain)?;
+        if self.reused {
+            if stamp != self.stamp {
+                return Ok(Built::Stale("its install inputs changed".to_string()));
+            }
+            self.purge()?;
+        } else {
+            self.stamp = stamp;
+            let started = Instant::now();
+            self.install(report)?;
+            self.install = started.elapsed();
+            // An install may rewrite tracked files and drop its own leftovers.
+            self.checkout()?;
+            self.purge()?;
+            let started = Instant::now();
+            self.kept = kept_manifest(&self.request, &self.repo()).map_err(attest_fail)?;
+            self.attest += started.elapsed();
+            let path = manifest_path(self.request.home, self.request.project_id);
+            contract::write_json_atomic(&path, &self.kept).map_err(|e| environment(&path, e))?;
+        }
+        let started = Instant::now();
+        self.tracked = self.tracked_manifest()?;
+        self.attest += started.elapsed();
+        Ok(Built::Ready)
+    }
+
+    /// Leftovers are moved by rename, which cannot cross volumes: checked before any run.
+    fn probe_volume(&self) -> Result<(), Failure> {
+        let here = self.request.work.join("discard").join(".volume-probe");
+        let there = self.top.join(".volume-probe");
+        fs::write(&here, b"")
+            .and_then(|()| fs::rename(&here, &there))
+            .and_then(|()| fs::rename(&there, &here))
+            .map_err(|e| {
+                Failure::new(
+                    ExitCode::Environment,
+                    format!(
+                        "cannot move files between the mirror {} and the run folder {}, \
+                         which must share a volume: {e}",
+                        self.top.display(),
+                        self.request.work.display()
+                    ),
+                )
+            })
+    }
+
+    fn git(&self, args: &[OsString]) -> Result<Vec<u8>, Failure> {
+        clone::git(
+            &self.top,
+            &self.request.work.join("tmp"),
+            args,
+            LISTING_LIMIT,
+            self.request.cancel,
+        )
+    }
+
+    fn git_in_repo(&self, args: &[&str]) -> Result<Vec<u8>, Failure> {
+        let mut argv: Vec<OsString> = vec!["-C".into(), self.repo().into_os_string()];
+        argv.extend(args.iter().map(OsString::from));
+        self.git(&argv)
+    }
+
+    fn clone(&self) -> Result<(), Failure> {
+        self.git(&[
+            "clone".into(),
+            "-q".into(),
+            "--no-checkout".into(),
+            "--".into(),
+            self.request.source.root().as_os_str().to_os_string(),
+            self.repo().into_os_string(),
+        ])?;
+        self.git_in_repo(&["remote", "remove", "origin"])?;
+        self.git_in_repo(&["reflog", "expire", "--expire=now", "--all"])?;
+        Ok(())
+    }
+
+    /// Brings the base commit into a reused mirror, which has no remote.
+    fn fetch(&self) -> Result<(), Failure> {
+        let commit = format!("{}^{{commit}}", self.request.base);
+        match self.git_in_repo(&["cat-file", "-e", &commit]) {
+            Ok(_) => return Ok(()),
+            Err(f) if f.code == ExitCode::Interrupted => return Err(f),
+            Err(_) => {}
+        }
+        let mut argv: Vec<OsString> = vec!["-C".into(), self.repo().into_os_string()];
+        // Auto maintenance would rewrite files of the git dir that are attested.
+        for arg in ["-c", "gc.auto=0", "-c", "maintenance.auto=false"] {
+            argv.push(arg.into());
+        }
+        for arg in ["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--"] {
+            argv.push(arg.into());
+        }
+        argv.push(self.request.source.root().as_os_str().to_os_string());
+        argv.push(self.request.base.into());
+        self.git(&argv).map(|_| ())
+    }
+
+    /// Base plus lot: a forced checkout, then the frozen lot files.
+    fn checkout(&self) -> Result<(), Failure> {
+        self.git_in_repo(&["checkout", "-q", "-f", "--detach", self.request.base])?;
+        let project = self.project();
+        let (mut added, mut removed) = (Vec::new(), Vec::new());
+        for f in &self.request.overlay.files {
+            let target = lot::confined_path(&project, &f.path)?
+                .ok_or_else(|| attest_fail(format!("{}: resolves outside the mirror", f.path)))?;
+            let in_repo = clone::git_path(self.request.prefix, &f.path);
+            let Some(bytes) = &f.bytes else {
+                if !target.exists() {
+                    return Err(Failure::new(
+                        ExitCode::Integrity,
+                        format!("{}: deleted by the lot but absent at the base", f.path),
+                    ));
+                }
+                removed.push(in_repo);
+                continue;
+            };
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| environment(parent, e))?;
+            }
+            fs::write(&target, bytes).map_err(|e| environment(&target, e))?;
+            if f.new {
+                added.push(in_repo);
+            }
+        }
+        for (command, paths) in [(&["rm", "-q"][..], removed), (&["add"][..], added)] {
+            if paths.is_empty() {
+                continue;
+            }
+            let mut args = command.to_vec();
+            args.push("--");
+            args.extend(paths.iter().map(String::as_str));
+            self.git_in_repo(&args)?;
+        }
+        Ok(())
+    }
+
+    fn tracked_files(&self) -> Result<Vec<String>, Failure> {
+        let listing = self.git_in_repo(&["ls-files", "-z"])?;
+        Ok(listing
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .collect())
+    }
+
+    fn tracked_manifest(&self) -> Result<Manifest, Failure> {
+        let files = self.tracked_files()?;
+        let mut manifest = Manifest::new();
+        attest::add(
+            &mut manifest,
+            &self.repo(),
+            files.iter().map(String::as_str),
+            Links::Anywhere,
+        )
+        .map_err(attest_fail)?;
+        Ok(manifest)
+    }
+
+    /// Moves aside everything that is neither tracked, nor reused, nor the git dir. Walks the
+    /// disk, since git lists no empty folder.
+    fn purge(&mut self) -> Result<(), Failure> {
+        let tracked: HashSet<String> = self.tracked_files()?.into_iter().collect();
+        let mut reused: HashSet<String> = reuse_dirs(&self.request).into_iter().collect();
+        let mut parents = HashSet::new();
+        for path in tracked.iter().chain(&reused) {
+            let mut rest = path.as_str();
+            while let Some((parent, _)) = rest.rsplit_once('/') {
+                parents.insert(parent.to_string());
+                rest = parent;
+            }
+        }
+        reused.insert(".git".to_string());
+        let repo = self.repo();
+        let mut folders = vec![String::new()];
+        while let Some(folder) = folders.pop() {
+            let path = repo.join(&folder);
+            let entries: Vec<_> = fs::read_dir(&path)
+                .and_then(Iterator::collect)
+                .map_err(|e| attest_fail(format!("{}: {e}", path.display())))?;
+            for entry in entries {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let rel = if folder.is_empty() {
+                    name
+                } else {
+                    format!("{folder}/{name}")
+                };
+                if reused.contains(&rel) {
+                    continue;
+                }
+                let meta = fs::symlink_metadata(entry.path())
+                    .map_err(|e| attest_fail(format!("{rel}: {e}")))?;
+                if meta.is_dir() && !temp::is_link(&meta) {
+                    if parents.contains(&rel) || tracked.contains(&rel) {
+                        folders.push(rel);
+                        continue;
+                    }
+                } else if tracked.contains(&rel) {
+                    continue;
+                }
+                self.move_aside(&entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Renames `path` into the run's `discard`; a link moves as a link.
+    fn move_aside(&mut self, path: &Path) -> Result<(), Failure> {
+        self.moved += 1;
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let target = self
+            .request
+            .work
+            .join("discard")
+            .join(format!("{}-{name}", self.moved));
+        let mut attempts = MOVE_ATTEMPTS;
+        loop {
+            match fs::rename(path, &target) {
+                Ok(()) => return Ok(()),
+                Err(_) if attempts > 1 => {
+                    attempts -= 1;
+                    thread::sleep(MOVE_PAUSE);
+                }
+                Err(e) => {
+                    return Err(attest_fail(format!(
+                        "cannot move {} out of the mirror: {e}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    /// The project environment with TEMP in the run folder.
+    fn command_env(&self) -> EnvPolicy {
+        let mut env = self.request.env.clone();
+        env.set
+            .extend(clone::tmp_vars(&self.request.work.join("tmp")));
+        env
+    }
+
+    /// Everything an install reads or runs under; a change means installing again.
+    fn compute_stamp(&self, toolchain: &[ToolchainCheck]) -> Result<String, Failure> {
+        let config = self.request.config;
+        let section = config.mirror.as_ref();
+        let project = self.project();
+        let mut inputs = Vec::new();
+        for file in section.iter().flat_map(|m| &m.stamp_files) {
+            let path = lot::confined_path(&project, file)?.ok_or_else(|| {
+                Failure::new(
+                    ExitCode::Usage,
+                    format!("mirror.stamp_files {file:?}: resolves outside the project"),
+                )
+            })?;
+            let digest = match fs::read(&path) {
+                Ok(bytes) => Some(attest::sha256_hex(&bytes)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(environment(&path, e)),
+            };
+            inputs.push((file, digest));
+        }
+        let versions: Vec<(&str, &str)> = toolchain
+            .iter()
+            .map(|t| (t.name.as_str(), t.actual.as_str()))
+            .collect();
+        let stamped = serde_json::json!({
+            "schema": SCHEMA,
+            "platform": [std::env::consts::OS, std::env::consts::ARCH],
+            "toolchain": versions,
+            "env": config.env,
+            "install": section.map(|m| &m.install),
+            "reuse_dirs": section.map(|m| &m.reuse_dirs),
+            "files": inputs,
+        });
+        Ok(attest::sha256_hex(stamped.to_string().as_bytes()))
+    }
+
+    fn install(&self, report: &mut Report) -> Result<(), Failure> {
+        let project = self.project();
+        let installs = self.request.config.mirror.iter().flat_map(|m| &m.install);
+        for install in installs {
+            let cwd = project.join(&install.cwd);
+            clone::confine(&project, &cwd).map_err(attest_fail)?;
+            let log = self.request.work.join("logs").join(format!(
+                "{}.log",
+                state::file_id(LogKind::Install, &install.name)
+            ));
+            let spec = Spec {
+                argv: install.argv.iter().map(OsString::from).collect(),
+                cwd,
+                env: self.command_env(),
+                timeout: None,
+                output: Output::Log(log.clone()),
+            };
+            let run = runner::run(&spec, self.request.cancel);
+            let why = match run.outcome {
+                Outcome::Exited { code: 0 } => continue,
+                Outcome::Interrupted => {
+                    return Err(Failure::new(ExitCode::Interrupted, "interrupted"));
+                }
+                Outcome::Exited { code } => format!("exit {code}"),
+                Outcome::TimedOut => "timed out".to_string(),
+                Outcome::SpawnFailed { reason } => reason,
+            };
+            let kept = self.request.files.log(LogKind::Install, &install.name);
+            if fs::copy(&log, &kept).is_ok() {
+                report.logs.push(kept.to_string_lossy().into_owned());
+            }
+            return Err(Failure::new(
+                ExitCode::Environment,
+                format!("mirror install {:?}: {why}", install.name),
+            ));
+        }
+        Ok(())
+    }
+}
