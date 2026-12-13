@@ -1,0 +1,71 @@
+---
+name: dokimasia
+description: "Use in a repo with a dokimasia.toml before running the full test suite, testing in a clone, editing source by hand to check that a test fails, or waiting for CI after git push: the `dokimasia` CLI does it. FR: suite complète, mutant à la main, tests touchés, état de la CI."
+---
+
+# dokimasia
+
+`dokimasia` replaces hand-made verification (cloning the repo to run the suite, editing a source file to plant a mutant, polling CI) with one command whose summary fits in 20 lines. Use it instead of those manual steps whenever the repository is configured for it.
+
+## 1. Precondition
+
+1. Look for `dokimasia.toml` in the working directory or any parent. If there is none, do not use this skill: run the project's own commands as usual, and do not create a `dokimasia.toml` unless the user asks for one. Without it every project command exits 2 with `no dokimasia.toml in <dir> or any parent`.
+2. Find the binary: `dokimasia --version`, else `"${CLAUDE_PLUGIN_ROOT}/bin/dokimasia" --version` (the plugin's bundled copy). Use whichever answers, in every command below.
+3. If neither answers, propose this install to the user and wait for their go-ahead, because it changes the machine:
+   `cargo install --git <repo-url> --tag <tag> --locked`
+4. `dokimasia doctor` checks the toolchain, the CLI version against the config, and `gh`.
+
+## 2. Lot: freeze, then check
+
+A lot is a named set of files whose md5 and size are recorded.
+
+- Before handing files to another worker, or before a gate on uncommitted work: `dokimasia lot freeze <name> <file>...` or `dokimasia lot freeze <name> --from-diff` (files changed against HEAD plus untracked ones).
+- Before committing them: `dokimasia lot check <name>`. Exit 4 means drift; the summary lists each changed, missing or reappeared file. Stop and find out who changed it; do not commit over it.
+
+## 3. Gate: instead of running the full suite yourself
+
+Run one command as a background shell command and wait for its completion notice:
+
+- uncommitted work: `dokimasia gate --manifest <lot>` (after `lot freeze`), or `dokimasia gate --files <file>...`
+- committed work only: `dokimasia gate --no-lot`
+
+The gate runs the configured steps in a disposable clone, never in your checkout. The first line is `dokimasia gate: run <run_id> started, verdict <path>`. The summary has one `PASS`/`FAIL`/`TIMEOUT` line per step and ends with `total <time>  exit <N>  cleanup <state>`, then `verdict  <path>`. Open a log only for a step the summary marks `FAIL` or `TIMEOUT`: its path is in `result.logs` of the verdict JSON. If the output is lost, `dokimasia gate status <run_id>` prints the summary again. Exit 5 means another gate holds the lock: add `--wait <seconds>` rather than starting your own clone.
+
+## 4. Mutants: never edit the checkout
+
+1. Write a battery file outside the checkout: a JSON array of `{ "id", "file", "anchor", "replacement" }`, where `anchor` matches exactly once in `file`.
+2. `dokimasia mutate --mutants <battery.json> --test ./tests/<name>.test.ts`
+   One mutant inline: `dokimasia mutate --mutant 'src/parser.ts:limit = 10=>limit = 11' --test ./tests/parser.test.ts` (`--sep <s>` when the code contains `=>`).
+3. Mutants apply to HEAD on the persistent mirror. To mutate uncommitted code, add `--files <file>...` or `--manifest <lot>`. Each `--test` must match `[mutate].test_arg_pattern`.
+4. Read the table `id  status  applied  line`. `killed` is the only proof the test catches the change; `killed-weak` means the code stopped loading; `SURVIVED` means the test misses it; `error` means the mutant could not be judged. Exit 0 all killed, 1 a survivor or a weak kill, 4 an error.
+
+## 5. Affected tests: a fast pre-check
+
+`dokimasia affected <changed-file>... --run`, or `dokimasia affected --from-lot <lot> --run`.
+
+The first line ends with `-> <N> tests (targeted)` or `(gate)`. Read the ` gate:` lines (why the list cannot be trusted) and the ` blind spots:` line (computed imports and read paths, parse errors). On a `gate` verdict `--run` launches nothing and exits 5: run the gate. `--run` exits 3 when the runner reports 0 tests. A green targeted run does not replace the gate before a push.
+
+## 6. CI: after every push
+
+Right after each `git push`, run `dokimasia ci status --wait` as a background shell command. It needs a `[ci]` section (exit 2 otherwise) and an authenticated `gh`. `--timeout <min>` (default 60) is accepted only with `--wait`; `--sha <rev>` reads another commit. Exit 5 after the timeout means runs are still in progress; exit 6 means no run exists for the commit.
+
+## 7. Exit codes and summaries
+
+| exit | meaning |
+|---|---|
+| 0 | green |
+| 1 | red: failing test or step, surviving mutant |
+| 2 | usage or invalid config, unknown lot |
+| 3 | environment: toolchain, version pin, gh |
+| 4 | integrity: lot drift, non-conforming restore |
+| 5 | busy: lock held, CI still running, affected on a gate verdict |
+| 6 | nothing to read: no CI run |
+| 130 | interrupted, children killed |
+
+Every command prints at most 20 lines; read them before opening anything else. `ci status` and `affected` end with `exit <N>   verdict <path>`; `gate` and `mutate` end with the `total` line and `verdict  <path>`. `--json <file>` writes the full result; for `gate`, `mutate` and `affected` that file must be outside the checkout.
+
+## 8. What it does not guarantee
+
+- The project's commands (installs, gate steps, tests) run as configured, with your rights and no sandbox. The clone protects your checkout, not the machine.
+- `affected` is a heuristic: it falls back to a `gate` verdict when it cannot trust its list, and paths computed at run time stay invisible to it.
+- The plugin's hooks are advisory and fail open: they never allow or deny a command, and print nothing when they fail. A missing reminder proves nothing.
