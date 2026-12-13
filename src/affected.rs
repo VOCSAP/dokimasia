@@ -228,9 +228,11 @@ pub fn run(target: &Target, cwd: &Path, request: &Request) -> Result<Report, Fai
         exclude: &exclude,
         tsconfigs: &affected.tsconfig,
         read_calls: &affected.text_read_calls,
+        trusted: source.root(),
+        symbols: &request.symbols,
     })?;
 
-    let configuration = configuration(target.root, affected, &graph);
+    let configuration = configuration(affected, &graph);
     let graph_path = incidence::path(&home, &target.project.id);
     let previous = incidence::load(&graph_path, &configuration);
     for file in &gone {
@@ -245,6 +247,10 @@ pub fn run(target: &Target, cwd: &Path, request: &Request) -> Result<Report, Fai
             )));
         }
     }
+    let mentions: Vec<(String, String)> = tests
+        .iter()
+        .filter_map(|test| Some((test.clone(), graph.nodes.get(test)?.mention.clone()?)))
+        .collect();
     let Selection {
         tests: selected,
         gate: mut reasons,
@@ -264,7 +270,7 @@ pub fn run(target: &Target, cwd: &Path, request: &Request) -> Result<Report, Fai
         rules: &affected.rules,
         wide: &wide,
         include_wide: request.wide,
-        mentions: &mentions(target.root, &tests, &request.symbols),
+        mentions: &mentions,
     })?;
     // No earlier run saw it, so what reached it is unknown, whatever the globs say of it.
     reasons.extend(
@@ -327,43 +333,18 @@ pub fn run(target: &Target, cwd: &Path, request: &Request) -> Result<Report, Fai
     })
 }
 
-fn is_word(c: char) -> bool {
+pub(crate) fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '$'
 }
 
-/// `(test, symbol)` where the test holds the symbol as a whole identifier.
-fn mentions(root: &Path, tests: &BTreeSet<String>, symbols: &[String]) -> Vec<(String, String)> {
-    if symbols.is_empty() {
-        return Vec::new();
-    }
-    let whole = |text: &str, symbol: &str| {
-        text.match_indices(symbol).any(|(at, _)| {
-            !text[..at].chars().next_back().is_some_and(is_word)
-                && !text[at + symbol.len()..]
-                    .chars()
-                    .next()
-                    .is_some_and(is_word)
-        })
-    };
-    tests
-        .iter()
-        .filter_map(|test| {
-            let text = fs::read_to_string(root.join(test)).ok()?;
-            let symbol = symbols.iter().find(|symbol| whole(&text, symbol))?;
-            Some((test.clone(), symbol.clone()))
-        })
-        .collect()
-}
-
 /// What an earlier graph must share with this one for its edges to mean the same.
-fn configuration(root: &Path, affected: &Affected, graph: &Graph) -> String {
+fn configuration(affected: &Affected, graph: &Graph) -> String {
     let mut seed = format!(
         "{TOOL_VERSION}\n{}\n",
         serde_json::to_string(affected).unwrap_or_default()
     );
-    for file in &graph.shaping {
-        let content = fs::read(root.join(file)).unwrap_or_default();
-        seed.push_str(&format!("{file} {}\n", config::md5_hex(&content)));
+    for (file, digest) in &graph.fingerprint {
+        seed.push_str(&format!("{file} {digest}\n"));
     }
     config::md5_hex(seed.as_bytes())
 }

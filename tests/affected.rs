@@ -785,6 +785,22 @@ fn the_configuration_shown_in_the_readme_is_accepted() {
     assert!(rules.iter().any(|r| r.when.iter().any(|w| w == "bun.lock")));
 }
 
+fn link_dir(link: &Path, target: &Path) {
+    #[cfg(windows)]
+    {
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap()
+            .status;
+        assert!(status.success(), "mklink /J failed");
+    }
+    #[cfg(not(windows))]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
 #[test]
 fn a_file_monitor_set_in_the_repository_is_never_run() {
     let shop = Shop::new("affected-monitor");
@@ -796,6 +812,24 @@ fn a_file_monitor_set_in_the_repository_is_never_run() {
     let ran = shop.run(&["src/util.ts"]);
     assert_eq!(ran.code, 0, "{}", ran.envelope);
     assert_eq!(before, shop.snapshot());
+}
+
+#[test]
+fn a_file_reached_through_a_link_out_of_the_checkout_asks_for_the_gate() {
+    let shop = Shop::new("affected-link");
+    let outside = shop.repo.parent().unwrap().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("far.test.ts"), "import '../../src/util'\n").unwrap();
+    // cmd reads a forward slash as a switch.
+    link_dir(&shop.repo.join("tests").join("far"), &outside);
+    let ran = shop.run(&["src/util.ts"]);
+    assert_eq!(ran.scope(), "gate", "{}", ran.envelope);
+    assert!(
+        ran.reasons()
+            .contains("tests/far/far.test.ts: leads outside the checkout"),
+        "{}",
+        ran.reasons()
+    );
 }
 
 #[test]
@@ -823,6 +857,91 @@ fn a_deletion_no_earlier_run_saw_asks_for_the_gate_whatever_the_globs() {
     let ran = shop.run(&["ci/build.yml"]);
     assert_eq!(ran.scope(), "gate", "{}", ran.envelope);
     assert!(ran.reasons().contains("ci/build.yml"), "{}", ran.reasons());
+}
+
+#[test]
+fn a_manifest_that_cannot_be_read_asks_for_the_gate() {
+    let shop = Shop::with(
+        "affected-manifest",
+        &[
+            ("dokimasia.toml", CONFIG),
+            ("src/core.ts", "export const core = 1\n"),
+            ("packages/lib/package.json", "{ \"name\": \"@acme/lib\", "),
+            ("tests/a.test.ts", "import '@acme/lib'\n"),
+        ],
+    );
+    let ran = shop.run(&["src/core.ts"]);
+    assert_eq!(ran.scope(), "gate", "{}", ran.envelope);
+    assert!(
+        ran.reasons().contains("packages/lib/package.json"),
+        "{}",
+        ran.reasons()
+    );
+
+    // A byte order mark is no error, and the name behind it still marks project code.
+    shop.write(
+        "packages/lib/package.json",
+        "\u{feff}{ \"name\": \"@acme/lib\" }",
+    );
+    let ran = shop.run(&["src/core.ts"]);
+    assert!(
+        ran.reasons().contains("cannot resolve"),
+        "{}",
+        ran.reasons()
+    );
+}
+
+#[test]
+fn a_tsconfig_chain_leaving_the_checkout_asks_for_the_gate() {
+    let shop = Shop::new("affected-escape");
+    let top = shop.repo.parent().unwrap().to_path_buf();
+    fs::write(top.join("outside.json"), "{}\n").unwrap();
+    shop.write("tsconfig.json", r#"{ "extends": "../outside.json" }"#);
+    let ran = shop.run(&["src/util.ts"]);
+    assert_eq!(ran.scope(), "gate", "{}", ran.envelope);
+    assert!(
+        ran.reasons().contains("leads outside the checkout"),
+        "{}",
+        ran.reasons()
+    );
+
+    // A declared one too, and it is not even parsed.
+    fs::write(top.join("outside.json"), "{ nonsense").unwrap();
+    shop.write("tsconfig.json", "{}");
+    shop.write(
+        "dokimasia.toml",
+        &format!("{CONFIG}tsconfig = [\"../outside.json\"]\n"),
+    );
+    let ran = shop.run(&["src/util.ts"]);
+    assert!(
+        ran.reasons()
+            .contains("outside.json: leads outside the checkout"),
+        "{}",
+        ran.reasons()
+    );
+}
+
+#[test]
+fn an_installed_file_of_a_tsconfig_chain_is_part_of_the_epoch() {
+    let shop = Shop::with(
+        "affected-installed",
+        &[
+            ("dokimasia.toml", CONFIG),
+            (".gitignore", "node_modules/\n"),
+            ("tsconfig.json", r#"{ "extends": "base/tsconfig.json" }"#),
+            ("node_modules/base/tsconfig.json", "{}"),
+            ("src/core.ts", "export const core = 1\n"),
+            ("tests/a.test.ts", "import '../src/core'\n"),
+        ],
+    );
+    let epoch = |ran: &Ran| ran.envelope["result"]["completeness"]["cache_epoch"].clone();
+    let first = shop.run(&["src/core.ts"]);
+    assert_eq!(first.scope(), "targeted", "{}", first.reasons());
+    shop.write(
+        "node_modules/base/tsconfig.json",
+        r#"{ "compilerOptions": { "strict": true } }"#,
+    );
+    assert_ne!(epoch(&first), epoch(&shop.run(&["src/core.ts"])));
 }
 
 #[test]

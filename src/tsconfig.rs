@@ -1,37 +1,54 @@
 //! What the `tsconfig` chains of a project declare. Read here because the resolver skips a
 //! missing `extends` without a word.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::{config, graph};
+
 #[derive(Debug, Default)]
 pub struct Chains {
-    /// Every file read, the starting ones included.
-    pub files: BTreeSet<PathBuf>,
+    /// The real path of every file read, the starting ones included, with the md5 of its bytes.
+    pub files: BTreeMap<PathBuf, String>,
     /// Keys of `compilerOptions.paths`.
     pub aliases: BTreeSet<String>,
     /// Why a chain cannot be trusted.
     pub broken: Vec<String>,
+    /// A chain names a file outside the checkout.
+    pub escaped: bool,
 }
 
-/// `configs` are project relative, with forward slashes.
-pub fn read<'a>(root: &Path, configs: impl IntoIterator<Item = &'a String>) -> Chains {
+/// `configs` are relative to `root`, with forward slashes; nothing outside `trusted`, which is
+/// canonical, is read.
+pub fn read<'a>(
+    root: &Path,
+    trusted: &Path,
+    configs: impl IntoIterator<Item = &'a String>,
+) -> Chains {
     let mut chains = Chains::default();
     let mut queue: Vec<PathBuf> = configs.into_iter().map(|c| root.join(c)).collect();
     while let Some(path) = queue.pop() {
-        if !chains.files.insert(path.clone()) {
-            continue;
-        }
         let shown = path
             .strip_prefix(root)
             .unwrap_or(&path)
             .display()
             .to_string();
-        let value = match parse(&path) {
+        let (real, bytes) = match graph::read_confined(trusted, &path) {
+            Ok(read) => read,
+            Err(why) => {
+                chains.escaped |= graph::left_the_checkout(&why);
+                chains.broken.push(format!("{shown}: {why}"));
+                continue;
+            }
+        };
+        // By real path: a cycle written with `..` never repeats a lexical one.
+        if chains.files.insert(real, config::md5_hex(&bytes)).is_some() {
+            continue;
+        }
+        let value = match parse(bytes) {
             Ok(value) => value,
             Err(why) => {
                 chains.broken.push(format!("{shown}: {why}"));
@@ -62,8 +79,7 @@ pub fn read<'a>(root: &Path, configs: impl IntoIterator<Item = &'a String>) -> C
     chains
 }
 
-fn parse(path: &Path) -> Result<Value, String> {
-    let mut bytes = fs::read(path).map_err(|e| e.to_string())?;
+fn parse(mut bytes: Vec<u8>) -> Result<Value, String> {
     if bytes.starts_with(b"\xef\xbb\xbf") {
         bytes.drain(..3);
     }

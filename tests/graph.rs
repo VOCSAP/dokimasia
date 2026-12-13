@@ -40,6 +40,8 @@ impl Project {
             exclude: &Globs::new("exclude", &owned(exclude)).expect("globs"),
             tsconfigs: &owned(tsconfigs),
             read_calls: &[],
+            trusted: &self.root,
+            symbols: &[],
         })
         .expect("graph")
     }
@@ -54,6 +56,19 @@ fn node<'a>(graph: &'a Graph, file: &str) -> &'a Node {
         .nodes
         .get(file)
         .unwrap_or_else(|| panic!("no node {file} in {:?}", graph.nodes.keys()))
+}
+
+#[test]
+fn a_file_gone_since_it_was_listed_breaks_the_graph() {
+    let mut project = Project::new("graph-gone", &[("tests/a.test.ts", "")]);
+    project.files.push("tests/gone.test.ts".to_string());
+    let graph = project.graph(&[], &[]);
+    assert_eq!(graph.broken.len(), 1, "{:?}", graph.broken);
+    assert!(
+        graph.broken[0].starts_with("tests/gone.test.ts: "),
+        "{:?}",
+        graph.broken
+    );
 }
 
 #[test]

@@ -21,6 +21,8 @@ use oxc_resolver::{
 use oxc_span::SourceType;
 use serde::{Deserialize, Serialize};
 
+use crate::affected::is_word;
+use crate::config;
 use crate::contract::{ExitCode, Failure};
 use crate::glob::Globs;
 use crate::tsconfig;
@@ -40,6 +42,8 @@ pub struct Node {
     pub literals: Vec<(u32, String)>,
     /// Lines of the reads whose path is built at run time.
     pub computed_reads: Vec<u32>,
+    /// The first requested symbol the file holds as a whole identifier.
+    pub mention: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -49,12 +53,16 @@ pub struct Graph {
     pub broken: Vec<String>,
     /// Project files that decide how specifiers resolve.
     pub shaping: BTreeSet<String>,
+    /// md5 of every `tsconfig` and manifest read, by path from the trusted root.
+    pub fingerprint: BTreeMap<String, String>,
 }
 
 /// Every path is relative to `root`, with forward slashes.
 pub struct Inputs<'a> {
     /// Absolute.
     pub root: &'a Path,
+    /// Absolute; no file really lying outside of it is read.
+    pub trusted: &'a Path,
     /// Every file of the project, tracked or not ignored.
     pub files: &'a [String],
     /// Files the graph starts from; what they import is followed.
@@ -65,42 +73,69 @@ pub struct Inputs<'a> {
     pub tsconfigs: &'a [String],
     /// Calls that read a file as text, as `name` or `object.name`.
     pub read_calls: &'a [String],
+    /// Identifiers to look for in every file.
+    pub symbols: &'a [String],
 }
 
 pub fn build(inputs: &Inputs) -> Result<Graph, Failure> {
-    let canonical = fs::canonicalize(inputs.root).map_err(|e| {
-        Failure::new(
-            ExitCode::Environment,
-            format!("{}: {e}", inputs.root.display()),
-        )
-    })?;
+    let real = |path: &Path| {
+        fs::canonicalize(path)
+            .map_err(|e| Failure::new(ExitCode::Environment, format!("{}: {e}", path.display())))
+    };
+    let (canonical, trusted) = (real(inputs.root)?, real(inputs.trusted)?);
     let kept = || inputs.files.iter().filter(|f| !inputs.exclude.matches(f));
     let configs = inputs
         .tsconfigs
         .iter()
         .chain(kept().filter(|f| is_tsconfig(f)));
-    let chains = tsconfig::read(inputs.root, configs);
+    let chains = tsconfig::read(inputs.root, &trusted, configs);
+    let from_trusted = |path: &Path| {
+        let relative = path.strip_prefix(&trusted).unwrap_or(path);
+        relative.to_string_lossy().replace('\\', "/")
+    };
+
     let is_manifest = |file: &&String| name_of(file) == "package.json";
-    let packages: BTreeSet<String> = kept()
-        .filter(is_manifest)
-        .filter_map(|f| package_name(&inputs.root.join(f)))
+    let mut broken = chains.broken;
+    let mut packages = BTreeSet::new();
+    let mut fingerprint: BTreeMap<String, String> = chains
+        .files
+        .iter()
+        .map(|(path, digest)| (from_trusted(path), digest.clone()))
         .collect();
-    let resolvers = Resolvers::new(inputs.root, inputs.tsconfigs);
+    for file in kept().filter(is_manifest) {
+        let manifest = read_confined(&trusted, &inputs.root.join(file))
+            .and_then(|(path, bytes)| Ok((package_name(&bytes)?, path, bytes)));
+        match manifest {
+            Ok((name, path, bytes)) => {
+                packages.extend(name);
+                fingerprint.insert(from_trusted(&path), config::md5_hex(&bytes));
+            }
+            Err(why) => broken.push(format!("{file}: {why}")),
+        }
+    }
+    // The resolver follows a chain wherever it leads, so it gets none when one leaves.
+    let resolvers = if chains.escaped {
+        Resolvers::without_tsconfig()
+    } else {
+        Resolvers::new(inputs.root, inputs.tsconfigs)
+    };
 
     let shaping = chains
         .files
-        .iter()
+        .keys()
         .filter_map(|path| project_relative(&canonical, path))
         .chain(kept().filter(is_manifest).cloned())
         .collect();
     let mut graph = Graph {
         nodes: BTreeMap::new(),
-        broken: chains.broken,
+        broken,
         shaping,
+        fingerprint,
     };
     let reader = Reader {
         inputs,
         canonical,
+        trusted,
         aliases: chains.aliases,
         packages,
         resolvers,
@@ -108,11 +143,16 @@ pub fn build(inputs: &Inputs) -> Result<Graph, Failure> {
     // By waves: the files of one are read together, what they import makes the next.
     let mut seen: BTreeSet<String> = inputs.entries.iter().cloned().collect();
     let mut wave: Vec<String> = seen.iter().cloned().collect();
+    let mut unread = Vec::new();
     while !wave.is_empty() {
         let mut found = Vec::new();
         for (file, node) in in_parallel(&wave, |file| reader.read(file)) {
-            let Some(node) = node else {
-                continue;
+            let node = match node {
+                Ok(node) => node,
+                Err(why) => {
+                    unread.push(format!("{file}: {why}"));
+                    continue;
+                }
             };
             for target in &node.imports {
                 if !inputs.exclude.matches(target) && seen.insert(target.clone()) {
@@ -123,6 +163,9 @@ pub fn build(inputs: &Inputs) -> Result<Graph, Failure> {
         }
         wave = found;
     }
+    // The workers finish in no fixed order.
+    unread.sort();
+    graph.broken.append(&mut unread);
     Ok(graph)
 }
 
@@ -153,30 +196,35 @@ fn in_parallel<T: Send>(items: &[String], work: impl Fn(&str) -> T + Sync) -> Ve
 struct Reader<'a> {
     inputs: &'a Inputs<'a>,
     canonical: PathBuf,
+    trusted: PathBuf,
     aliases: BTreeSet<String>,
     packages: BTreeSet<String>,
     resolvers: Resolvers,
 }
 
 impl Reader<'_> {
-    /// `None` when `file` is not on disk.
-    fn read(&self, file: &str) -> Option<Node> {
+    /// `Err` says why `file`, which was listed or imported, cannot be read.
+    fn read(&self, file: &str) -> Result<Node, String> {
         let path = file
             .split('/')
             .fold(self.inputs.root.to_path_buf(), |path, part| path.join(part));
-        if !path.is_file() {
-            return None;
-        }
+        let real = confined(&self.trusted, &path)?;
         let mut node = Node::default();
-        let Ok(source_type) = SourceType::from_path(&path) else {
-            return Some(node);
-        };
-        let source = match fs::read_to_string(&path) {
+        let source_type = SourceType::from_path(&path).ok();
+        if source_type.is_none() && self.inputs.symbols.is_empty() {
+            return Ok(node);
+        }
+        let source = match String::from_utf8(fs::read(real).map_err(|e| e.to_string())?) {
             Ok(source) => source,
             Err(e) => {
-                node.parse_error = Some(e.to_string());
-                return Some(node);
+                node.parse_error = source_type.map(|_| e.to_string());
+                return Ok(node);
             }
+        };
+        let mut symbols = self.inputs.symbols.iter();
+        node.mention = symbols.find(|symbol| holds_word(&source, symbol)).cloned();
+        let Some(source_type) = source_type else {
+            return Ok(node);
         };
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, &source, source_type).parse();
@@ -216,8 +264,39 @@ impl Reader<'_> {
             node.borrowed += usize::from(borrowed && !inside.is_empty());
             node.imports.extend(inside);
         }
-        Some(node)
+        Ok(node)
     }
+}
+
+const OUTSIDE: &str = "leads outside the checkout";
+
+/// The real path of `path`, refused when a link or `..` takes it out of `trusted`, which is
+/// canonical.
+fn confined(trusted: &Path, path: &Path) -> Result<PathBuf, String> {
+    let real = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    if real.starts_with(trusted) {
+        Ok(real)
+    } else {
+        Err(OUTSIDE.to_string())
+    }
+}
+
+/// The real path and the bytes of a file that `confined` accepts.
+pub(crate) fn read_confined(trusted: &Path, path: &Path) -> Result<(PathBuf, Vec<u8>), String> {
+    let real = confined(trusted, path)?;
+    let bytes = fs::read(&real).map_err(|e| e.to_string())?;
+    Ok((real, bytes))
+}
+
+pub(crate) fn left_the_checkout(why: &str) -> bool {
+    why == OUTSIDE
+}
+
+fn holds_word(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(at, _)| {
+        !text[..at].chars().next_back().is_some_and(is_word)
+            && !text[at + word.len()..].chars().next().is_some_and(is_word)
+    })
 }
 
 fn name_of(file: &str) -> &str {
@@ -234,9 +313,12 @@ pub(crate) fn shapes_resolution(file: &str) -> bool {
     is_tsconfig(file) || name_of(file) == "package.json"
 }
 
-fn package_name(manifest: &Path) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_slice(&fs::read(manifest).ok()?).ok()?;
-    Some(value.get("name")?.as_str()?.to_string())
+/// `Ok(None)` only for a manifest that reads as JSON and declares no name.
+fn package_name(manifest: &[u8]) -> Result<Option<String>, String> {
+    let json = manifest.strip_prefix(b"\xef\xbb\xbf").unwrap_or(manifest);
+    let value: serde_json::Value = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+    let name = value.get("name").and_then(serde_json::Value::as_str);
+    Ok(name.map(str::to_string))
 }
 
 /// Whether an unresolved `spec` hides project code rather than an absent package.
@@ -279,7 +361,7 @@ struct Resolvers {
 
 impl Resolvers {
     fn new(root: &Path, tsconfigs: &[String]) -> Resolvers {
-        let auto = Resolver::new(options(TsconfigDiscovery::Auto));
+        let auto = Resolver::new(options(Some(TsconfigDiscovery::Auto)));
         let declared = tsconfigs
             .iter()
             .map(|config| {
@@ -290,11 +372,18 @@ impl Resolvers {
                 });
                 (
                     folder.to_string(),
-                    auto.clone_with_options(options(discovery)),
+                    auto.clone_with_options(options(Some(discovery))),
                 )
             })
             .collect();
         Resolvers { auto, declared }
+    }
+
+    fn without_tsconfig() -> Resolvers {
+        Resolvers {
+            auto: Resolver::new(options(None)),
+            declared: Vec::new(),
+        }
     }
 
     /// Every file `spec` may stand for, and whether only the `tsconfig` of another folder gave
@@ -332,7 +421,7 @@ fn union<'a>(
     found
 }
 
-fn options(tsconfig: TsconfigDiscovery) -> ResolveOptions {
+fn options(tsconfig: Option<TsconfigDiscovery>) -> ResolveOptions {
     let list = |items: &[&str]| items.iter().map(|i| i.to_string()).collect::<Vec<_>>();
     let alias = |from: &str, to: &[&str]| (from.to_string(), list(to));
     ResolveOptions {
@@ -348,7 +437,7 @@ fn options(tsconfig: TsconfigDiscovery) -> ResolveOptions {
         condition_names: list(&["bun", "import", "require", "node", "default"]),
         main_fields: list(&["module", "main"]),
         builtin_modules: true,
-        tsconfig: Some(tsconfig),
+        tsconfig,
         ..ResolveOptions::default()
     }
 }
