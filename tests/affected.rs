@@ -981,6 +981,37 @@ fn a_deletion_an_earlier_graph_does_not_know_is_a_change_nobody_imports() {
 }
 
 #[test]
+fn an_import_that_lands_outside_the_checkout_asks_for_the_gate() {
+    let config = CONFIG.replace(r#""**/*.ts", "**/*.js", "**/*.json""#, r#""src/*.ts""#);
+    let shop = Shop::with(
+        "affected-outward",
+        &[
+            ("dokimasia.toml", config.as_str()),
+            ("src/core.ts", "export const core = 1\n"),
+            ("tests/linked.test.ts", "import '../src/shared/far'\n"),
+            ("tests/climbing.test.ts", "import '../../outside/far'\n"),
+            ("tests/installed.test.ts", "import 'pkg'\n"),
+        ],
+    );
+    let top = shop.repo.parent().unwrap().to_path_buf();
+    fs::create_dir_all(top.join("outside")).unwrap();
+    fs::write(top.join("outside").join("far.ts"), "export const far = 1\n").unwrap();
+    link_dir(&shop.repo.join("src").join("shared"), &top.join("outside"));
+    // An installed package is not project code, wherever it is installed.
+    let package = top.join("node_modules").join("pkg");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(package.join("index.js"), "module.exports = 1\n").unwrap();
+
+    let ran = shop.run(&["src/core.ts"]);
+    assert_eq!(ran.scope(), "gate", "{}", ran.envelope);
+    for file in ["tests/linked.test.ts", "tests/climbing.test.ts"] {
+        let reason = format!("{file}: line 1:");
+        assert!(ran.reasons().contains(&reason), "{}", ran.reasons());
+    }
+    assert!(!ran.reasons().contains("installed"), "{}", ran.reasons());
+}
+
+#[test]
 fn a_root_test_using_the_alias_of_a_sub_folder_is_targeted() {
     let config = format!("{CONFIG}tsconfig = [\"app/tsconfig.web.json\"]\n");
     let shop = Shop::with(

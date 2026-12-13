@@ -36,7 +36,8 @@ pub struct Node {
     /// Specifiers that only the `tsconfig` of another folder resolves.
     pub borrowed: usize,
     pub parse_error: Option<String>,
-    /// Specifiers naming project code that no configuration resolves.
+    /// Specifiers naming project code that no configuration resolves, and those leading out of
+    /// the checkout.
     pub unresolved: Vec<String>,
     /// For a file that reads files as text: the strings that may name one, with their line.
     pub literals: Vec<(u32, String)>,
@@ -257,10 +258,18 @@ impl Reader<'_> {
                 }
                 continue;
             };
-            let inside: Vec<String> = targets
-                .iter()
-                .filter_map(|target| project_relative(&self.canonical, target))
-                .collect();
+            let mut inside = Vec::new();
+            let mut outside = false;
+            for target in &targets {
+                match project_relative(&self.canonical, target) {
+                    Some(found) => inside.push(found),
+                    None => outside |= is_foreign(&self.trusted, target),
+                }
+            }
+            if outside {
+                node.unresolved
+                    .push(format!("line {}: {spec:?} {OUTSIDE}", line(at)));
+            }
             node.borrowed += usize::from(borrowed && !inside.is_empty());
             node.imports.extend(inside);
         }
@@ -286,6 +295,13 @@ pub(crate) fn read_confined(trusted: &Path, path: &Path) -> Result<(PathBuf, Vec
     let real = confined(trusted, path)?;
     let bytes = fs::read(&real).map_err(|e| e.to_string())?;
     Ok((real, bytes))
+}
+
+/// Code that no run can follow: really outside `trusted`, and no installed package.
+fn is_foreign(trusted: &Path, target: &Path) -> bool {
+    fs::canonicalize(target).is_ok_and(|real| {
+        !real.starts_with(trusted) && !real.components().any(|c| c.as_os_str() == "node_modules")
+    })
 }
 
 pub(crate) fn left_the_checkout(why: &str) -> bool {
