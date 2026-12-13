@@ -574,6 +574,34 @@ fn carry_is_seeded_from_the_store_first_and_the_source_git_dir_is_never_written(
 }
 
 #[test]
+fn status_without_a_summary_prints_a_multi_line_reason_on_one_line() {
+    let bench = Bench::new(
+        "status-reason",
+        &format!("[gate]\nsteps = [{}]\n", step("ok", &["exit", "0"])),
+    );
+    let ran = bench.run(&["gate", "--no-lot"]);
+    assert_eq!(ran.code, 0, "{}", ran.envelope);
+    let id = run_id(&ran);
+    fs::remove_file(bench.runs(&id, "summary.txt")).unwrap();
+    let path = bench.runs(&id, "verdict.json");
+    let mut verdict: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    verdict["reason"] = Value::from("boom\nsecond\r\nthird");
+    fs::write(&path, verdict.to_string()).unwrap();
+
+    let output = bench
+        .spawn(&["gate", "status", &id])
+        .wait_with_output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "{stdout}");
+    assert_eq!(
+        lines[0],
+        format!("dokimasia gate {id}  ERROR  boom second  third")
+    );
+}
+
+#[test]
 fn status_reads_back_the_summary_and_the_exit_code() {
     let bench = Bench::new(
         "status",

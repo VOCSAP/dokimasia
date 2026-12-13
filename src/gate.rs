@@ -1104,7 +1104,7 @@ pub fn status(run_id: &str, json: Option<&Path>) -> Result<ExitCode, Failure> {
     let code = exit_code(verdict["exit_code"].as_u64().unwrap_or(130));
     let mut lines: Vec<String> = match fs::read_to_string(files.summary()) {
         Ok(text) => text.lines().map(str::to_string).collect(),
-        Err(_) => vec![
+        Err(_) => contract::single_lines(vec![
             format!(
                 "dokimasia gate {run_id}  ERROR  {}",
                 verdict["reason"].as_str().unwrap_or("no summary")
@@ -1115,7 +1115,7 @@ pub fn status(run_id: &str, json: Option<&Path>) -> Result<ExitCode, Failure> {
                 verdict["cleanup"]["work_dir"].as_str().unwrap_or("")
             ),
             format!("verdict  {}", files.verdict().display()),
-        ],
+        ]),
     };
     if reconciled == state::Reconciled::Disappeared {
         lines.insert(
