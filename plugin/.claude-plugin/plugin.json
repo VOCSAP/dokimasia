@@ -4,5 +4,6 @@
   "author": {
     "name": "Dokimasia contributors"
   },
-  "description": "Deterministic verification runs for coding agents."
+  "description": "Deterministic verification runs for coding agents.",
+  "license": "MIT OR Apache-2.0"
 }

@@ -96,3 +96,7 @@ The tests create directories under the temp directory and never delete them. Poi
 ```sh
 TEMP=/path/to/disposable TMP=/path/to/disposable TMPDIR=/path/to/disposable cargo test
 ```
+
+## License
+
+Licensed under either the [Apache License, Version 2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT), at your option.
