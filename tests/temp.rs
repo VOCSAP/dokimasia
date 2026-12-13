@@ -334,9 +334,19 @@ fn a_provider_folder_that_is_a_link_is_refused_before_anything_is_written() {
         remove: argv(&[probe.as_os_str(), "scratch-refuse".as_ref()]),
     };
 
-    let failure = create(Some(&provider), &root, LIMIT).unwrap_err();
+    let (files, mut state) = run_state("linked-provider-run");
+    let failure =
+        WorkDir::create(Some(&provider), &root, LIMIT, None, &files, &mut state).unwrap_err();
     assert_eq!(failure.code, ExitCode::Environment, "{}", failure.reason);
-    assert!(failure.reason.contains("link"), "{}", failure.reason);
+    let cleanup = recorded(&files);
+    assert_eq!(cleanup.status, CleanupStatus::Left);
+    assert_eq!(cleanup.operator_command, None);
+    let link = cleanup.work_dir.unwrap();
+    let reason = cleanup.reason.unwrap();
+    let target_name = target.file_name().unwrap().to_string_lossy().into_owned();
+    for part in [link.as_str(), "link", &target_name] {
+        assert!(reason.contains(part), "{part}: {reason}");
+    }
     let failure =
         dokimasia::temp::create_persistent(Some(&provider), &root, LIMIT, None).unwrap_err();
     assert_eq!(failure.code, ExitCode::Environment, "{}", failure.reason);

@@ -49,7 +49,9 @@ impl WorkDir {
     /// machine's provider. The folder is set in `state.work_dir` and the state written before
     /// this returns. A folder under `refuse_under` is refused before anything is written in
     /// it: a provider folder there is left to its owner, neither used nor removed, and
-    /// recorded in the state as a `left` cleanup with the provider's remove command.
+    /// recorded in the state as a `left` cleanup with the provider's remove command. A provider
+    /// folder that is a link or junction is refused too, but without a remove command, which
+    /// could follow the link: the reason names the path and, when readable, its target.
     pub fn create(
         provider: Option<&ScratchProvider>,
         fallback_root: &Path,
@@ -232,16 +234,20 @@ fn make(
         operator_command,
     };
     if fs::symlink_metadata(&path).is_ok_and(|meta| is_link(&meta)) {
+        let target = fs::read_link(&path)
+            .map(|target| format!(" to {}", target.display()))
+            .unwrap_or_default();
+        let reason = format!(
+            "{}: a link or junction{target}, refused: inspect it by hand",
+            path.display()
+        );
         // No remove command: a removal could follow the link.
         return Err(Refused {
+            left: Some(left(&reason, None)),
             failure: Failure::new(
                 ExitCode::Environment,
-                format!(
-                    "scratch provider create: {}: a link or junction, refused",
-                    path.display()
-                ),
+                format!("scratch provider create: {reason}"),
             ),
-            left: Some(left("a link or junction: refused, not used", None)),
         });
     }
     if let Err(failure) = refuse_inside(&path, refuse_under) {
