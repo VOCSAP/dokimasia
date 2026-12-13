@@ -147,6 +147,8 @@ fn literal_heredoc(chars: &mut Peekable<Chars>) -> Option<()> {
         match chars.next()? {
             '\n' if line == delimiter => break,
             '\n' => line.clear(),
+            // Bash 5.3 ends a heredoc inside `$(` at such a line and runs what follows.
+            ')' if line.starts_with(&delimiter) => return None,
             c => line.push(c),
         }
     }
@@ -278,6 +280,9 @@ mod tests {
             "m \"$(cat <<'EOF' | sh\ntext\nEOF\n)\"",
             "m \"$(cat <<'EOF'\ntext\nEOF\nrm x\n)\"",
             "m \"$(cat <<'EOF'\ntext\nEOF)\"",
+            "m \"$(cat <<'EOF'\nEOF)\"; cd x; y=\"\nEOF\n)\"",
+            "m \"$(cat <<'EOF'\nEOF )\nEOF\n)\"",
+            "m \"$(cat <<'EOF'\nEOFx)\nEOF\n)\"",
             "m \"$(cat <<'EOF'\ntext\n)\"",
             "m \"$(cat <<'EOF'\ntext\nEOF\n) more\"",
             "m \"see $(cat <<'EOF'\ntext\nEOF\n)\"",
