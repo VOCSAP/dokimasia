@@ -170,6 +170,9 @@ fn judge(argv: Vec<String>, run: Run, timeout_s: u32) -> (ExitCode, RunReport) {
             report.exit = Some(code);
             if code != 0 || report.fail > 0 {
                 ExitCode::Red
+            } else if summary.is_some_and(|s| s.pass == 0 && s.fail == 0) {
+                report.reason = Some("0 tests ran".to_string());
+                ExitCode::Environment
             } else if summary.is_some() {
                 ExitCode::Green
             } else {

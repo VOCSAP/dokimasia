@@ -799,6 +799,15 @@ fn a_file_monitor_set_in_the_repository_is_never_run() {
 }
 
 #[test]
+fn a_run_that_executes_no_test_is_not_green() {
+    let shop = runnable("affected-run-empty", "", "");
+    let ran = shop.run(&["src/util.ts", "--run"]);
+    assert_eq!(ran.code, 3, "{}", ran.envelope);
+    let run = &ran.envelope["result"]["run"];
+    assert_eq!(run["reason"], "0 tests ran", "{run}");
+}
+
+#[test]
 fn a_root_test_using_the_alias_of_a_sub_folder_is_targeted() {
     let config = format!("{CONFIG}tsconfig = [\"app/tsconfig.web.json\"]\n");
     let shop = Shop::with(
