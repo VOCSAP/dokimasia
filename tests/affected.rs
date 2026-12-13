@@ -817,6 +817,15 @@ fn test_globs_that_match_no_file_are_a_configuration_error() {
 }
 
 #[test]
+fn a_deletion_no_earlier_run_saw_asks_for_the_gate_whatever_the_globs() {
+    let shop = Shop::new("affected-gone");
+    shop.rename("ci/build.yml", "ci/build.old");
+    let ran = shop.run(&["ci/build.yml"]);
+    assert_eq!(ran.scope(), "gate", "{}", ran.envelope);
+    assert!(ran.reasons().contains("ci/build.yml"), "{}", ran.reasons());
+}
+
+#[test]
 fn a_run_that_executes_no_test_is_not_green() {
     let shop = runnable("affected-run-empty", "", "");
     let ran = shop.run(&["src/util.ts", "--run"]);

@@ -266,14 +266,11 @@ pub fn run(target: &Target, cwd: &Path, request: &Request) -> Result<Report, Fai
         include_wide: request.wide,
         mentions: &mentions(target.root, &tests, &request.symbols),
     })?;
-    // A file that could be imported and that no earlier run saw: its importers are unknown.
+    // No earlier run saw it, so what reached it is unknown, whatever the globs say of it.
     reasons.extend(
         gone.iter()
             .filter(|file| {
-                !exclude.matches(file)
-                    && !test_globs.matches(file)
-                    && (sources.matches(file) || helpers.matches(file))
-                    && !previous.as_ref().is_some_and(|p| p.knows(file))
+                !test_globs.matches(file) && !previous.as_ref().is_some_and(|p| p.knows(file))
             })
             .map(|file| format!("{file}: gone, and no previous graph tells what reached it")),
     );
