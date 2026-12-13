@@ -19,6 +19,8 @@ pub struct Inputs<'a> {
     /// Every existing file of the project.
     pub files: &'a [String],
     pub helpers: &'a Globs,
+    /// Files the graph reaches but does not read.
+    pub exclude: &'a Globs,
     pub rules: &'a [Rule],
     pub wide: &'a Globs,
     pub include_wide: bool,
@@ -82,6 +84,11 @@ pub fn select(inputs: &Inputs) -> Result<Selection, Failure> {
 
     // A file no test reaches carries no test, so what it hides cannot matter.
     for file in reachable(graph, inputs.tests.iter()) {
+        if inputs.exclude.matches(&file) {
+            selection.gate.push(format!(
+                "{file}: a test reaches it and affected.exclude leaves it unread"
+            ));
+        }
         let Some(node) = graph.nodes.get(&file) else {
             continue;
         };

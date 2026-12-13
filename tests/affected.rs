@@ -860,6 +860,23 @@ fn a_deletion_no_earlier_run_saw_asks_for_the_gate_whatever_the_globs() {
 }
 
 #[test]
+fn an_excluded_file_a_test_reaches_asks_for_the_gate() {
+    let config = CONFIG.replace("**/node_modules/**", "out/**");
+    let shop = Shop::with(
+        "affected-excluded",
+        &[
+            ("dokimasia.toml", config.as_str()),
+            ("src/core.ts", "export const core = 1\n"),
+            ("out/bridge.js", "export * from '../src/core'\n"),
+            ("tests/a.test.ts", "import '../out/bridge.js'\n"),
+        ],
+    );
+    let ran = shop.run(&["src/core.ts"]);
+    assert_eq!(ran.scope(), "gate", "{}", ran.envelope);
+    assert!(ran.reasons().contains("out/bridge.js"), "{}", ran.reasons());
+}
+
+#[test]
 fn a_manifest_that_cannot_be_read_asks_for_the_gate() {
     let shop = Shop::with(
         "affected-manifest",

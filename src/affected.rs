@@ -267,6 +267,7 @@ pub fn run(target: &Target, cwd: &Path, request: &Request) -> Result<Report, Fai
         tests: &tests,
         files: &files,
         helpers: &helpers,
+        exclude: &exclude,
         rules: &affected.rules,
         wide: &wide,
         include_wide: request.wide,
