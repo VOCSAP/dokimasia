@@ -207,17 +207,12 @@ pub fn run(
         tests: request.tests.clone(),
     };
     let home = state::home()?;
+    state::refuse_home_in_source(&home, &[cwd, target.root])?;
     let provider = user_config::load(&home)?
         .and_then(|loaded| loaded.config.scratch)
         .and_then(|scratch| scratch.provider());
     let source = Source::open(target.root)?;
     let source_top = temp::resolved(source.root());
-    if temp::resolved(&home).starts_with(&source_top) {
-        return Err(usage(format!(
-            "DOKIMASIA_HOME {} is inside the source checkout",
-            home.display()
-        )));
-    }
     let prefix = lot::project_prefix(&source, target.root)?;
     let base = source.rev_parse(request.base.as_deref().unwrap_or("HEAD"))?;
     let (_, manifest) = clone::resolve_lot(

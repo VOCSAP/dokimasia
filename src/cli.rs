@@ -236,8 +236,10 @@ struct Opened {
 
 pub fn run(cli: Cli) -> Result<ExitCode, Failure> {
     let started = (SystemTime::now(), Instant::now());
-    if let (Command::Gate(_) | Command::Mutate(_) | Command::Affected(_), Some(json)) =
-        (&cli.command, &cli.json)
+    if let (
+        Command::Gate(_) | Command::Mutate(_) | Command::Affected(_) | Command::Ci(_),
+        Some(json),
+    ) = (&cli.command, &cli.json)
     {
         gate::refuse_json_in_source(&current_dir()?, json)?;
     }
@@ -283,10 +285,8 @@ fn execute(
             Ok(ExitCode::Green)
         }
         Command::Doctor => {
-            let opened = config::discover(&cwd)
-                .ok()
-                .map(|path| open_config(&path))
-                .transpose();
+            let found = config::discover(&cwd).ok();
+            let opened = found.as_deref().map(open_config).transpose();
             let project = match &opened {
                 Ok(o) => Ok(o.as_ref().map(|o| doctor::Project {
                     root: &o.root,
@@ -296,6 +296,10 @@ fn execute(
             };
             let run_id = state::new_run_id("doctor", started.0);
             let home = state::home();
+            if let Ok(home) = &home {
+                let root = found.as_deref().and_then(Path::parent).unwrap_or(&cwd);
+                state::refuse_home_in_source(home, &[&cwd, root])?;
+            }
             let user = match &home {
                 Ok(home) => match user_config::load(home) {
                     Ok(Some(loaded)) => doctor::UserSource::Loaded(loaded),
@@ -441,15 +445,7 @@ fn execute(
         Command::Ci(CiCommand::Status { sha, wait, timeout }) => {
             let opened = open_project(&cwd, project)?;
             let home = state::home()?;
-            if hook::inside_repository_of(&home, &[&cwd, &opened.root]) {
-                return Err(Failure::new(
-                    ExitCode::Usage,
-                    format!(
-                        "DOKIMASIA_HOME {} is inside the source checkout",
-                        home.display()
-                    ),
-                ));
-            }
+            state::refuse_home_in_source(&home, &[&cwd, &opened.root])?;
             let files = state::RunFiles::new(&state::runs_dir(&home), run_id);
             // A Ctrl-C can end a gh child before the flag is read: the run is interrupted
             // whatever that child's exit said.
@@ -492,8 +488,10 @@ fn execute(
         }
         Command::Lot(command) => {
             let opened = open_project(&cwd, project)?;
+            let home = state::home()?;
+            state::refuse_home_in_source(&home, &[&cwd, &opened.root])?;
             let store = lot::Store {
-                dir: state::home()?.join("lots"),
+                dir: home.join("lots"),
                 project_id: opened.project.id.clone(),
             };
             match command {

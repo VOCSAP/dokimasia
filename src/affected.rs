@@ -15,7 +15,7 @@ use crate::graph::{self, Graph};
 use crate::incidence::{self, Incidence};
 use crate::select::{self, Selection};
 use crate::selected_run::{self, RunReport};
-use crate::{lot, state, temp};
+use crate::{lot, state};
 
 pub const KIND: &str = "affected";
 
@@ -140,13 +140,8 @@ pub fn run(target: &Target, cwd: &Path, request: &Request) -> Result<Report, Fai
         return Err(usage(format!("--symbol {symbol:?}: not an identifier")));
     }
     let home = state::home()?;
+    state::refuse_home_in_source(&home, &[cwd, target.root])?;
     let source = Source::open(target.root)?;
-    if temp::resolved(&home).starts_with(temp::resolved(source.root())) {
-        return Err(usage(format!(
-            "DOKIMASIA_HOME {} is inside the source checkout",
-            home.display()
-        )));
-    }
 
     let prefix = lot::project_prefix(&source, target.root)?;
     let listed: BTreeSet<String> = lot::under_prefix(source.listed_files()?, &prefix)

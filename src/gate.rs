@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::clone::{self, git_path, plain_relative};
-use crate::config::{Config, md5_hex};
+use crate::config::{self, Config, md5_hex};
 use crate::contract::{
     self, Cleanup, CleanupStatus, Envelope, ExitCode, Failure, Project, SUMMARY_LINES, TOOL_VERSION,
 };
@@ -258,24 +258,37 @@ fn refuse_metacharacters(work: &Path) -> Result<(), Failure> {
     }
 }
 
-/// `--json` under the checkout of the repository holding `cwd`, or under its git dir, is
-/// refused: nothing is written there, not even the result. The caller must then not
-/// write a failure envelope either. Outside any repository there is no source to protect.
+/// `--json` under a checkout, or under its git dir, is refused: nothing is written there,
+/// not even the result. The caller must then not write a failure envelope either. The
+/// checkouts are the repositories holding `cwd` and the config above it; outside any
+/// repository there is no source to protect.
 pub fn refuse_json_in_source(cwd: &Path, json: &Path) -> Result<(), Failure> {
-    let Ok(source) = Source::open(cwd) else {
-        return Ok(());
-    };
     let target = temp::resolved(&cwd.join(json));
-    for dir in [canonical(source.root()), canonical(&source.git_dir()?)] {
-        if target.starts_with(&dir) {
-            return Err(usage(format!(
-                "--json {}: inside the source {}, where dokimasia writes nothing",
-                json.display(),
-                dir.display()
-            )));
+    let config = config::discover(cwd).ok();
+    let clients = [Some(cwd), config.as_deref().and_then(Path::parent)];
+    for root in clients
+        .into_iter()
+        .flatten()
+        .filter_map(state::repository_root)
+    {
+        for dir in [linked_git_dir(&root), Some(root)].into_iter().flatten() {
+            if target.starts_with(&dir) {
+                return Err(usage(format!(
+                    "--json {}: inside the source {}, where dokimasia writes nothing",
+                    json.display(),
+                    dir.display()
+                )));
+            }
         }
     }
     Ok(())
+}
+
+/// The git dir a `.git` file names, as in a linked worktree or a submodule.
+fn linked_git_dir(root: &Path) -> Option<PathBuf> {
+    let marker = fs::read_to_string(root.join(".git")).ok()?;
+    let dir = marker.strip_prefix("gitdir:")?.trim();
+    Some(temp::resolved(&root.join(dir)))
 }
 
 fn canonical(path: &Path) -> PathBuf {
@@ -297,17 +310,12 @@ pub fn run(
     let planned = plan(gated.config)?;
     let carry = carry_names(gated.config)?;
     let home = state::home()?;
+    state::refuse_home_in_source(&home, &[cwd, gated.root])?;
     let provider = user_config::load(&home)?
         .and_then(|loaded| loaded.config.scratch)
         .and_then(|scratch| scratch.provider());
     let source = Source::open(gated.root)?;
     let source_top = canonical(source.root());
-    if inside(&home, &source_top) {
-        return Err(usage(format!(
-            "DOKIMASIA_HOME {} is inside the source checkout",
-            home.display()
-        )));
-    }
     let prefix = lot::project_prefix(&source, gated.root)?;
     let checkout_head = source.rev_parse("HEAD")?;
     let base = source.rev_parse(request.base.as_deref().unwrap_or("HEAD"))?;

@@ -21,7 +21,6 @@ use crate::lock::{self, Lock};
 use crate::runner::Cancel;
 use crate::shell::{self, Command, Word};
 use crate::state;
-use crate::temp;
 
 /// Bounds the whole call, a git child included: the confinement of the runner kills it when
 /// this process ends.
@@ -404,22 +403,10 @@ fn load(file: &Path) -> Option<Config> {
     Some(config)
 }
 
-/// Whether `path` lies in the repository holding one of `dirs`, links followed. The repository
-/// is found by its `.git` marker: the answer does not depend on git being able to run.
-pub(crate) fn inside_repository_of(path: &Path, dirs: &[&Path]) -> bool {
-    let target = temp::resolved(path);
-    dirs.iter().any(|dir| {
-        temp::resolved(dir)
-            .ancestors()
-            .find(|above| above.join(".git").exists())
-            .is_some_and(|root| target.starts_with(root))
-    })
-}
-
 /// `None`, with nothing created, when the state directory lies in a repository of `clients`.
 fn locked_state(clients: &[&Path]) -> Option<(Lock, PathBuf)> {
     let dir = state::home().ok()?.join("hooks");
-    if inside_repository_of(&dir, clients) {
+    if state::inside_repository_of(&dir, clients) {
         return None;
     }
     let lock = lock::acquire(

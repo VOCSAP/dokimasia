@@ -1,0 +1,240 @@
+mod common;
+
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use common::scratch;
+
+const CONFIG: &str = "schema = 1\n\
+    [gate]\nsteps = [{ name = \"ok\", argv = ['git', '--version'] }]\n\
+    [mutate]\ntest_argv = ['git', '--version']\ntest_arg_pattern = '^t'\n\
+    [affected]\ntests = ['t/**']\n\
+    [ci]\nprovider = \"github\"\nworkflows = ['build']\n";
+
+/// Every command that writes under the state home.
+const COMMANDS: [&[&str]; 7] = [
+    &["doctor"],
+    &["lot", "freeze", "one", "a.txt"],
+    &["lot", "check", "one"],
+    &["gate", "--no-lot"],
+    &["mutate", "--mutant", "a.txt:alpha=>beta", "--test", "t"],
+    &["affected", "a.txt"],
+    &["ci", "status"],
+];
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "-c",
+            "user.name=probe",
+            "-c",
+            "user.email=probe@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn link_dir(link: &Path, target: &Path) {
+    #[cfg(windows)]
+    {
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap()
+            .status;
+        assert!(status.success(), "mklink /J failed");
+    }
+    #[cfg(not(windows))]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+struct Bench {
+    top: PathBuf,
+    repo: PathBuf,
+    /// An empty directory: the `PATH` of a run without git.
+    empty: PathBuf,
+}
+
+impl Bench {
+    fn new(name: &str) -> Bench {
+        let top = scratch(name);
+        let bench = Bench {
+            repo: top.join("repo"),
+            empty: top.join("empty"),
+            top,
+        };
+        fs::create_dir_all(&bench.repo).unwrap();
+        fs::create_dir_all(&bench.empty).unwrap();
+        git(&bench.repo, &["init", "-q"]);
+        fs::write(bench.repo.join("dokimasia.toml"), CONFIG).unwrap();
+        fs::write(bench.repo.join("a.txt"), "alpha\n").unwrap();
+        git(&bench.repo, &["add", "-A"]);
+        git(&bench.repo, &["commit", "-q", "-m", "base"]);
+        bench
+    }
+
+    fn path(&self, with_git: bool) -> OsString {
+        match with_git {
+            true => env::var_os("PATH").unwrap(),
+            false => self.empty.clone().into_os_string(),
+        }
+    }
+
+    /// Exit code and stderr.
+    fn run(&self, cwd: &Path, home: &Path, with_git: bool, args: &[&str]) -> (i32, String) {
+        let output = Command::new(env!("CARGO_BIN_EXE_dokimasia"))
+            .args(args)
+            .current_dir(cwd)
+            .env("DOKIMASIA_HOME", home)
+            .env("PATH", self.path(with_git))
+            .output()
+            .unwrap();
+        (
+            output.status.code().unwrap(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+
+    /// Every entry of the checkout outside `.git`, and what git reports about it.
+    fn snapshot(&self) -> (Vec<PathBuf>, String) {
+        let mut entries = Vec::new();
+        let mut pending = vec![self.repo.clone()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_name() == ".git" {
+                    continue;
+                }
+                if entry.file_type().unwrap().is_dir() {
+                    pending.push(entry.path());
+                }
+                entries.push(entry.path());
+            }
+        }
+        entries.sort();
+        let status = git(
+            &self.repo,
+            &["status", "--porcelain", "--untracked-files=all"],
+        );
+        (entries, status)
+    }
+}
+
+#[test]
+fn a_state_home_inside_the_checkout_is_refused_by_every_command_that_writes() {
+    let bench = Bench::new("guard-home");
+    let linked = bench.top.join("linked");
+    link_dir(&linked, &bench.repo);
+    let before = bench.snapshot();
+    let mut failures = Vec::new();
+    for home in [bench.repo.join(".state"), linked.join(".state")] {
+        let reason = format!(
+            "DOKIMASIA_HOME {} is inside the source checkout",
+            home.display()
+        );
+        for args in COMMANDS {
+            for with_git in [true, false] {
+                let (code, stderr) = bench.run(&bench.repo, &home, with_git, args);
+                if code != 2 || !stderr.contains(&reason) {
+                    failures.push(format!("{args:?} git={with_git}: {code} {stderr}"));
+                }
+                if bench.snapshot() != before {
+                    failures.push(format!("{args:?} git={with_git}: the checkout changed"));
+                }
+                assert!(failures.is_empty(), "{failures:#?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_folder_of_the_state_home_that_links_into_the_checkout_is_refused() {
+    let bench = Bench::new("guard-linked");
+    for folder in ["runs", "lots", "work", "mirrors", "graph"] {
+        let held = bench.repo.join(folder);
+        fs::create_dir_all(&held).unwrap();
+        let home = bench.top.join(format!("home-{folder}"));
+        fs::create_dir_all(&home).unwrap();
+        link_dir(&home.join(folder), &held);
+        let reason = format!(
+            "{} is inside the source checkout",
+            home.join(folder).display()
+        );
+        for args in COMMANDS {
+            let (code, stderr) = bench.run(&bench.repo, &home, true, args);
+            assert_eq!(code, 2, "{folder} {args:?}: {stderr}");
+            assert!(stderr.contains(&reason), "{folder} {args:?}: {stderr}");
+            assert_eq!(fs::read_dir(&held).unwrap().count(), 0, "{folder} {args:?}");
+        }
+    }
+}
+
+/// The reason names the directory the target lies in: that refusal, not a later failure.
+fn refused_json(bench: &Bench, cwd: &Path, target: &Path, args: &[&str]) {
+    let home = bench.top.join("home");
+    for with_git in [true, false] {
+        let mut all = vec!["--json", target.to_str().unwrap()];
+        all.extend(args);
+        let (code, stderr) = bench.run(cwd, &home, with_git, &all);
+        assert_eq!(code, 2, "{args:?} git={with_git}: {stderr}");
+        assert!(
+            stderr.contains("where dokimasia writes nothing"),
+            "{args:?} git={with_git}: {stderr}"
+        );
+        assert!(!target.exists(), "{args:?} git={with_git}");
+        assert!(!home.exists(), "{args:?} git={with_git}");
+    }
+}
+
+#[test]
+fn json_inside_the_checkout_is_refused_and_never_written() {
+    let bench = Bench::new("guard-json");
+    for args in &COMMANDS[3..] {
+        refused_json(&bench, &bench.repo, &bench.repo.join("out.json"), args);
+    }
+    refused_json(
+        &bench,
+        &bench.repo,
+        &bench.repo.join(".git").join("out.json"),
+        &["ci", "status"],
+    );
+    // A repository below the config: only the project root reaches the one around it.
+    let vendored = bench.repo.join("vendored");
+    fs::create_dir_all(&vendored).unwrap();
+    git(&vendored, &["init", "-q"]);
+    refused_json(
+        &bench,
+        &vendored,
+        &bench.repo.join("out.json"),
+        &["ci", "status"],
+    );
+}
+
+#[test]
+fn json_inside_the_git_dir_of_a_linked_worktree_is_refused() {
+    let bench = Bench::new("guard-json-worktree");
+    let tree = bench.top.join("tree");
+    git(
+        &bench.repo,
+        &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
+    );
+    let git_dir = PathBuf::from(git(&tree, &["rev-parse", "--absolute-git-dir"]));
+    assert!(!git_dir.starts_with(&tree));
+    refused_json(&bench, &tree, &git_dir.join("out.json"), &["ci", "status"]);
+}

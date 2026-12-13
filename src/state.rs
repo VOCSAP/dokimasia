@@ -13,6 +13,7 @@ use crate::contract::{
     Cleanup, CleanupStatus, Envelope, ExitCode, Failure, Project, TOOL_VERSION, Verdict, schema_id,
     write_atomic, write_json_atomic,
 };
+use crate::temp;
 
 pub const HOME_ENV: &str = "DOKIMASIA_HOME";
 
@@ -45,6 +46,43 @@ pub fn home() -> Result<PathBuf, Failure> {
             format!("cannot locate the state directory: set {HOME_ENV}"),
         )
     })
+}
+
+/// The root of the repository holding `dir`, links followed. It is found by its `.git`
+/// marker: the answer does not depend on git being able to run.
+pub(crate) fn repository_root(dir: &Path) -> Option<PathBuf> {
+    temp::resolved(dir)
+        .ancestors()
+        .find(|above| above.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+/// Whether `path` lies in the repository holding one of `dirs`, links followed.
+pub(crate) fn inside_repository_of(path: &Path, dirs: &[&Path]) -> bool {
+    let target = temp::resolved(path);
+    dirs.iter()
+        .filter_map(|dir| repository_root(dir))
+        .any(|root| target.starts_with(root))
+}
+
+/// Refuses a state home that would write into the repository holding one of `clients`, by
+/// itself or through one of its folders. `hooks` is not listed: where it lands in a checkout
+/// the hook state is skipped and the command still answers.
+pub(crate) fn refuse_home_in_source(home: &Path, clients: &[&Path]) -> Result<(), Failure> {
+    for folder in ["", "runs", "lots", "work", "mirrors", "graph"] {
+        let path = home.join(folder);
+        if inside_repository_of(&path, clients) {
+            let what = match folder {
+                "" => format!("{HOME_ENV} {}", home.display()),
+                _ => path.display().to_string(),
+            };
+            return Err(Failure::new(
+                ExitCode::Usage,
+                format!("{what} is inside the source checkout"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn runs_dir(home: &Path) -> PathBuf {
