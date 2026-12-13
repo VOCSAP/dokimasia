@@ -37,7 +37,7 @@ dokimasia affected src/server.ts config/settings.json
 dokimasia affected --from-lot fix --run
 ```
 
-Lists the test files a change reaches: by import (`certain`), because a test reads a changed file as text or names a `--symbol` (`probable`), or because a rule or `--wide` says so (`declared`). Each entry carries the chain that explains it. `--run` runs them with `run_argv`, in the checkout, under a disposable TEMP; it exits 1 when they fail or pass `timeout_s`, and 3 when the runner reports that 0 tests ran. `affected.tests` matching no file is a configuration error (exit 2).
+Lists the test files a change reaches: by import (`certain`, or `probable` when a link of the chain is resolved only by the `tsconfig` of another folder), because a test reads a changed file as text or names a `--symbol` (`probable`), or because a rule or `--wide` says so (`declared`). Each entry carries the chain that explains it. `--run` runs them with `run_argv`, in the checkout, under a disposable TEMP; it exits 1 when they fail or pass `timeout_s`, and 3 when the runner reports that 0 tests ran. `affected.tests` matching no file is a configuration error (exit 2).
 
 The verdict is `gate` when the list cannot be trusted:
 

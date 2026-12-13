@@ -262,7 +262,7 @@ pub fn run(target: &Target, cwd: &Path, request: &Request) -> Result<Report, Fai
         rule_hits,
     } = select::select(&select::Inputs {
         graph: &graph,
-        previous: previous.as_ref().map(|p| &p.imports),
+        previous: previous.as_ref(),
         changed: &changed,
         tests: &tests,
         files: &files,

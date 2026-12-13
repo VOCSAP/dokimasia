@@ -7,13 +7,13 @@ use crate::config::Rule;
 use crate::contract::Failure;
 use crate::glob::Globs;
 use crate::graph::{self, Graph};
-use crate::incidence::Imports;
+use crate::incidence::Incidence;
 
 /// Every path is project relative, with forward slashes.
 pub struct Inputs<'a> {
     pub graph: &'a Graph,
-    /// Imports of the previous run, joined to those of `graph`.
-    pub previous: Option<&'a Imports>,
+    /// The previous run, whose imports are joined to those of `graph`.
+    pub previous: Option<&'a Incidence>,
     pub changed: &'a [String],
     pub tests: &'a BTreeSet<String>,
     /// Every existing file of the project.
@@ -55,6 +55,10 @@ impl Chosen {
             Via::Text | Via::Symbol => Certainty::Probable,
             Via::Rule | Via::Wide => Certainty::Declared,
         };
+        self.add_as(test, via, certainty, chain);
+    }
+
+    fn add_as(&mut self, test: &str, via: Via, certainty: Certainty, chain: Vec<String>) {
         self.0.entry(test.to_string()).or_insert_with(|| Selected {
             file: test.to_string(),
             via,
@@ -154,41 +158,55 @@ fn reachable<'a>(graph: &Graph, from: impl Iterator<Item = &'a String>) -> BTree
 }
 
 fn by_import(inputs: &Inputs, chosen: &mut Chosen) {
-    let mut importers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    let now = inputs
-        .graph
-        .nodes
-        .iter()
-        .map(|(file, n)| (file, &n.imports));
-    let before = inputs.previous.into_iter().flatten();
-    for (file, targets) in now.chain(before) {
-        for target in targets {
-            importers.entry(target).or_default().push(file);
-        }
-    }
-    // Breadth first, so every cited chain is a shortest one. `toward` leads to a changed file.
-    let mut toward: BTreeMap<&str, Option<&str>> =
-        inputs.changed.iter().map(|c| (c.as_str(), None)).collect();
-    let mut queue: VecDeque<&str> = toward.keys().copied().collect();
-    while let Some(file) = queue.pop_front() {
-        for importer in importers.get(file).into_iter().flatten().copied() {
-            if !toward.contains_key(importer) {
-                toward.insert(importer, Some(file));
-                queue.push_back(importer);
+    // Each `(importer, target)`, with whether a resolver covering the importer gave it. This run
+    // overrides the previous one.
+    let mut edges: BTreeMap<(&str, &str), bool> = BTreeMap::new();
+    if let Some(previous) = inputs.previous {
+        for (file, targets) in &previous.imports {
+            let borrowed = previous.borrowed.get(file);
+            for target in targets {
+                let covered = !borrowed.is_some_and(|b| b.contains(target));
+                edges.insert((file, target), covered);
             }
         }
     }
-    for test in inputs.tests {
-        if !toward.contains_key(test.as_str()) {
-            continue;
+    for (file, node) in &inputs.graph.nodes {
+        for target in &node.imports {
+            edges.insert((file, target), !node.fallback.contains(target));
         }
-        let mut chain = vec![test.clone()];
-        let mut at = test.as_str();
-        while let Some(Some(next)) = toward.get(at) {
-            chain.push(next.to_string());
-            at = next;
+    }
+    // Certain chains first, so that a test one of them reaches is not doubted for another.
+    for (only_covered, certainty) in [(true, Certainty::Certain), (false, Certainty::Probable)] {
+        let mut importers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for ((file, target), covered) in &edges {
+            if *covered || !only_covered {
+                importers.entry(target).or_default().push(file);
+            }
         }
-        chosen.add(test, Via::Import, chain);
+        // Breadth first, so every cited chain is a shortest one. `toward` leads to a changed file.
+        let mut toward: BTreeMap<&str, Option<&str>> =
+            inputs.changed.iter().map(|c| (c.as_str(), None)).collect();
+        let mut queue: VecDeque<&str> = toward.keys().copied().collect();
+        while let Some(file) = queue.pop_front() {
+            for importer in importers.get(file).into_iter().flatten().copied() {
+                if !toward.contains_key(importer) {
+                    toward.insert(importer, Some(file));
+                    queue.push_back(importer);
+                }
+            }
+        }
+        for test in inputs.tests {
+            if !toward.contains_key(test.as_str()) {
+                continue;
+            }
+            let mut chain = vec![test.clone()];
+            let mut at = test.as_str();
+            while let Some(Some(next)) = toward.get(at) {
+                chain.push(next.to_string());
+                at = next;
+            }
+            chosen.add_as(test, Via::Import, certainty, chain);
+        }
     }
 }
 

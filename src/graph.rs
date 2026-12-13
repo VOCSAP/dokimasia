@@ -39,6 +39,8 @@ pub struct Node {
     pub failures: Vec<(String, String)>,
     /// Specifiers that only the `tsconfig` of another folder resolves.
     pub borrowed: usize,
+    /// Imports that only such a specifier gives.
+    pub fallback: BTreeSet<String>,
     pub parse_error: Option<String>,
     /// Specifiers naming project code that no configuration resolves, and those leading out of
     /// the checkout.
@@ -287,6 +289,7 @@ impl Reader<'_> {
                 .map(|(at, value)| (line(at), value))
                 .collect();
         }
+        let mut covered = BTreeSet::new();
         for (spec, at) in found.specifiers {
             let mut failed = BTreeSet::new();
             let found = self.resolvers.targets(file, &path, &spec, &mut failed);
@@ -312,8 +315,14 @@ impl Reader<'_> {
                     .push(format!("line {}: {spec:?} {OUTSIDE}", line(at)));
             }
             node.borrowed += usize::from(borrowed && !inside.is_empty());
+            if borrowed {
+                node.fallback.extend(inside.iter().cloned());
+            } else {
+                covered.extend(inside.iter().cloned());
+            }
             node.imports.extend(inside);
         }
+        node.fallback.retain(|target| !covered.contains(target));
         Ok(node)
     }
 }

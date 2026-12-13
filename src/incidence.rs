@@ -22,6 +22,9 @@ pub struct Incidence {
     /// Fingerprint of what decides resolution and the files read; see `affected`.
     configuration: String,
     pub imports: Imports,
+    /// The edges of `imports` that only the `tsconfig` of another folder gave.
+    #[serde(default)]
+    pub borrowed: Imports,
 }
 
 pub fn path(home: &Path, project_id: &str) -> PathBuf {
@@ -58,17 +61,26 @@ impl Incidence {
         configuration: &str,
         exists: impl Fn(&str) -> bool,
     ) -> Incidence {
-        let mut imports: Imports = previous
-            .map(|p| p.imports.clone())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(file, _)| !exists(file))
-            .collect();
+        let of_gone_files = |edges: Option<&Imports>| -> Imports {
+            let edges = edges.cloned().unwrap_or_default().into_iter();
+            edges.filter(|(file, _)| !exists(file)).collect()
+        };
+        let mut imports = of_gone_files(previous.map(|p| &p.imports));
+        let mut borrowed = of_gone_files(previous.map(|p| &p.borrowed));
         for (file, node) in &graph.nodes {
             let mut targets = node.imports.clone();
             let partial = node.parse_error.is_some() || !node.unresolved.is_empty();
             if let Some(before) = previous.and_then(|p| p.imports.get(file)) {
                 targets.extend(before.iter().filter(|t| partial || !exists(t)).cloned());
+            }
+            // An edge kept from before stays as doubtful as it was.
+            let mut doubtful = node.fallback.clone();
+            if let Some(before) = previous.and_then(|p| p.borrowed.get(file)) {
+                let kept = |t: &&String| targets.contains(*t) && !node.imports.contains(*t);
+                doubtful.extend(before.iter().filter(kept).cloned());
+            }
+            if !doubtful.is_empty() {
+                borrowed.insert(file.clone(), doubtful);
             }
             imports.insert(file.clone(), targets);
         }
@@ -77,6 +89,7 @@ impl Incidence {
             tool_version: TOOL_VERSION.to_string(),
             configuration: configuration.to_string(),
             imports,
+            borrowed,
         }
     }
 }

@@ -1260,16 +1260,35 @@ fn a_root_test_using_the_alias_of_a_sub_folder_is_targeted() {
                 "app/tsconfig.web.json",
                 r#"{ "compilerOptions": { "paths": { "@app/*": ["./src/*"] } } }"#,
             ),
-            ("app/src/list.ts", "export const list = []\n"),
+            (
+                "app/src/list.ts",
+                "import './item'\nexport const list = []\n",
+            ),
+            ("app/src/item.ts", "export const item = 1\n"),
             (
                 "tests/list.test.ts",
                 "mock.module('@app/list', () => ({}))\n",
             ),
+            ("tests/direct.test.ts", "import '../app/src/item'\n"),
         ],
     );
+    let certainty = |ran: &Ran, file: &str| {
+        let tests = ran.envelope["result"]["tests"].as_array().unwrap();
+        let test = tests.iter().find(|t| t["file"] == file).unwrap();
+        test["certainty"].as_str().unwrap().to_string()
+    };
+    // One borrowed edge anywhere in the chain is enough to doubt it.
+    let through = shop.run(&["app/src/item.ts"]);
+    assert_eq!(certainty(&through, "tests/list.test.ts"), "probable");
+    assert_eq!(certainty(&through, "tests/direct.test.ts"), "certain");
     let ran = shop.run(&["app/src/list.ts"]);
     assert_eq!(ran.scope(), "targeted", "{}", ran.reasons());
     assert_eq!(ran.tests(), pairs(&[("tests/list.test.ts", "import")]));
+    assert_eq!(certainty(&ran, "tests/list.test.ts"), "probable");
+    // An edge only the previous run knows stays as doubtful as it was.
+    shop.rename("app/src/list.ts", "app/src/list.old");
+    let gone = shop.run(&["app/src/list.ts"]);
+    assert_eq!(certainty(&gone, "tests/list.test.ts"), "probable");
     let done = &ran.envelope["result"]["completeness"];
     assert_eq!(done["alias_fallbacks"], 1, "{done}");
     assert!(
