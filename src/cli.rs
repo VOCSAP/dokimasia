@@ -161,7 +161,7 @@ Usage
                  [--keep] [--wait <s>] [--work <dir>]  run the gate in a disposable clone
   dokimasia gate status <run_id>                      state or final summary of a run
   dokimasia mutate (--mutants <f.json> | --mutant '<file>:<anchor>=><new>') --test <./t>...
-                   [--sep <s>] [--base] [--manifest|--files] [--wait <s>]  mutant battery
+                   [--sep <s>] [--wait <s>] [--base <sha>] [--manifest <lot> | --files <f>...]
   dokimasia doctor                                    toolchain, CLI version, gh
   dokimasia ci status [--sha <rev>] [--wait [--timeout <min>]]  CI runs of HEAD via gh
   dokimasia schema <target>                           JSON Schema (config, lot, lot-check, gate, ...)
