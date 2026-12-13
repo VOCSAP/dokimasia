@@ -79,6 +79,13 @@ pub(crate) fn inside_repository_of(path: &Path, dirs: &[&Path]) -> bool {
         .any(|protected| target.starts_with(protected))
 }
 
+/// Whether `path` lies under the `source` tree, or in a protected directory of its
+/// repository.
+pub(crate) fn inside_source(path: &Path, source: &Path) -> bool {
+    temp::resolved(path).starts_with(temp::resolved(source))
+        || inside_repository_of(path, &[source])
+}
+
 /// Refuses a state home that would write into the repository holding one of `clients`, by
 /// itself or through one of its folders. `hooks` is not listed: where it lands in a checkout
 /// the hook state is skipped and the command still answers.

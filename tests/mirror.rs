@@ -384,6 +384,38 @@ fn no_fsmonitor_command_runs_in_the_mirror() {
 }
 
 #[test]
+fn a_mirror_recorded_in_the_shared_git_dir_is_left_alone() {
+    let mut bench = Bench::new("mirror-shared-git");
+    let tree = bench.top.join("tree");
+    git(
+        &bench.repo,
+        &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
+    );
+    let common = bench.repo.join(".git");
+    bench.repo = tree;
+    let base = bench.head();
+    bench.cycle(&base);
+    // The record now names a mirror under the git dir the worktree shares.
+    let record = bench.home.join("mirrors").join("project.json");
+    let mut written: serde_json::Value = serde_json::from_str(&read(&record)).unwrap();
+    let top = PathBuf::from(written["path"].as_str().unwrap());
+    let moved = common.join("mirror");
+    fs::rename(&top, &moved).unwrap();
+    written["path"] = serde_json::Value::from(moved.to_str().unwrap());
+    fs::write(&record, written.to_string()).unwrap();
+
+    let (reused, project, warnings) = bench.cycle(&base);
+
+    assert!(!reused);
+    assert!(!project.starts_with(&moved), "{}", project.display());
+    assert!(moved.join("repo").is_dir());
+    assert!(
+        warnings.iter().any(|w| w.contains("is inside the source")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
 fn a_mirror_is_verified_only_once_its_record_says_clean() {
     let bench = Bench::new("record-write");
     bench

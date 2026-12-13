@@ -357,7 +357,7 @@ fn refuse_inside(path: &Path, root: Option<&Path>) -> Result<(), Failure> {
     let Some(root) = root else {
         return Ok(());
     };
-    if resolved(path).starts_with(resolved(root)) {
+    if state::inside_source(path, root) {
         return Err(Failure::new(
             ExitCode::Usage,
             format!(

@@ -325,7 +325,7 @@ fn reusable(
         return Ok(None);
     }
     mirror_folders(&top).map_err(refused)?;
-    if temp::resolved(&top).starts_with(temp::resolved(request.source_top)) {
+    if state::inside_source(&top, request.source_top) {
         report.warnings.push(format!(
             "mirror {} is inside the source: left alone",
             top.display()

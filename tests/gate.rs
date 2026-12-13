@@ -1044,6 +1044,58 @@ fn provider_removes_the_work_dir_and_done_comes_after_the_verdict() {
     assert!(verdict < done, ".done written with the verdict");
 }
 
+/// Moves the bench into a linked worktree and returns the git dir it shares.
+fn in_linked_worktree(bench: &mut Bench) -> PathBuf {
+    let tree = scratch("linked").join("tree");
+    git(
+        &bench.repo,
+        &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
+    );
+    let common = bench.repo.join(".git");
+    bench.repo = tree;
+    common
+}
+
+#[test]
+fn work_inside_the_shared_git_dir_of_a_linked_worktree_is_refused() {
+    let mut bench = Bench::new("work-shared-git", "");
+    let work = in_linked_worktree(&mut bench).join("work");
+    fs::create_dir_all(&work).unwrap();
+    let ran = bench.run(&["gate", "--no-lot", "--work", work.to_str().unwrap()]);
+    assert_eq!(ran.code, 2, "{}", ran.envelope);
+    assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
+}
+
+#[test]
+fn provider_folder_inside_the_shared_git_dir_is_refused_and_left_empty() {
+    let mut bench = Bench::new("provider-shared-git", "");
+    let root = in_linked_worktree(&mut bench).join("scratch-root");
+    let trash = scratch("shared-trash");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        bench.home.join("config.toml"),
+        format!(
+            "[scratch]\ncreate = [{p}, 'scratch-create', '{}']\nremove = [{p}, 'scratch-remove', '{}']\n",
+            root.display(),
+            trash.display(),
+            p = probe()
+        ),
+    )
+    .unwrap();
+    let ran = bench.run(&["gate", "--no-lot"]);
+    assert_eq!(ran.code, 2, "{}", ran.envelope);
+    assert_eq!(
+        ran.envelope["cleanup"]["reason"],
+        "inside the source: refused, not used"
+    );
+    let created: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(created.len(), 1, "{created:?}");
+    assert_eq!(fs::read_dir(&created[0]).unwrap().count(), 0);
+}
+
 #[test]
 fn provider_folder_inside_the_source_is_refused_before_anything_is_written() {
     let bench = Bench::new("provider-inside", "");

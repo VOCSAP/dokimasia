@@ -286,10 +286,6 @@ fn canonical(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn inside(path: &Path, dir: &Path) -> bool {
-    temp::resolved(path).starts_with(temp::resolved(dir))
-}
-
 pub fn run(
     gated: Gated,
     cwd: &Path,
@@ -331,7 +327,7 @@ pub fn run(
         }
         None => state::work_root(&home),
     };
-    if inside(&planned_root, &source_top) {
+    if state::inside_source(&planned_root, &source_top) {
         return Err(usage(format!(
             "work directory {} is inside the source checkout",
             planned_root.display()
@@ -805,7 +801,7 @@ fn run_steps(
             continue;
         }
         let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-        if inside(&cwd, ctx.source_top) {
+        if state::inside_source(&cwd, ctx.source_top) {
             result.isolation.children_cwd_in_source += 1;
         }
         let mut env = ctx.child_env();
