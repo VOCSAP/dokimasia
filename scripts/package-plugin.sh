@@ -15,6 +15,8 @@ case "$archive_base_url" in
   https://*) ;;
   *) printf 'archive base URL must use https://\n' >&2; exit 1 ;;
 esac
+# MSYS hands a POSIX path holding an apostrophe to native programs unconverted.
+output_root=$(cygpath -m "$output_root")
 package_version=$(cargo metadata --manifest-path "$repo_root/Cargo.toml" --no-deps --format-version 1 | jq -r '.packages[0].version')
 plugin_version=$(jq -r '.version' "$repo_root/plugin/.claude-plugin/plugin.json")
 release_dir="$output_root/$package_version"
@@ -23,30 +25,52 @@ if [[ "$plugin_version" != "$package_version" ]]; then
   printf 'plugin version %s does not match Cargo version %s\n' "$plugin_version" "$package_version" >&2
   exit 1
 fi
-if [[ -e "$release_dir" ]]; then
-  printf 'release directory already exists: %s\n' "$release_dir" >&2
-  exit 1
-fi
-
 if [[ ! -x "$binary" ]]; then
   printf 'release executable missing: %s\n' "$binary" >&2
   exit 1
 fi
-if ! "$binary" hook PreToolUse </dev/null; then
-  printf 'release executable does not support hook PreToolUse\n' >&2
+if ! version_line=$("$binary" --version </dev/null) || [[ "$version_line" != "dokimasia $package_version" ]]; then
+  printf 'release executable is not dokimasia %s\n' "$package_version" >&2
+  exit 1
+fi
+# The status is appended to the output: a silent success is exactly ":0", blank lines included.
+if [[ $("$binary" hook PreToolUse </dev/null 2>&1; printf ':%s' "$?") != ":0" ]]; then
+  printf 'release executable does not run hook PreToolUse silently\n' >&2
   exit 1
 fi
 
 claude plugin validate --strict "$repo_root/plugin"
+mkdir -p "$output_root"
+if ! mkdir "$release_dir"; then
+  printf 'release directory already exists: %s\n' "$release_dir" >&2
+  exit 1
+fi
 mkdir -p "$stage_dir/plugin/bin"
 cp -R "$repo_root/plugin/." "$stage_dir/plugin"
 cp "$binary" "$stage_dir/plugin/bin/dokimasia.exe"
 archive_name="dokimasia-$package_version-$target.zip"
 archive_path="$release_dir/$archive_name"
 plugin_name="dokimasia-$target"
-powershell.exe -NoProfile -NonInteractive -Command "Compress-Archive -LiteralPath '$stage_dir/plugin' -DestinationPath '$archive_path' -CompressionLevel Optimal"
+powershell.exe -NoProfile -NonInteractive -File "$repo_root/scripts/compress-plugin.ps1" -Source "$stage_dir/plugin" -Destination "$archive_path"
 sha256=$(sha256sum "$archive_path" | cut -d ' ' -f 1)
 printf '%s  %s\n' "$sha256" "$archive_name" >"$archive_path.sha256"
 mkdir -p "$release_dir/.claude-plugin"
-printf '{\n  "name": "dokimasia",\n  "description": "Dokimasia release marketplace",\n  "owner": { "name": "Dokimasia contributors" },\n  "plugins": [\n    {\n      "name": "%s",\n      "version": "%s",\n      "description": "Deterministic verification runs for coding agents.",\n      "source": {\n        "source": "archive",\n        "url": "%s/%s",\n        "sha256": "%s"\n      }\n    }\n  ]\n}\n' "$plugin_name" "$package_version" "${archive_base_url%/}" "$archive_name" "$sha256" >"$release_dir/.claude-plugin/marketplace.json"
+jq -n \
+  --arg name "$plugin_name" \
+  --arg version "$package_version" \
+  --arg url "${archive_base_url%/}/$archive_name" \
+  --arg sha256 "$sha256" \
+  '{
+    name: "dokimasia",
+    description: "Dokimasia release marketplace",
+    owner: { name: "Dokimasia contributors" },
+    plugins: [
+      {
+        name: $name,
+        version: $version,
+        description: "Deterministic verification runs for coding agents.",
+        source: { source: "archive", url: $url, sha256: $sha256 }
+      }
+    ]
+  }' >"$release_dir/.claude-plugin/marketplace.json"
 claude plugin validate --strict "$release_dir"
