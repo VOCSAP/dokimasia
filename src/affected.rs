@@ -273,14 +273,15 @@ pub fn run(target: &Target, cwd: &Path, request: &Request) -> Result<Report, Fai
         include_wide: request.wide,
         mentions: &mentions,
     })?;
-    // No earlier run saw it, so what reached it is unknown, whatever the globs say of it.
-    reasons.extend(
-        gone.iter()
-            .filter(|file| {
-                !test_globs.matches(file) && !previous.as_ref().is_some_and(|p| p.knows(file))
-            })
-            .map(|file| format!("{file}: gone, and no previous graph tells what reached it")),
-    );
+    // Without an earlier graph nothing tells what reached a gone file, whatever the globs say of
+    // it. With one, a file it does not know had no importer.
+    if previous.is_none() {
+        reasons.extend(
+            gone.iter()
+                .filter(|file| !test_globs.matches(file))
+                .map(|file| format!("{file}: gone, and no previous graph tells what reached it")),
+        );
+    }
     // A graph built on a broken configuration would be trusted later.
     if graph.broken.is_empty() {
         let next = Incidence::next(previous.as_ref(), &graph, &configuration, |file| {

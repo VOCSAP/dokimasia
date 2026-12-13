@@ -971,6 +971,16 @@ fn a_run_that_executes_no_test_is_not_green() {
 }
 
 #[test]
+fn a_deletion_an_earlier_graph_does_not_know_is_a_change_nobody_imports() {
+    let shop = Shop::new("affected-gone-seen");
+    assert_eq!(shop.run(&["src/util.ts"]).scope(), "targeted");
+    shop.rename("ci/build.yml", "ci/build.old");
+    let ran = shop.run(&["ci/build.yml"]);
+    assert_eq!(ran.scope(), "targeted", "{}", ran.reasons());
+    assert_eq!(ran.tests(), pairs(&[("tests/coverage.test.ts", "text")]));
+}
+
+#[test]
 fn a_root_test_using_the_alias_of_a_sub_folder_is_targeted() {
     let config = format!("{CONFIG}tsconfig = [\"app/tsconfig.web.json\"]\n");
     let shop = Shop::with(
