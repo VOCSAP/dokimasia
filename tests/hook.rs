@@ -302,6 +302,29 @@ fn pushes_inside_a_plain_and_chain_are_counted() {
 }
 
 #[test]
+fn a_commit_message_from_a_quoted_heredoc_keeps_the_push_readable() {
+    let bench = Bench::new("hook-heredoc");
+    let commit = "git add file.txt && git commit -m \"$(cat <<'EOF'\n\
+                  Say what changed\n\n\
+                  A body with \"quotes\", $(rm x), `y` and && cd .. in it.\n\n\
+                  Co-Authored-By: Agent <noreply@example.com>\n\
+                  EOF\n\
+                  )\" && git push";
+    bench.reminded(&bench.post(&bench.client, commit), "client-build", 1);
+
+    for command in [
+        commit.replace("<<'EOF'", "<<EOF"),
+        commit.replace("$(cat ", "$(tac "),
+        "git push \"$(cat <<'EOF'\norigin\nEOF\n)\"".to_string(),
+        "git commit -m x && git push -o \"$(cat <<'EOF'\nci.skip\nEOF\n)\"".to_string(),
+        "git -C \"$(cat <<'EOF'\n..\nEOF\n)\" push".to_string(),
+    ] {
+        let ran = bench.post(&bench.client, &command);
+        assert!(ran.code == 0 && ran.silent(), "{command}: {}", ran.stdout);
+    }
+}
+
+#[test]
 fn commands_that_push_nothing_or_hide_their_target_stay_silent() {
     let bench = Bench::new("hook-silent");
     for command in [

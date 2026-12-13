@@ -1,10 +1,15 @@
 //! Reads a Bash command line just far enough to tell which repository a `git push` targets.
 
+use std::iter::Peekable;
+use std::str::Chars;
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Word {
     pub text: String,
     /// The shell rewrites the word before the command sees it, so `text` is not its value.
     pub opaque: bool,
+    /// The word stands for the text of a heredoc.
+    pub heredoc: bool,
 }
 
 pub(crate) type Command = Vec<Word>;
@@ -56,24 +61,38 @@ pub(crate) fn chain(line: &str) -> Option<Vec<Command>> {
                     c => words.word().text.push(c),
                 }
             },
-            '"' => loop {
-                let word = words.word();
-                match chars.next()? {
-                    '"' => break,
-                    '`' => return None,
-                    '\\' => match chars.next()? {
-                        '\n' => {}
-                        c @ ('$' | '`' | '"' | '\\') => word.text.push(c),
-                        c => word.text.extend(['\\', c]),
-                    },
-                    '$' if chars.peek() == Some(&'(') => return None,
-                    '$' => {
-                        word.opaque = true;
-                        word.text.push('$');
+            '"' => {
+                let opened = words.word().text.len();
+                loop {
+                    let word = words.word();
+                    match chars.next()? {
+                        '"' => break,
+                        '`' => return None,
+                        '\\' => match chars.next()? {
+                            '\n' => {}
+                            c @ ('$' | '`' | '"' | '\\') => word.text.push(c),
+                            c => word.text.extend(['\\', c]),
+                        },
+                        // Accepted only as the whole of the quoted string.
+                        '$' if chars.peek() == Some(&'(') => {
+                            if word.text.len() != opened {
+                                return None;
+                            }
+                            literal_heredoc(&mut chars)?;
+                            chars.next_if_eq(&'"')?;
+                            word.text.push_str("$(cat)");
+                            word.opaque = true;
+                            word.heredoc = true;
+                            break;
+                        }
+                        '$' => {
+                            word.opaque = true;
+                            word.text.push('$');
+                        }
+                        c => word.text.push(c),
                     }
-                    c => word.text.push(c),
                 }
-            },
+            }
             '\\' => match chars.next()? {
                 '\n' => {}
                 c => words.word().text.push(c),
@@ -94,6 +113,45 @@ pub(crate) fn chain(line: &str) -> Option<Vec<Command>> {
         return None;
     }
     Some(commands)
+}
+
+/// Consumes `(cat <<'WORD'`, the body and `WORD` then `)`: a substitution that runs nothing
+/// else and leaves the shell where it is, since a quoted delimiter keeps the body unexpanded.
+fn literal_heredoc(chars: &mut Peekable<Chars>) -> Option<()> {
+    let blanks = |chars: &mut Peekable<Chars>| {
+        while chars.next_if(|c| matches!(c, ' ' | '\t')).is_some() {}
+    };
+    let keyword = |chars: &mut Peekable<Chars>, word: &str| {
+        word.chars()
+            .try_for_each(|expected| chars.next_if_eq(&expected).map(drop))
+    };
+    keyword(chars, "(")?;
+    blanks(chars);
+    keyword(chars, "cat")?;
+    blanks(chars);
+    keyword(chars, "<<")?;
+    blanks(chars);
+    let quote = chars.next_if(|c| matches!(c, '\'' | '"'))?;
+    let mut delimiter = String::new();
+    while let Some(c) = chars.next_if(|c| *c != quote && *c != '\n') {
+        delimiter.push(c);
+    }
+    chars.next_if_eq(&quote)?;
+    blanks(chars);
+    chars.next_if_eq(&'\n')?;
+    if delimiter.is_empty() {
+        return None;
+    }
+    let mut line = String::new();
+    loop {
+        match chars.next()? {
+            '\n' if line == delimiter => break,
+            '\n' => line.clear(),
+            c => line.push(c),
+        }
+    }
+    while chars.next_if(|c| c.is_ascii_whitespace()).is_some() {}
+    chars.next_if_eq(&')').map(drop)
 }
 
 #[derive(Default)]
@@ -191,6 +249,41 @@ mod tests {
         ] {
             let expected: Vec<_> = commands.iter().map(|words| words_of(words)).collect();
             assert_eq!(read(line), Some(expected), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_heredoc_read_by_cat_is_one_opaque_word() {
+        for line in [
+            "m \"$(cat <<'EOF'\ntext\nEOF\n)\"",
+            "m \"$(cat <<\"EOF\"\ntext\nEOF\n)\"",
+            "m \"$(cat<<'END_1'\n$(rm x) `y` \"z\" && cd / ; EOF\nEND_1\n  )\"",
+            "m \"$( cat << 'EOF'  \n\n EOF\nEOF \nEOF\n)\"",
+        ] {
+            let expected = vec![words_of(&["m", "?$(cat)"])];
+            assert_eq!(read(line), Some(expected), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn any_other_substitution_is_refused() {
+        for line in [
+            "m \"$(cat <<EOF\ntext\nEOF\n)\"",
+            "m \"$(cat <<\\EOF\ntext\nEOF\n)\"",
+            "m \"$(cat <<-'EOF'\ntext\nEOF\n)\"",
+            "m \"$(cat <<''\ntext\n\n)\"",
+            "m \"$(cat <<<'text')\"",
+            "m \"$(tac <<'EOF'\ntext\nEOF\n)\"",
+            "m \"$(cat f <<'EOF'\ntext\nEOF\n)\"",
+            "m \"$(cat <<'EOF' | sh\ntext\nEOF\n)\"",
+            "m \"$(cat <<'EOF'\ntext\nEOF\nrm x\n)\"",
+            "m \"$(cat <<'EOF'\ntext\nEOF)\"",
+            "m \"$(cat <<'EOF'\ntext\n)\"",
+            "m \"$(cat <<'EOF'\ntext\nEOF\n) more\"",
+            "m \"see $(cat <<'EOF'\ntext\nEOF\n)\"",
+            "m $(cat <<'EOF'\ntext\nEOF\n)",
+        ] {
+            assert_eq!(read(line), None, "{line:?}");
         }
     }
 

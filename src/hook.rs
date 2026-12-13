@@ -305,7 +305,10 @@ fn pushes(commands: &[Command]) -> Option<(Vec<&str>, usize)> {
                 subcommand: "push",
                 args,
             } if !args.iter().any(|arg| rehearses(&arg.text)) => {
-                if target.as_ref().is_some_and(|known| *known != dirs) {
+                // What the push itself sends is never taken from a heredoc.
+                if command.iter().any(|word| word.heredoc)
+                    || target.as_ref().is_some_and(|known| *known != dirs)
+                {
                     return None;
                 }
                 target = Some(dirs);

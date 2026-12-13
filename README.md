@@ -85,7 +85,7 @@ redirect = [
 
 `redirect` answers `PreToolUse` with the message of each rule whose regular expression matches the command. The config is searched from the working directory, or in the repository named by `git -C` for a single git command.
 
-`push_reminder` answers `PostToolUse` after a successful `git push`, when the config has a `[ci]` section: the watched workflows, `dokimasia ci status --wait`, and the number of pushes since the last CI verdict of `HEAD` was read. The push is read from a single command or from a chain joined by `&&` only. It is not counted, and nothing is printed, when the chain changes directory, sets `GIT_DIR` or `GIT_WORK_TREE`, uses another composition (pipe, `;`, `||`, `&`, subshell, command substitution), runs in the background, is a dry run or answers `Everything up-to-date`. The push count is kept under the state directory, never in the repository.
+`push_reminder` answers `PostToolUse` after a successful `git push`, when the config has a `[ci]` section: the watched workflows, `dokimasia ci status --wait`, and the number of pushes since the last CI verdict of `HEAD` was read. The push is read from a single command or from a chain joined by `&&` only, where a command other than the push may take a message as `"$(cat <<'EOF' ... EOF)"` with a quoted delimiter. It is not counted, and nothing is printed, when the chain changes directory, sets `GIT_DIR` or `GIT_WORK_TREE`, uses another composition (pipe, `;`, `||`, `&`, subshell, any other command substitution), runs in the background, is a dry run or answers `Everything up-to-date`. The push count is kept under the state directory, never in the repository.
 
 ## Development
 
