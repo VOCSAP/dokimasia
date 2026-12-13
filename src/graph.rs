@@ -1,8 +1,12 @@
 //! The import graph of a project: what each file pulls in, and what could not be known.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::num::NonZero;
+use std::panic;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -92,28 +96,84 @@ pub fn build(inputs: &Inputs) -> Result<Graph, Failure> {
         broken: chains.broken,
         shaping,
     };
-    let mut queue: VecDeque<String> = inputs.entries.iter().cloned().collect();
-    while let Some(file) = queue.pop_front() {
-        if graph.nodes.contains_key(&file) {
-            continue;
+    let reader = Reader {
+        inputs,
+        canonical,
+        aliases: chains.aliases,
+        packages,
+        resolvers,
+    };
+    // By waves: the files of one are read together, what they import makes the next.
+    let mut seen: BTreeSet<String> = inputs.entries.iter().cloned().collect();
+    let mut wave: Vec<String> = seen.iter().cloned().collect();
+    while !wave.is_empty() {
+        let mut found = Vec::new();
+        for (file, node) in in_parallel(&wave, |file| reader.read(file)) {
+            let Some(node) = node else {
+                continue;
+            };
+            for target in &node.imports {
+                if !inputs.exclude.matches(target) && seen.insert(target.clone()) {
+                    found.push(target.clone());
+                }
+            }
+            graph.nodes.insert(file, node);
         }
+        wave = found;
+    }
+    Ok(graph)
+}
+
+/// `work` over every item on all the cores, each worker taking the next one left: files are too
+/// uneven for equal shares.
+fn in_parallel<T: Send>(items: &[String], work: impl Fn(&str) -> T + Sync) -> Vec<(String, T)> {
+    let next = AtomicUsize::new(0);
+    let take = || {
+        let mut done = Vec::new();
+        while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+            done.push((item.clone(), work(item)));
+        }
+        done
+    };
+    let workers = thread::available_parallelism().map_or(1, NonZero::get);
+    thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers.min(items.len()))
+            .map(|_| scope.spawn(take))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_else(|e| panic::resume_unwind(e)))
+            .collect()
+    })
+}
+
+/// What reading one file of the project needs.
+struct Reader<'a> {
+    inputs: &'a Inputs<'a>,
+    canonical: PathBuf,
+    aliases: BTreeSet<String>,
+    packages: BTreeSet<String>,
+    resolvers: Resolvers,
+}
+
+impl Reader<'_> {
+    /// `None` when `file` is not on disk.
+    fn read(&self, file: &str) -> Option<Node> {
         let path = file
             .split('/')
-            .fold(inputs.root.to_path_buf(), |path, part| path.join(part));
+            .fold(self.inputs.root.to_path_buf(), |path, part| path.join(part));
         if !path.is_file() {
-            continue;
+            return None;
         }
         let mut node = Node::default();
         let Ok(source_type) = SourceType::from_path(&path) else {
-            graph.nodes.insert(file, node);
-            continue;
+            return Some(node);
         };
         let source = match fs::read_to_string(&path) {
             Ok(source) => source,
             Err(e) => {
                 node.parse_error = Some(e.to_string());
-                graph.nodes.insert(file, node);
-                continue;
+                return Some(node);
             }
         };
         let allocator = Allocator::default();
@@ -122,7 +182,7 @@ pub fn build(inputs: &Inputs) -> Result<Graph, Failure> {
         if parsed.fatal_error && node.parse_error.is_none() {
             node.parse_error = Some("the parser gave up".to_string());
         }
-        let mut found = Facts::new(inputs.read_calls);
+        let mut found = Facts::new(self.inputs.read_calls);
         found.visit_program(&parsed.program);
         // Indexed once: a test file holds thousands of strings.
         let breaks: Vec<u32> = source
@@ -140,26 +200,20 @@ pub fn build(inputs: &Inputs) -> Result<Graph, Failure> {
                 .collect();
         }
         for (spec, at) in found.specifiers {
-            let Some(targets) = resolvers.targets(&file, &path, &spec) else {
-                if is_internal(&spec, &chains.aliases, &packages) {
+            let Some(targets) = self.resolvers.targets(file, &path, &spec) else {
+                if is_internal(&spec, &self.aliases, &self.packages) {
                     node.unresolved
                         .push(format!("line {}: cannot resolve {spec:?}", line(at)));
                 }
                 continue;
             };
-            for target in targets {
-                let Some(target) = project_relative(&canonical, &target) else {
-                    continue;
-                };
-                if !inputs.exclude.matches(&target) {
-                    queue.push_back(target.clone());
-                }
-                node.imports.insert(target);
-            }
+            let inside = targets
+                .iter()
+                .filter_map(|target| project_relative(&self.canonical, target));
+            node.imports.extend(inside);
         }
-        graph.nodes.insert(file, node);
+        Some(node)
     }
-    Ok(graph)
 }
 
 fn name_of(file: &str) -> &str {
