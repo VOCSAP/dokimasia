@@ -235,8 +235,6 @@ fn file_reached_through_a_link_out_of_the_project_is_refused() {
     link_dir(&link, &outside);
     let (code, envelope) = bench.run(&["lot", "freeze", "j", "ext/secret.txt"]);
     let (gone_code, gone) = bench.run(&["lot", "freeze", "k", "ext/gone.txt"]);
-    // Removes the link only, never what it points to.
-    fs::remove_dir(&link).unwrap();
     assert_eq!(code, 2, "{envelope}");
     assert_error_envelope(code, &envelope, "outside the project root");
     assert_eq!(gone_code, 2, "{gone}");
@@ -252,11 +250,9 @@ fn check_reports_a_frozen_path_now_reached_out_of_the_project() {
     fs::create_dir_all(&outside).unwrap();
     fs::write(outside.join("f.txt"), "same\n").unwrap();
     bench.remove("sub/f.txt");
-    fs::remove_dir(bench.project.join("sub")).unwrap();
+    fs::rename(bench.project.join("sub"), bench.top.join("sub-moved")).unwrap();
     link_dir(&bench.project.join("sub"), &outside);
     let (code, envelope) = bench.run(&["lot", "check", "link"]);
-    // Removes the link only, never what it points to.
-    fs::remove_dir(bench.project.join("sub")).unwrap();
     assert_eq!(code, 4, "{envelope}");
     let drift = &envelope["result"]["drift"][0];
     assert_eq!(drift["kind"], "outside", "{envelope}");

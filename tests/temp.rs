@@ -314,7 +314,6 @@ fn adopt_refuses_a_linked_repo_tmp_or_logs() {
         assert!(made.status.success(), "{name}: mklink failed");
         let (files, mut state) = run_state("adopt-link");
         let refused = WorkDir::adopt(&given, None, &files, &mut state);
-        fs::remove_dir(&link).unwrap();
         let failure = refused.expect_err(name);
         assert_eq!(failure.code, ExitCode::Usage, "{name}: {}", failure.reason);
     }
