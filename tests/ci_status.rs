@@ -4,8 +4,9 @@ use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use common::{probe_exe, scratch};
@@ -1403,4 +1404,72 @@ fn ctrl_c_during_a_gh_call_records_130_in_the_verdict() {
     assert_eq!(lines, ["130"]);
     assert_eq!(envelope["exit_code"], 130, "{envelope}");
     assert_eq!(bench.runs_verdict()["exit_code"], 130);
+}
+
+/// The push count the hook reports for the bench repository after one more `git push`.
+fn pushes_after_a_push(bench: &Bench, id: &str) -> String {
+    let payload = json!({
+        "cwd": bench.repo,
+        "tool_name": "Bash",
+        "tool_use_id": id,
+        "tool_input": { "command": "git push" },
+        "tool_response": { "stdout": "", "stderr": "", "interrupted": false },
+    });
+    let mut child = bench
+        .command(true, &[])
+        .args(["hook", "PostToolUse"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    let stdout = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    let answer: Value = serde_json::from_str(&stdout).unwrap();
+    let context = answer["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    let (_, count) = context.split_once("since the last CI read: ").unwrap();
+    count.trim_end_matches('.').to_string()
+}
+
+#[test]
+fn a_verdict_of_head_restarts_the_push_count() {
+    let config = format!("{CONFIG}\n[hooks]\npush_reminder = true\n");
+    let bench = Bench::new("ci-pushes", &config);
+    let base = bench.head();
+    let head = bench.commit("second");
+    let done = |sha: &str| run(8, sha, "completed", "success", "2030-01-01T15:00:00Z");
+    let green = |sha: &str| {
+        let runs = json!([done(sha)]);
+        vec![
+            auth_ok(),
+            head_runs(sha, vec![ok(runs.to_string())]),
+            branch_runs(runs),
+        ]
+    };
+    assert_eq!(pushes_after_a_push(&bench, "a"), "1");
+    assert_eq!(pushes_after_a_push(&bench, "b"), "2");
+
+    bench.script(vec![
+        auth_ok(),
+        head_runs(&head, vec![ok("[]")]),
+        branch_runs(json!([])),
+    ]);
+    assert_eq!(bench.run(&["ci", "status"], true, &[]).code, 6);
+    assert_eq!(pushes_after_a_push(&bench, "c"), "3");
+
+    bench.script(green(&base));
+    let other = bench.run(&["ci", "status", "--sha", &base], true, &[]);
+    assert_eq!(other.code, 0, "{}", other.envelope);
+    assert_eq!(pushes_after_a_push(&bench, "d"), "4");
+
+    bench.script(green(&head));
+    let ran = bench.run(&["ci", "status"], true, &[]);
+    assert_eq!(ran.code, 0, "{}", ran.envelope);
+    assert_eq!(pushes_after_a_push(&bench, "e"), "1");
 }

@@ -11,7 +11,8 @@ use crate::contract::{self, Cleanup, Envelope, ExitCode, Failure, Project, TOOL_
 use crate::git_source::Source;
 use crate::runner::Cancel;
 use crate::{
-    affected, battery, ci, doctor, gate, lot, mutate, schema, selected_run, state, user_config,
+    affected, battery, ci, doctor, gate, hook, lot, mutate, schema, selected_run, state,
+    user_config,
 };
 
 #[derive(Debug, Parser)]
@@ -657,6 +658,9 @@ fn ci_status(
         None
     };
     let report = ci::status(&query, &gh, &behind, wait.as_ref(), cancel)?;
+    if query.is_checkout_head && matches!(report.code, ExitCode::Green | ExitCode::Red) {
+        hook::forget_pushes(&opened.project.id);
+    }
     Ok(Outcome {
         lines: ci::summary(&report),
         code: report.code,
