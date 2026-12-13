@@ -1,13 +1,13 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions, TryLockError};
-use std::path::{Component, Path, PathBuf};
-use std::thread;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
+use crate::clone::{self, git_path, plain_relative};
 use crate::config::{Config, md5_hex};
 use crate::contract::{
     self, Cleanup, CleanupStatus, Envelope, ExitCode, Failure, Project, SUMMARY_LINES, TOOL_VERSION,
@@ -17,15 +17,12 @@ use crate::lot::{self, FileState, LotManifest};
 use crate::runner::{self, Cancel, EnvPolicy, Outcome, Output, Spec};
 use crate::state::{self, LogKind, RunFiles, RunState};
 use crate::temp::{self, WorkDir};
-use crate::{cli, doctor, user_config};
+use crate::{cli, doctor, lock, user_config};
+
+pub use crate::clone::{LotRequest, LotSource, ToolchainCheck};
 
 pub const KIND: &str = "gate";
 
-const LOCK_FILE: &str = "gate.lock";
-/// Owner of the lock, beside it: Windows refuses reads of a file locked by another process.
-const LOCK_OWNER_FILE: &str = "gate.lock.json";
-const LOCK_POLL: Duration = Duration::from_millis(200);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(60);
 const CAPTURE_LIMIT: usize = 64 * 1024;
 
@@ -33,13 +30,6 @@ const CAPTURE_LIMIT: usize = 64 * 1024;
 #[serde(rename_all = "kebab-case")]
 pub enum BaselineMode {
     RerunFailing,
-    None,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LotRequest {
-    Manifest(String),
-    Files(Vec<PathBuf>),
     None,
 }
 
@@ -53,14 +43,6 @@ pub struct Request {
     pub work: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum LotSource {
-    Manifest,
-    Files,
-    None,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct LotInfo {
     pub source: LotSource,
@@ -69,14 +51,6 @@ pub struct LotInfo {
     pub files: usize,
     pub added: Vec<String>,
     pub removed: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct ToolchainCheck {
-    pub name: String,
-    pub expected: String,
-    pub actual: String,
-    pub ok: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
@@ -201,89 +175,6 @@ struct Planned {
     env: BTreeMap<String, String>,
 }
 
-/// Held for the whole run; the OS releases the file lock when the process ends, even killed.
-struct Lock {
-    _file: File,
-}
-
-#[derive(Serialize, Deserialize)]
-struct LockOwner {
-    run_id: String,
-    pid: u32,
-}
-
-/// Win32 share flags: without `FILE_SHARE_DELETE` the held lock file cannot be renamed or
-/// deleted, so a second gate always meets the same file.
-#[cfg(windows)]
-const LOCK_SHARE_MODE: u32 = 0x1 | 0x2;
-
-fn acquire(home: &Path, wait: Option<u64>, cancel: &Cancel) -> Result<Lock, Failure> {
-    let env = |what: &Path, e: std::io::Error| {
-        Failure::new(ExitCode::Environment, format!("{}: {e}", what.display()))
-    };
-    let interrupted = || {
-        Failure::new(
-            ExitCode::Interrupted,
-            "interrupted while waiting for the gate lock",
-        )
-    };
-    let deadline = Instant::now()
-        .checked_add(Duration::from_secs(wait.unwrap_or(0)))
-        .ok_or_else(|| usage(format!("--wait {}: too large", wait.unwrap_or(0))))?;
-    fs::create_dir_all(home).map_err(|e| env(home, e))?;
-    let path = home.join(LOCK_FILE);
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, LOCK_SHARE_MODE);
-    let file = options.open(&path).map_err(|e| env(&path, e))?;
-    let owner_path = home.join(LOCK_OWNER_FILE);
-    loop {
-        if cancel.is_cancelled() {
-            return Err(interrupted());
-        }
-        match file.try_lock() {
-            Ok(()) => break,
-            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                thread::sleep(LOCK_POLL);
-                if cancel.is_cancelled() {
-                    return Err(interrupted());
-                }
-            }
-            Err(TryLockError::WouldBlock) => {
-                let owner = fs::read(&owner_path)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<LockOwner>(&bytes).ok())
-                    .map(|o| format!("run {} (pid {})", o.run_id, o.pid))
-                    .unwrap_or_else(|| "another gate".to_string());
-                return Err(Failure::new(
-                    ExitCode::Busy,
-                    format!("gate busy: {owner} holds {}", path.display()),
-                ));
-            }
-            Err(TryLockError::Error(e)) => return Err(env(&path, e)),
-        }
-    }
-    // The previous holder's owner file would name it to a waiter until ours replaces it.
-    match fs::remove_file(&owner_path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(env(&owner_path, e)),
-        _ => {}
-    }
-    Ok(Lock { _file: file })
-}
-
-/// Names the holder beside the lock; called once the run state exists, so a reader of the
-/// owner file can always ask for that run's status.
-fn announce(home: &Path, run_id: &str) -> Result<(), Failure> {
-    let owner_path = home.join(LOCK_OWNER_FILE);
-    let owner = LockOwner {
-        run_id: run_id.to_string(),
-        pid: std::process::id(),
-    };
-    contract::write_json_atomic(&owner_path, &owner)
-        .map_err(|e| environment(format!("{}: {e}", owner_path.display())))
-}
-
 fn usage(reason: impl Into<String>) -> Failure {
     Failure::new(ExitCode::Usage, reason)
 }
@@ -294,14 +185,6 @@ fn integrity(reason: impl Into<String>) -> Failure {
 
 fn environment(reason: impl Into<String>) -> Failure {
     Failure::new(ExitCode::Environment, reason)
-}
-
-/// A relative path made of plain components only.
-fn plain_relative(path: &str) -> bool {
-    let p = Path::new(path);
-    !p.is_absolute()
-        && p.components()
-            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
 fn plan(config: &Config) -> Result<Vec<Planned>, Failure> {
@@ -403,42 +286,6 @@ fn inside(path: &Path, dir: &Path) -> bool {
     temp::resolved(path).starts_with(temp::resolved(dir))
 }
 
-/// The lot as a manifest: a stored one, one built now from `--files`, or none.
-fn resolve_lot(
-    gated: &Gated,
-    source: &Source,
-    home: &Path,
-    cwd: &Path,
-    request: &LotRequest,
-) -> Result<(LotSource, Option<LotManifest>), Failure> {
-    match request {
-        LotRequest::None => Ok((LotSource::None, None)),
-        LotRequest::Manifest(name) => {
-            let store = lot::Store {
-                dir: home.join("lots"),
-                project_id: gated.project.id.clone(),
-            };
-            Ok((LotSource::Manifest, Some(lot::load(&store, name)?)))
-        }
-        LotRequest::Files(files) => {
-            let prefix = lot::project_prefix(source, gated.root)?;
-            let tracked: HashSet<PathBuf> = lot::under_prefix(source.tracked_files()?, &prefix)
-                .into_iter()
-                .collect();
-            let files: Vec<PathBuf> = files.iter().map(|f| cwd.join(f)).collect();
-            let manifest = lot::build(
-                gated.root,
-                &source.rev_parse("HEAD")?,
-                "files",
-                &files,
-                &tracked,
-                state::rfc3339_utc(SystemTime::now()),
-            )?;
-            Ok((LotSource::Files, Some(manifest)))
-        }
-    }
-}
-
 pub fn run(
     gated: Gated,
     cwd: &Path,
@@ -464,7 +311,14 @@ pub fn run(
     let prefix = lot::project_prefix(&source, gated.root)?;
     let checkout_head = source.rev_parse("HEAD")?;
     let base = source.rev_parse(request.base.as_deref().unwrap_or("HEAD"))?;
-    let (lot_source, manifest) = resolve_lot(&gated, &source, &home, cwd, &request.lot)?;
+    let (lot_source, manifest) = clone::resolve_lot(
+        gated.root,
+        &gated.project.id,
+        &source,
+        &home,
+        cwd,
+        &request.lot,
+    )?;
     let planned_root = match &request.work {
         Some(dir) => {
             temp::check_adoptable(dir, Some(&source_top))?;
@@ -487,13 +341,13 @@ pub fn run(
     refuse_metacharacters(&planned_root)?;
 
     let run_id = state::new_run_id(KIND, started.0);
-    let _lock = acquire(&home, request.wait, cancel)?;
+    let lock = lock::acquire(&home, KIND, KIND, request.wait, cancel)?;
     let files = RunFiles::new(&state::runs_dir(&home), &run_id);
     let mut run_state =
         RunState::for_current_process(&run_id, KIND, gated.project.clone(), started.0);
     state::write_state(&files, &run_state)
         .map_err(|e| environment(format!("cannot write run state: {e}")))?;
-    announce(&home, &run_id)?;
+    lock.announce(&run_id)?;
     let marker = format!(
         "dokimasia gate: run {run_id} started, verdict {}",
         files.verdict().display()
@@ -664,89 +518,29 @@ impl Context<'_> {
         self.repo().join(self.prefix)
     }
 
-    /// Refuses a spawn cwd that resolves, through a link or junction, out of the project in
-    /// the clone. A cwd that does not exist is left to the spawn, which reports it.
     fn confine(&self, cwd: &Path) -> Result<(), String> {
-        let Ok(found) = cwd.canonicalize() else {
-            return Ok(());
-        };
-        let root = canonical(&self.repo().join(self.prefix));
-        if found.starts_with(&root) {
-            Ok(())
-        } else {
-            Err(format!(
-                "cwd {} resolves to {}, outside the project in the clone",
-                cwd.display(),
-                found.display()
-            ))
-        }
+        clone::confine(&self.clone_project(), cwd)
     }
 
     fn logs(&self) -> PathBuf {
         self.work.join("logs")
     }
 
-    fn tmp_vars(&self) -> Vec<(OsString, OsString)> {
-        let tmp = self.work.join("tmp").into_os_string();
-        ["TEMP", "TMP", "TMPDIR"]
-            .into_iter()
-            .map(|key| (OsString::from(key), tmp.clone()))
-            .collect()
+    fn tmp(&self) -> PathBuf {
+        self.work.join("tmp")
     }
 
     /// The project environment, then TEMP, TMP and TMPDIR inside the work directory; a later
     /// `set` entry overrides an earlier one.
     fn child_env(&self) -> EnvPolicy {
         let mut env = self.env.clone();
-        env.set.extend(self.tmp_vars());
-        env
-    }
-
-    fn git_env(&self) -> EnvPolicy {
-        let mut env = EnvPolicy {
-            inherit: true,
-            purge_prefixes: vec!["GIT_".to_string()],
-            purge_exact: Vec::new(),
-            set: vec![("GIT_OPTIONAL_LOCKS".into(), "0".into())],
-        };
-        env.set.extend(self.tmp_vars());
+        env.set.extend(clone::tmp_vars(&self.tmp()));
         env
     }
 
     /// Git in the work directory, never in the source checkout.
     fn git(&self, args: &[OsString]) -> Result<(), Failure> {
-        let mut argv = vec![OsString::from("git")];
-        argv.extend(args.iter().cloned());
-        let spec = Spec {
-            argv,
-            cwd: self.work.to_path_buf(),
-            env: self.git_env(),
-            timeout: Some(crate::git_source::GIT_TIMEOUT),
-            output: Output::Capture {
-                limit: CAPTURE_LIMIT,
-            },
-        };
-        let run = runner::run(&spec, self.cancel);
-        let what = args
-            .iter()
-            .take(3)
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join(" ");
-        match run.outcome {
-            Outcome::Exited { code: 0 } => Ok(()),
-            Outcome::Interrupted => Err(Failure::new(ExitCode::Interrupted, "interrupted")),
-            Outcome::Exited { code } => Err(environment(format!(
-                "git {what}: exit {code}: {}",
-                String::from_utf8_lossy(&run.stderr)
-                    .lines()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("")
-                    .trim()
-            ))),
-            Outcome::TimedOut => Err(environment(format!("git {what}: timed out"))),
-            Outcome::SpawnFailed { reason } => Err(environment(format!("git {what}: {reason}"))),
-        }
+        clone::git(self.work, &self.tmp(), args, CAPTURE_LIMIT, self.cancel).map(|_| ())
     }
 
     fn git_in_repo(&self, args: &[&str], paths: &[String]) -> Result<(), Failure> {
@@ -836,15 +630,6 @@ fn prepare(
         overlay(ctx, manifest, result)?;
     }
     seed(ctx)
-}
-
-fn git_path(prefix: &Path, rel: &str) -> String {
-    prefix
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .chain(std::iter::once(rel.to_string()))
-        .collect::<Vec<_>>()
-        .join("/")
 }
 
 fn overlay(ctx: &Context, manifest: &LotManifest, result: &mut GateResult) -> Result<(), Failure> {
@@ -957,77 +742,14 @@ fn harvest(ctx: &Context, warnings: &mut Vec<String>) {
     }
 }
 
-/// Probes run in the clone, where version files and per-directory tool shims resolve as
-/// they will for the steps.
 fn check_toolchain(ctx: &Context, result: &mut GateResult) -> Result<(), Failure> {
-    let root = ctx.clone_project();
-    for t in &ctx.gated.config.toolchain {
-        let spec = Spec {
-            argv: t.probe.iter().map(OsString::from).collect(),
-            cwd: root.clone(),
-            env: ctx.child_env(),
-            timeout: Some(PROBE_TIMEOUT),
-            output: Output::Capture {
-                limit: CAPTURE_LIMIT,
-            },
-        };
-        ctx.confine(&root).map_err(integrity)?;
-        let run = runner::run(&spec, ctx.cancel);
-        if run.outcome == Outcome::Interrupted {
-            return Err(Failure::new(ExitCode::Interrupted, "interrupted"));
-        }
-        let actual = match &run.outcome {
-            Outcome::Exited { code: 0 } => probe_line(&String::from_utf8_lossy(&run.stdout)),
-            other => probe_line(&format!("probe failed: {other:?}")),
-        };
-        let probed = run.outcome == Outcome::Exited { code: 0 };
-        let (expected, ok) = match (&t.equals_file, &t.matches) {
-            (Some(file), _) => {
-                let want = lot::confined_path(&root, file)
-                    .ok()
-                    .flatten()
-                    .filter(|_| plain_relative(file))
-                    .and_then(|path| fs::read_to_string(path).ok())
-                    .map(|text| text.trim().to_string());
-                match want {
-                    Some(want) => (want.clone(), probed && want == actual),
-                    None => (format!("{file}: unreadable"), false),
-                }
-            }
-            (None, Some(pattern)) => (
-                pattern.clone(),
-                probed && regex::Regex::new(pattern).is_ok_and(|re| re.is_match(&actual)),
-            ),
-            (None, None) => (String::new(), probed),
-        };
-        result.toolchain.push(ToolchainCheck {
-            name: t.name.clone(),
-            expected,
-            actual,
-            ok,
-        });
-    }
-    match result.toolchain.iter().find(|t| !t.ok) {
-        Some(t) => Err(environment(format!(
-            "toolchain {}: expected {}, got {}",
-            t.name, t.expected, t.actual
-        ))),
-        None => Ok(()),
-    }
-}
-
-/// Longest probe output kept in the verdict.
-const PROBE_LINE_LIMIT: usize = 200;
-
-/// The first non-empty line of a probe's output, without control characters and capped, so
-/// the verdict never carries what else a probe printed.
-fn probe_line(output: &str) -> String {
-    output
-        .lines()
-        .map(|line| line.chars().filter(|c| !c.is_control()).collect::<String>())
-        .find(|line| !line.trim().is_empty())
-        .map(|line| line.trim().chars().take(PROBE_LINE_LIMIT).collect())
-        .unwrap_or_default()
+    clone::check_toolchain(
+        &ctx.gated.config.toolchain,
+        &ctx.clone_project(),
+        &ctx.child_env(),
+        ctx.cancel,
+        &mut result.toolchain,
+    )
 }
 
 fn substitute(text: &str, work: &str) -> String {
