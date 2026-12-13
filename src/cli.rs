@@ -10,7 +10,7 @@ use crate::config::{self, Config};
 use crate::contract::{self, Cleanup, Envelope, ExitCode, Failure, Project, TOOL_VERSION, Verdict};
 use crate::git_source::Source;
 use crate::runner::Cancel;
-use crate::{battery, ci, doctor, gate, lot, mutate, schema, state, user_config};
+use crate::{affected, battery, ci, doctor, gate, lot, mutate, schema, state, user_config};
 
 #[derive(Debug, Parser)]
 #[command(name = "dokimasia", version, about, disable_help_subcommand = true)]
@@ -32,6 +32,8 @@ pub enum Command {
     Gate(GateArgs),
     /// Run a mutant battery on the project's persistent mirror.
     Mutate(MutateArgs),
+    /// List the tests reached by changed files.
+    Affected(AffectedArgs),
     /// Print the JSON Schema of a command result or of the config file.
     Schema { target: String },
     /// Check the toolchain and prerequisites.
@@ -122,6 +124,23 @@ pub struct MutateArgs {
     pub wait: Option<u64>,
 }
 
+/// Changed files, a lot, or both; checked by `affected::run` so the refusal still writes its
+/// `--json` envelope.
+#[derive(Debug, clap::Args)]
+pub struct AffectedArgs {
+    /// Changed files, deleted ones included.
+    pub files: Vec<PathBuf>,
+    /// Add the files of a lot frozen with `lot freeze`.
+    #[arg(long, value_name = "LOT")]
+    pub from_lot: Option<String>,
+    /// Also select the tests naming this identifier.
+    #[arg(long, value_name = "NAME")]
+    pub symbol: Vec<String>,
+    /// Include the tests that enumerate the tree.
+    #[arg(long)]
+    pub wide: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum GateCommand {
     /// Current state or final summary of a run.
@@ -162,6 +181,7 @@ Usage
   dokimasia gate status <run_id>                      state or final summary of a run
   dokimasia mutate (--mutants <f.json> | --mutant '<file>:<anchor>=><new>') --test <./t>...
                    [--sep <s>] [--wait <s>] [--base <sha>] [--manifest <lot> | --files <f>...]
+  dokimasia affected <file>... [--from-lot <lot>] [--symbol <s>]... [--wide]  tests to run
   dokimasia doctor                                    toolchain, CLI version, gh
   dokimasia ci status [--sha <rev>] [--wait [--timeout <min>]]  CI runs of HEAD via gh
   dokimasia schema <target>                           JSON Schema (config, lot, lot-check, gate, ...)
@@ -186,12 +206,11 @@ Files
   results    lot and doctor write their envelope only where --json points;
              a failed command still writes it, with verdict error and reason
   runs       gate, mutate write runs/<run_id>.verdict.json, .summary.txt, .done;
-             ci status writes runs/<run_id>.verdict.json; its path ends the output
+             ci status, affected write runs/<run_id>.verdict.json; its path ends the output
 
 Rules
-  --from-diff reads git status and ls-files; it never diffs the worktree.
-  A lot freeze records modified, new and deleted files; check reports
-  changed, missing and reappeared files.
+  --from-diff reads git status and ls-files, never a worktree diff. check
+  reports the changed, missing and reappeared files of a lot.
 ";
 
 struct Outcome<R> {
@@ -209,7 +228,9 @@ struct Opened {
 
 pub fn run(cli: Cli) -> Result<ExitCode, Failure> {
     let started = (SystemTime::now(), Instant::now());
-    if let (Command::Gate(_) | Command::Mutate(_), Some(json)) = (&cli.command, &cli.json) {
+    if let (Command::Gate(_) | Command::Mutate(_) | Command::Affected(_), Some(json)) =
+        (&cli.command, &cli.json)
+    {
         gate::refuse_json_in_source(&current_dir()?, json)?;
     }
     let failure_json = cli.json.clone();
@@ -348,6 +369,42 @@ fn execute(
                 cli.json.as_deref(),
                 started,
                 cancel,
+            )
+        }
+        Command::Affected(args) => {
+            let request = affected::Request {
+                files: args.files,
+                from_lot: args.from_lot,
+                symbols: args.symbol,
+                wide: args.wide,
+            };
+            let opened = open_project(&cwd, project)?;
+            let report = affected::run(
+                &affected::Target {
+                    root: &opened.root,
+                    config: &opened.config,
+                    project: &opened.project,
+                },
+                &cwd,
+                &request,
+            )?;
+            if cancel.is_cancelled() {
+                return Err(Failure::new(ExitCode::Interrupted, "interrupted"));
+            }
+            let files = state::RunFiles::new(&state::runs_dir(&state::home()?), run_id);
+            finish(
+                cli.json.as_deref(),
+                affected::KIND,
+                run_id.to_string(),
+                Some(opened.project),
+                started,
+                Outcome {
+                    lines: report.lines,
+                    result: report.result,
+                    code: ExitCode::Green,
+                    warnings: report.warnings,
+                },
+                Some(&files),
             )
         }
         Command::Ci(CiCommand::Status { sha, wait, timeout }) => {
@@ -739,6 +796,7 @@ fn kind(command: &Command) -> &'static str {
         Command::Lot(LotCommand::Check { .. }) => "lot-check",
         Command::Gate(_) => gate::KIND,
         Command::Mutate(_) => mutate::KIND,
+        Command::Affected(_) => affected::KIND,
         Command::Schema { .. } => "schema",
         Command::Doctor => "doctor",
         Command::Ci(CiCommand::Status { .. }) => "ci",

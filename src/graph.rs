@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     CallExpression, ExportAllDeclaration, ExportFromDeclaration, Expression, ImportDeclaration,
-    ImportExpression, TSExternalModuleReference, TSImportType,
+    ImportExpression, StringLiteral, TSExternalModuleReference, TSImportType, TemplateLiteral,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
@@ -30,6 +30,10 @@ pub struct Node {
     pub parse_error: Option<String>,
     /// Specifiers naming project code that no configuration resolves.
     pub unresolved: Vec<String>,
+    /// For a file that reads files as text: the strings that may name one, with their line.
+    pub literals: Vec<(u32, String)>,
+    /// Lines of the reads whose path is built at run time.
+    pub computed_reads: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -37,6 +41,8 @@ pub struct Graph {
     pub nodes: BTreeMap<String, Node>,
     /// Why no part of the graph can be trusted.
     pub broken: Vec<String>,
+    /// Project files that decide how specifiers resolve.
+    pub shaping: BTreeSet<String>,
 }
 
 /// Every path is relative to `root`, with forward slashes.
@@ -51,6 +57,8 @@ pub struct Inputs<'a> {
     pub exclude: &'a Globs,
     /// The `tsconfig` files the project declares.
     pub tsconfigs: &'a [String],
+    /// Calls that read a file as text, as `name` or `object.name`.
+    pub read_calls: &'a [String],
 }
 
 pub fn build(inputs: &Inputs) -> Result<Graph, Failure> {
@@ -61,24 +69,28 @@ pub fn build(inputs: &Inputs) -> Result<Graph, Failure> {
         )
     })?;
     let kept = || inputs.files.iter().filter(|f| !inputs.exclude.matches(f));
-    let is_tsconfig = |file: &str| {
-        let name = file.rsplit('/').next().unwrap_or(file);
-        (name.starts_with("tsconfig") && name.ends_with(".json")) || name == "jsconfig.json"
-    };
     let configs = inputs
         .tsconfigs
         .iter()
         .chain(kept().filter(|f| is_tsconfig(f)));
     let chains = tsconfig::read(inputs.root, configs);
+    let is_manifest = |file: &&String| name_of(file) == "package.json";
     let packages: BTreeSet<String> = kept()
-        .filter(|f| f.rsplit('/').next() == Some("package.json"))
+        .filter(is_manifest)
         .filter_map(|f| package_name(&inputs.root.join(f)))
         .collect();
     let resolvers = Resolvers::new(inputs.root, inputs.tsconfigs);
 
+    let shaping = chains
+        .files
+        .iter()
+        .filter_map(|path| project_relative(&canonical, path))
+        .chain(kept().filter(is_manifest).cloned())
+        .collect();
     let mut graph = Graph {
         nodes: BTreeMap::new(),
         broken: chains.broken,
+        shaping,
     };
     let mut queue: VecDeque<String> = inputs.entries.iter().cloned().collect();
     while let Some(file) = queue.pop_front() {
@@ -110,14 +122,22 @@ pub fn build(inputs: &Inputs) -> Result<Graph, Failure> {
         if parsed.fatal_error && node.parse_error.is_none() {
             node.parse_error = Some("the parser gave up".to_string());
         }
-        let mut found = Specifiers::default();
+        let mut found = Facts::new(inputs.read_calls);
         found.visit_program(&parsed.program);
         let line = |offset: u32| {
             let before = &source.as_bytes()[..offset as usize];
             before.iter().filter(|b| **b == b'\n').count() as u32 + 1
         };
         node.computed = found.computed.iter().map(|at| line(*at)).collect();
-        for (spec, at) in found.literal {
+        node.computed_reads = found.computed_reads.iter().map(|at| line(*at)).collect();
+        if found.reads {
+            node.literals = found
+                .strings
+                .into_iter()
+                .map(|(at, value)| (line(at), value))
+                .collect();
+        }
+        for (spec, at) in found.specifiers {
             let Some(targets) = resolvers.targets(&file, &path, &spec) else {
                 if is_internal(&spec, &chains.aliases, &packages) {
                     node.unresolved
@@ -138,6 +158,20 @@ pub fn build(inputs: &Inputs) -> Result<Graph, Failure> {
         graph.nodes.insert(file, node);
     }
     Ok(graph)
+}
+
+fn name_of(file: &str) -> &str {
+    file.rsplit('/').next().unwrap_or(file)
+}
+
+fn is_tsconfig(file: &str) -> bool {
+    let name = name_of(file);
+    (name.starts_with("tsconfig") && name.ends_with(".json")) || name == "jsconfig.json"
+}
+
+/// Whether a file of this name decides how specifiers resolve, even one that is gone.
+pub(crate) fn shapes_resolution(file: &str) -> bool {
+    is_tsconfig(file) || name_of(file) == "package.json"
 }
 
 fn package_name(manifest: &Path) -> Option<String> {
@@ -165,7 +199,7 @@ fn is_internal(spec: &str, aliases: &BTreeSet<String>, packages: &BTreeSet<Strin
 
 /// `None` outside the project or inside an installed package. Both sides are canonical, so the
 /// result carries the case and the link targets of the file system, not those of the specifier.
-fn project_relative(canonical_root: &Path, target: &Path) -> Option<String> {
+pub(crate) fn project_relative(canonical_root: &Path, target: &Path) -> Option<String> {
     let target = fs::canonicalize(target).ok()?;
     let parts: Vec<_> = target
         .strip_prefix(canonical_root)
@@ -248,19 +282,104 @@ fn options(tsconfig: TsconfigDiscovery) -> ResolveOptions {
     }
 }
 
-#[derive(Default)]
-struct Specifiers {
-    /// With the offset of the construct naming each.
-    literal: Vec<(String, u32)>,
+/// What one file says about the other files it touches. Offsets locate each construct.
+struct Facts<'c> {
+    read_calls: &'c [String],
+    specifiers: Vec<(String, u32)>,
     computed: Vec<u32>,
+    reads: bool,
+    strings: Vec<(u32, String)>,
+    computed_reads: Vec<u32>,
 }
 
-impl Specifiers {
+impl<'c> Facts<'c> {
+    fn new(read_calls: &'c [String]) -> Facts<'c> {
+        Facts {
+            read_calls,
+            specifiers: Vec::new(),
+            computed: Vec::new(),
+            reads: false,
+            strings: Vec::new(),
+            computed_reads: Vec::new(),
+        }
+    }
+
     fn argument(&mut self, value: Option<&Expression>, at: u32) {
         match value.and_then(text) {
-            Some(spec) => self.literal.push((spec, at)),
+            Some(spec) => self.specifiers.push((spec, at)),
             None => self.computed.push(at),
         }
+    }
+
+    fn is_read(&self, object: Option<&str>, name: &str) -> bool {
+        self.read_calls
+            .iter()
+            .any(|call| match call.split_once('.') {
+                Some((o, n)) => object == Some(o) && name == n,
+                None => name == call,
+            })
+    }
+}
+
+/// `name` or `object.name` of a callee.
+fn callee<'a>(expression: &'a Expression) -> Option<(Option<&'a str>, &'a str)> {
+    match expression {
+        Expression::Identifier(id) => Some((None, id.name.as_str())),
+        Expression::StaticMemberExpression(member) => {
+            let object = match &member.object {
+                Expression::Identifier(id) => Some(id.name.as_str()),
+                _ => None,
+            };
+            Some((object, member.property.name.as_str()))
+        }
+        _ => None,
+    }
+}
+
+/// The literal arguments that end a `join`, and whether only unknown roots precede them.
+fn joined(call: &CallExpression) -> Option<(String, bool)> {
+    let parts: Vec<Option<String>> = call
+        .arguments
+        .iter()
+        .map(|a| a.as_expression().and_then(text))
+        .collect();
+    let start = parts
+        .iter()
+        .rposition(Option::is_none)
+        .map_or(0, |at| at + 1);
+    let tail: Vec<String> = parts[start..].iter().flatten().cloned().collect();
+    if tail.is_empty() {
+        return None;
+    }
+    let only_roots = parts[..start].iter().all(Option::is_none);
+    Some((tail.join("/"), only_roots))
+}
+
+fn is_join(expression: &Expression) -> bool {
+    matches!(callee(expression), Some((_, "join" | "resolve")))
+}
+
+/// Whether the path handed to a read is written out in the file.
+fn written(argument: &Expression) -> bool {
+    match argument {
+        Expression::CallExpression(call) if is_join(&call.callee) => {
+            joined(call).is_some_and(|(_, only_roots)| only_roots)
+        }
+        Expression::NewExpression(new) => new
+            .arguments
+            .first()
+            .and_then(|a| a.as_expression())
+            .and_then(text)
+            .is_some(),
+        // An unknown root followed by a written tail, as `join` allows.
+        Expression::TemplateLiteral(t) if t.expressions.len() == 1 => {
+            let part = |at: usize| {
+                let cooked = t.quasis.get(at).and_then(|q| q.value.cooked.as_ref());
+                cooked.map(|c| c.display().to_string()).unwrap_or_default()
+            };
+            part(0).is_empty() && part(1).starts_with('/')
+        }
+        other => text(other).is_some(),
     }
 }
 
@@ -277,34 +396,34 @@ fn text(expression: &Expression) -> Option<String> {
     }
 }
 
-impl<'a> Visit<'a> for Specifiers {
+impl<'a> Visit<'a> for Facts<'_> {
     fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
         let spec = it.source.value.display().to_string();
-        self.literal.push((spec, it.span.start));
+        self.specifiers.push((spec, it.span.start));
         walk::walk_import_declaration(self, it);
     }
 
     fn visit_export_from_declaration(&mut self, it: &ExportFromDeclaration<'a>) {
         let spec = it.source.value.display().to_string();
-        self.literal.push((spec, it.span.start));
+        self.specifiers.push((spec, it.span.start));
         walk::walk_export_from_declaration(self, it);
     }
 
     fn visit_export_all_declaration(&mut self, it: &ExportAllDeclaration<'a>) {
         let spec = it.source.value.display().to_string();
-        self.literal.push((spec, it.span.start));
+        self.specifiers.push((spec, it.span.start));
         walk::walk_export_all_declaration(self, it);
     }
 
     fn visit_ts_import_type(&mut self, it: &TSImportType<'a>) {
         let spec = it.source.value.display().to_string();
-        self.literal.push((spec, it.span.start));
+        self.specifiers.push((spec, it.span.start));
         walk::walk_ts_import_type(self, it);
     }
 
     fn visit_ts_external_module_reference(&mut self, it: &TSExternalModuleReference<'a>) {
         let spec = it.expression.value.display().to_string();
-        self.literal.push((spec, it.span.start));
+        self.specifiers.push((spec, it.span.start));
         walk::walk_ts_external_module_reference(self, it);
     }
 
@@ -314,13 +433,46 @@ impl<'a> Visit<'a> for Specifiers {
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        let first = it.arguments.first().and_then(|a| a.as_expression());
         if it.callee.is_specific_id("require")
             || it.callee.is_specific_member_access("mock", "module")
             || it.callee.is_specific_member_access("require", "resolve")
         {
-            let first = it.arguments.first().and_then(|a| a.as_expression());
             self.argument(first, it.span.start);
         }
+        if let Some((object, name)) = callee(&it.callee)
+            && self.is_read(object, name)
+        {
+            self.reads = true;
+            if !first.is_some_and(written) {
+                self.computed_reads.push(it.span.start);
+            }
+        }
+        // One literal alone is already recorded as a string.
+        if is_join(&it.callee)
+            && let Some((path, _)) = joined(it)
+            && path.contains('/')
+        {
+            self.strings.push((it.span.start, path));
+        }
         walk::walk_call_expression(self, it);
+    }
+
+    fn visit_string_literal(&mut self, it: &StringLiteral<'a>) {
+        self.strings
+            .push((it.span.start, it.value.display().to_string()));
+    }
+
+    fn visit_template_literal(&mut self, it: &TemplateLiteral<'a>) {
+        let last = it.quasis.last().and_then(|q| q.value.cooked.as_ref());
+        if let Some(last) = last.map(|c| c.display().to_string()) {
+            // After a substitution, what starts at a separator is the tail of a path.
+            if it.expressions.is_empty() {
+                self.strings.push((it.span.start, last));
+            } else if let Some(tail) = last.strip_prefix('/') {
+                self.strings.push((it.span.start, tail.to_string()));
+            }
+        }
+        walk::walk_template_literal(self, it);
     }
 }

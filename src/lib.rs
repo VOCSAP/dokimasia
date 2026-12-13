@@ -1,3 +1,4 @@
+pub mod affected;
 pub mod attest;
 pub mod battery;
 pub mod ci;
@@ -16,6 +17,7 @@ pub mod mirror;
 pub mod mutate;
 pub mod runner;
 pub mod schema;
+pub mod select;
 pub mod state;
 pub mod temp;
 pub mod tsconfig;

@@ -367,7 +367,7 @@ fn read_file(path: &Path) -> Result<Option<Vec<u8>>, Failure> {
 
 /// The relative path is lexical; containment is also checked on canonical paths, so a
 /// junction or link out of the root is refused.
-fn relative_to_root(root: &Path, file: &Path) -> Result<PathBuf, Failure> {
+pub(crate) fn relative_to_root(root: &Path, file: &Path) -> Result<PathBuf, Failure> {
     let outside = || {
         Failure::new(
             ExitCode::Usage,
@@ -435,7 +435,7 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-fn slash_path(rel: &Path) -> String {
+pub(crate) fn slash_path(rel: &Path) -> String {
     rel.components()
         .map(|c| c.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()

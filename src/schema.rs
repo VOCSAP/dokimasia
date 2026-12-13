@@ -1,6 +1,7 @@
 use schemars::{JsonSchema, Schema, schema_for};
 use serde_json::{Value, json};
 
+use crate::affected::AffectedResult;
 use crate::ci::CiResult;
 use crate::config::Config;
 use crate::contract::{Envelope, ExitCode, Failure, schema_id};
@@ -10,8 +11,7 @@ use crate::lot::{LotCheckResult, LotManifest};
 use crate::mutate::MutateResult;
 use crate::user_config::UserConfig;
 
-/// Accepted by `schema_for`; command envelopes whose result is not specified yet keep an
-/// open `result`, the envelope itself is still pinned.
+/// Accepted by `schema_for`.
 pub const TARGETS: &[&str] = &[
     "config",
     "user-config",
@@ -38,7 +38,7 @@ pub fn schema_for(target: &str) -> Result<Value, Failure> {
         "gate" => envelope::<GateResult>(target),
         "ci" => envelope::<CiResult>(target),
         "mutate" => envelope::<MutateResult>(target),
-        "affected" => envelope::<Value>(target),
+        "affected" => envelope::<AffectedResult>(target),
         other => {
             return Err(Failure::new(
                 ExitCode::Usage,

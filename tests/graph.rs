@@ -39,6 +39,7 @@ impl Project {
             entries: &entries,
             exclude: &Globs::new("exclude", &owned(exclude)).expect("globs"),
             tsconfigs: &owned(tsconfigs),
+            read_calls: &[],
         })
         .expect("graph")
     }
