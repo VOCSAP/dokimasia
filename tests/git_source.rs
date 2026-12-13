@@ -91,6 +91,26 @@ fn stale_repo() -> PathBuf {
 }
 
 #[test]
+fn callers_asking_for_one_scratch_name_at_once_each_get_their_own_folder() {
+    let start = std::sync::Arc::new(std::sync::Barrier::new(32));
+    let workers: Vec<_> = (0..32)
+        .map(|_| {
+            let start = start.clone();
+            std::thread::spawn(move || {
+                start.wait();
+                (0..100).map(|_| scratch("shared")).collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let folders: Vec<PathBuf> = workers
+        .into_iter()
+        .flat_map(|w| w.join().unwrap())
+        .collect();
+    let distinct: std::collections::BTreeSet<_> = folders.iter().collect();
+    assert_eq!(distinct.len(), folders.len());
+}
+
+#[test]
 fn every_read_leaves_the_source_and_its_index_untouched() {
     let repo = stale_repo();
     let source = Source::open(&repo).unwrap();

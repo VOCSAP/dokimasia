@@ -3,6 +3,7 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The `probe_child` example that `cargo test` builds. Its directory depends on the cargo
@@ -23,12 +24,15 @@ pub fn probe_exe() -> PathBuf {
 
 /// A fresh directory under the temp dir; tests never delete, the temp dir owner does.
 pub fn scratch(name: &str) -> PathBuf {
+    // The clock alone gives the same stamp to two threads now and then.
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let dir = env::temp_dir().join(format!(
-        "dokimasia-it-{}-{nanos:x}-{name}",
+        "dokimasia-it-{}-{nanos:x}-{call}-{name}",
         std::process::id()
     ));
     fs::create_dir_all(&dir).expect("scratch dir");
