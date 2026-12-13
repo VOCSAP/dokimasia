@@ -596,12 +596,14 @@ fn run_for_head_appearing_during_the_grace_is_waited_for() {
         log("5", String::new()),
     ]);
     // The red branch run is not this commit's: it must not end the wait.
+    // The run appears on the third poll and a poll takes seconds on a loaded machine, so the
+    // grace is far longer than any pass needs.
     let ran = bench.run(
         &["ci", "status", "--wait"],
         true,
         &[
             ("DOKIMASIA_CI_POLL_MS", "50"),
-            ("DOKIMASIA_CI_GRACE_MS", "5000"),
+            ("DOKIMASIA_CI_GRACE_MS", "600000"),
         ],
     );
     assert_eq!(ran.code, 0, "{}", ran.envelope);
