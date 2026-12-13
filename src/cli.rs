@@ -450,8 +450,8 @@ fn execute(
                 outcome => outcome,
             };
             outcome
-                .and_then(|outcome| {
-                    finish(
+                .and_then(|(outcome, of_checkout_head)| {
+                    let code = finish(
                         cli.json.as_deref(),
                         "ci",
                         run_id.to_string(),
@@ -459,7 +459,11 @@ fn execute(
                         started,
                         outcome,
                         Some(&files),
-                    )
+                    )?;
+                    if of_checkout_head && matches!(code, ExitCode::Green | ExitCode::Red) {
+                        hook::forget_pushes(&opened.project.id);
+                    }
+                    Ok(code)
                 })
                 .inspect_err(|failure| {
                     let envelope =
@@ -612,7 +616,7 @@ fn ci_status(
     wait: bool,
     timeout: u64,
     cancel: &Cancel,
-) -> Result<Outcome<ci::CiResult>, Failure> {
+) -> Result<(Outcome<ci::CiResult>, bool), Failure> {
     let section = opened.config.ci.as_ref().ok_or_else(|| {
         Failure::new(
             ExitCode::Usage,
@@ -658,17 +662,15 @@ fn ci_status(
         None
     };
     let report = ci::status(&query, &gh, &behind, wait.as_ref(), cancel)?;
-    if query.is_checkout_head && matches!(report.code, ExitCode::Green | ExitCode::Red) {
-        hook::forget_pushes(&opened.project.id);
-    }
-    Ok(Outcome {
+    let outcome = Outcome {
         lines: ci::summary(&report),
         code: report.code,
         warnings: report.warnings,
         cleanup: Cleanup::none(),
         reason: None,
         result: report.result,
-    })
+    };
+    Ok((outcome, query.is_checkout_head))
 }
 
 fn wait_ms(key: &str, default: Duration) -> Result<Duration, Failure> {

@@ -123,17 +123,21 @@ impl Bench {
         bench
     }
 
-    fn spawn(&self, args: &[&str]) -> Child {
-        Command::new(env!("CARGO_BIN_EXE_dokimasia"))
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dokimasia"));
+        command
             .arg("hook")
             .args(args)
             .current_dir(&self.top)
             .env("DOKIMASIA_HOME", &self.home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn spawn(&self, args: &[&str]) -> Child {
+        self.command(args).spawn().unwrap()
     }
 
     fn raw(&self, args: &[&str], input: &[u8]) -> Ran {
@@ -158,7 +162,6 @@ impl Bench {
         )
     }
 
-    /// Context of a push reminder, its client and its push count checked.
     fn reminded(&self, ran: &Ran, workflow: &str, count: usize) {
         let context = ran.context("PostToolUse");
         assert!(
@@ -401,6 +404,107 @@ fn the_reminder_needs_both_the_switch_and_a_ci_section() {
         "all except release",
         1,
     );
+}
+
+#[test]
+fn the_output_of_a_chain_does_not_cancel_its_push() {
+    let bench = Bench::new("hook-chain-output");
+    let command = "git push && printf 'Everything up-to-date'";
+    let mut call = payload("PostToolUse", &bench.client, command, "toolu_chain");
+    call["tool_response"]["stdout"] = json!("Everything up-to-date");
+    bench.reminded(&bench.send("PostToolUse", &call), "client-build", 1);
+}
+
+#[test]
+fn no_reminder_when_every_listed_workflow_is_ignored() {
+    let bench = Bench::new("hook-all-ignored");
+    let file = bench.client.join("dokimasia.toml");
+    let watched = config("client-build");
+    let ignored = watched.replace("[hooks]", "ignore = [\"client-build\"]\n\n[hooks]");
+    bench.reminded(&bench.post(&bench.client, "git push"), "client-build", 1);
+    fs::write(&file, ignored).unwrap();
+    let ran = bench.post(&bench.client, "git push");
+    assert!(ran.code == 0 && ran.silent(), "{}", ran.stdout);
+    fs::write(&file, watched).unwrap();
+    bench.reminded(&bench.post(&bench.client, "git push"), "client-build", 2);
+}
+
+#[test]
+fn a_thread_the_os_refuses_is_silent() {
+    let bench = Bench::new("hook-no-thread");
+    let input = payload("PostToolUse", &bench.client, "git push", "toolu_x").to_string();
+    let mut command = bench.command(&["PostToolUse"]);
+    // A stack no system can reserve makes every thread spawn fail.
+    command.env("RUST_MIN_STACK", (usize::MAX / 4).to_string());
+    let ran = finish(command.spawn().unwrap(), input.as_bytes());
+    assert!(
+        ran.code == 0 && ran.silent(),
+        "{} {:?} {:?}",
+        ran.code,
+        ran.stdout,
+        ran.stderr
+    );
+}
+
+fn link_dir(link: &Path, target: &Path) {
+    #[cfg(windows)]
+    {
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap()
+            .status;
+        assert!(status.success(), "mklink /J failed");
+    }
+    #[cfg(not(windows))]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[test]
+fn a_state_home_inside_a_client_repository_is_not_written() {
+    let mut bench = Bench::new("hook-home-inside");
+    let inside = bench.client.join(".state");
+    let linked = bench.top.join("linked");
+    link_dir(&linked, &bench.client);
+    let linked_hooks = bench.top.join("linked-hooks");
+    fs::create_dir_all(bench.client.join("held")).unwrap();
+    fs::create_dir_all(&linked_hooks).unwrap();
+    link_dir(&linked_hooks.join("hooks"), &bench.client.join("held"));
+    let before = snapshot(&bench.client);
+
+    let (client, other) = (bench.client.clone(), bench.other.clone());
+    let calls = [
+        (&inside, &client, "git push && sh replay.sh"),
+        (&inside, &client, "git -C ../other push"),
+        (&inside, &client, "git -C ../other log --all"),
+        (&inside, &other, "git -C \"../client one\" push"),
+        (&inside, &other, "git -C \"../client one\" log --all"),
+        (&linked.join(".state"), &client, "git push && sh replay.sh"),
+        (&linked_hooks, &client, "git push && sh replay.sh"),
+    ];
+    for (home, cwd, command) in calls {
+        bench.home = home.clone();
+        for ran in [bench.pre(cwd, command), bench.post(cwd, command)] {
+            assert!(
+                ran.code == 0 && ran.silent(),
+                "{} {command}: {}",
+                home.display(),
+                ran.stdout
+            );
+        }
+        assert!(snapshot(&client) == before, "{} {command}", home.display());
+    }
+    assert!(!inside.exists());
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&client)
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    assert_eq!(String::from_utf8_lossy(&status.stdout), "");
 }
 
 #[test]

@@ -21,6 +21,7 @@ use crate::lock::{self, Lock};
 use crate::runner::Cancel;
 use crate::shell::{self, Command, Word};
 use crate::state;
+use crate::temp;
 
 /// Bounds the whole call, a git child included: the confinement of the runner kills it when
 /// this process ends.
@@ -68,7 +69,6 @@ struct ToolInput {
     run_in_background: bool,
 }
 
-/// Serves one hook call; `args` are those after `hook`.
 pub fn serve(args: &[OsString]) {
     std::panic::set_hook(Box::new(|_| {}));
     let event = match args {
@@ -77,12 +77,15 @@ pub fn serve(args: &[OsString]) {
     };
     let Some(event) = event else { return };
     let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let mut input = Vec::new();
-        if std::io::stdin().read_to_end(&mut input).is_ok() {
-            sender.send(answer(event, &input)).ok();
-        }
-    });
+    // A refused thread drops the sender, which ends the wait below at once.
+    thread::Builder::new()
+        .spawn(move || {
+            let mut input = Vec::new();
+            if std::io::stdin().read_to_end(&mut input).is_ok() {
+                sender.send(answer(event, &input)).ok();
+            }
+        })
+        .ok();
     if let Ok(Some(context)) = receiver.recv_timeout(DEADLINE) {
         let output = json!({
             "hookSpecificOutput": {
@@ -131,12 +134,11 @@ fn redirect(payload: &Payload) -> Option<String> {
     if messages.is_empty() {
         return None;
     }
-    let (_lock, dir) = locked_state()?;
+    let (_lock, dir) = locked_state(&[&payload.cwd, file.parent()?])?;
     claim(&dir, Event::PreToolUse, &payload.tool_use_id)?;
     Some(messages.join("\n"))
 }
 
-/// After a `git push` that succeeded: what CI watches and how to read its verdict.
 fn push_reminder(payload: &Payload) -> Option<String> {
     // A background command has no outcome yet when the hook runs.
     let response = payload.tool_response.as_object()?;
@@ -148,20 +150,23 @@ fn push_reminder(payload: &Payload) -> Option<String> {
     }
     let commands = shell::chain(&payload.tool_input.command)?;
     let (dirs, pushes) = pushes(&commands)?;
-    let up_to_date: usize = ["stdout", "stderr"]
-        .iter()
-        .filter_map(|stream| response.get(*stream)?.as_str())
-        .map(|text| text.matches("Everything up-to-date").count())
-        .sum();
-    let pushes = pushes.checked_sub(up_to_date).filter(|left| *left > 0)?;
+    // In a chain the output mixes what every command prints, so it says nothing about the push.
+    let up_to_date = commands.len() == 1
+        && ["stdout", "stderr"]
+            .iter()
+            .filter_map(|stream| response.get(*stream)?.as_str())
+            .any(|text| text.contains("Everything up-to-date"));
+    if up_to_date {
+        return None;
+    }
     let file = client_config(&resolve(&payload.cwd, &dirs)?)?;
     let config = load(&file)?;
     if !config.hooks?.push_reminder {
         return None;
     }
-    let watched = watched(&config.ci?);
+    let watched = watched(&config.ci?)?;
     let root = file.parent()?;
-    let (_lock, dir) = locked_state()?;
+    let (_lock, dir) = locked_state(&[&payload.cwd, root])?;
     claim(&dir, Event::PostToolUse, &payload.tool_use_id)?;
     let counter = counter(&dir, &config::project_id(root));
     let total = read_json::<usize>(&counter)
@@ -176,12 +181,13 @@ fn push_reminder(payload: &Payload) -> Option<String> {
     ))
 }
 
-fn watched(ci: &Ci) -> String {
+/// `None` when `ignore` covers every listed workflow.
+fn watched(ci: &Ci) -> Option<String> {
     if ci.workflows.is_empty() {
-        return match ci.ignore.is_empty() {
+        return Some(match ci.ignore.is_empty() {
             true => "all".to_string(),
             false => format!("all except {}", ci.ignore.join(", ")),
-        };
+        });
     }
     let kept: Vec<&str> = ci
         .workflows
@@ -189,7 +195,7 @@ fn watched(ci: &Ci) -> String {
         .filter(|name| !ci.ignore.contains(name))
         .map(String::as_str)
         .collect();
-    kept.join(", ")
+    (!kept.is_empty()).then(|| kept.join(", "))
 }
 
 /// What one simple command means for the repository a push goes to.
@@ -293,7 +299,6 @@ fn moves_repository(word: &Word) -> bool {
     ) || name.starts_with("GIT_CONFIG")
 }
 
-/// The `-C` arguments the pushes of the chain share, and how many of them there are.
 fn pushes(commands: &[Command]) -> Option<(Vec<&str>, usize)> {
     let mut target: Option<Vec<&str>> = None;
     let mut count = 0;
@@ -320,7 +325,6 @@ fn pushes(commands: &[Command]) -> Option<(Vec<&str>, usize)> {
     Some((target?, count))
 }
 
-/// Whether a `git push` argument makes it send nothing.
 fn rehearses(arg: &str) -> bool {
     match arg.strip_prefix('-') {
         Some(long) if long.starts_with('-') => matches!(arg, "--dry-run" | "--help"),
@@ -333,7 +337,6 @@ fn rehearses(arg: &str) -> bool {
     }
 }
 
-/// Applies `-C` arguments to the cwd in order, as git does.
 fn resolve(cwd: &Path, dirs: &[&str]) -> Option<PathBuf> {
     dirs.iter()
         .filter(|dir| !dir.is_empty())
@@ -395,15 +398,26 @@ fn enclosing_config(target: &Path) -> Option<PathBuf> {
     None
 }
 
-/// A config this CLI version does not satisfy is not obeyed.
 fn load(file: &Path) -> Option<Config> {
     let config = config::load(file).ok()?;
     config::check_version(&config, TOOL_VERSION).ok()?;
     Some(config)
 }
 
-fn locked_state() -> Option<(Lock, PathBuf)> {
+/// `None`, with nothing created, when the state directory lies in the repository of one of
+/// `clients`, links followed.
+fn locked_state(clients: &[&Path]) -> Option<(Lock, PathBuf)> {
     let dir = state::home().ok()?.join("hooks");
+    let target = temp::resolved(&dir);
+    let in_a_client = clients.iter().any(|client| {
+        temp::resolved(client)
+            .ancestors()
+            .find(|above| above.join(".git").exists())
+            .is_some_and(|root| target.starts_with(root))
+    });
+    if in_a_client {
+        return None;
+    }
     let lock = lock::acquire(
         &dir,
         "hooks",
@@ -438,10 +452,12 @@ fn read_json<T: DeserializeOwned>(file: &Path) -> Option<T> {
     serde_json::from_slice(&fs::read(file).ok()?).ok()
 }
 
-/// Restarts the push count of a project whose CI verdict was just read.
 pub(crate) fn forget_pushes(project_id: &str) {
-    let counted = state::home().is_ok_and(|home| counter(&home.join("hooks"), project_id).exists());
-    if counted && let Some((_lock, dir)) = locked_state() {
-        contract::write_json_atomic(&counter(&dir, project_id), &0).ok();
+    let Some((_lock, dir)) = locked_state(&[]) else {
+        return;
+    };
+    let counter = counter(&dir, project_id);
+    if counter.exists() {
+        contract::write_json_atomic(&counter, &0).ok();
     }
 }

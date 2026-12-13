@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use common::{probe_exe, scratch};
+use dokimasia::runner::Cancel;
 use serde_json::{Value, json};
 
 const CONFIG: &str = "schema = 1\n\n[ci]\nprovider = \"github\"\nworkflows = [\"build\"]\n";
@@ -1437,21 +1438,76 @@ fn pushes_after_a_push(bench: &Bench, id: &str) -> String {
     count.trim_end_matches('.').to_string()
 }
 
+fn reminding_bench(name: &str) -> Bench {
+    let config = format!("{CONFIG}\n[hooks]\npush_reminder = true\n");
+    Bench::new(name, &config)
+}
+
+fn green_runs(sha: &str) -> Vec<Value> {
+    let runs = json!([run(8, sha, "completed", "success", "2030-01-01T15:00:00Z")]);
+    vec![
+        auth_ok(),
+        head_runs(sha, vec![ok(runs.to_string())]),
+        branch_runs(runs),
+    ]
+}
+
+#[test]
+fn a_ci_status_that_fails_keeps_the_push_count() {
+    let bench = reminding_bench("ci-pushes-failed");
+    assert_eq!(pushes_after_a_push(&bench, "a"), "1");
+    bench.script(green_runs(&bench.head()));
+    let output = bench
+        .command(true, &[])
+        .arg("--json")
+        .arg(bench.home.join("no-such-dir").join("out.json"))
+        .args(["ci", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(pushes_after_a_push(&bench, "b"), "2");
+}
+
+#[test]
+fn a_verdict_waits_for_the_reminder_that_holds_the_hook_state() {
+    let bench = reminding_bench("ci-pushes-race");
+    bench.script(green_runs(&bench.head()));
+    let state = bench.home.join("hooks");
+    // The test stands for the first reminder of a project: lock held, counter not yet written.
+    let held =
+        dokimasia::lock::acquire(&state, "hooks", "hook state", None, &Cancel::new()).unwrap();
+    let mut child = bench
+        .command(true, &[])
+        .args(["ci", "status"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let verdict_written = || {
+        fs::read_dir(bench.home.join("runs")).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|e| e.path().to_string_lossy().ends_with(".verdict.json"))
+        })
+    };
+    let started = Instant::now();
+    while !verdict_written() {
+        assert!(started.elapsed() < Duration::from_secs(30), "no verdict");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Long enough for a reset that does not wait for the lock to be over.
+    std::thread::sleep(Duration::from_millis(500));
+    let project = dokimasia::config::project_id(&bench.repo);
+    fs::write(state.join(format!("{project}.pushes.json")), "1").unwrap();
+    drop(held);
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    assert_eq!(pushes_after_a_push(&bench, "a"), "1");
+}
+
 #[test]
 fn a_verdict_of_head_restarts_the_push_count() {
-    let config = format!("{CONFIG}\n[hooks]\npush_reminder = true\n");
-    let bench = Bench::new("ci-pushes", &config);
+    let bench = reminding_bench("ci-pushes");
     let base = bench.head();
     let head = bench.commit("second");
-    let done = |sha: &str| run(8, sha, "completed", "success", "2030-01-01T15:00:00Z");
-    let green = |sha: &str| {
-        let runs = json!([done(sha)]);
-        vec![
-            auth_ok(),
-            head_runs(sha, vec![ok(runs.to_string())]),
-            branch_runs(runs),
-        ]
-    };
     assert_eq!(pushes_after_a_push(&bench, "a"), "1");
     assert_eq!(pushes_after_a_push(&bench, "b"), "2");
 
@@ -1463,12 +1519,12 @@ fn a_verdict_of_head_restarts_the_push_count() {
     assert_eq!(bench.run(&["ci", "status"], true, &[]).code, 6);
     assert_eq!(pushes_after_a_push(&bench, "c"), "3");
 
-    bench.script(green(&base));
+    bench.script(green_runs(&base));
     let other = bench.run(&["ci", "status", "--sha", &base], true, &[]);
     assert_eq!(other.code, 0, "{}", other.envelope);
     assert_eq!(pushes_after_a_push(&bench, "d"), "4");
 
-    bench.script(green(&head));
+    bench.script(green_runs(&head));
     let ran = bench.run(&["ci", "status"], true, &[]);
     assert_eq!(ran.code, 0, "{}", ran.envelope);
     assert_eq!(pushes_after_a_push(&bench, "e"), "1");

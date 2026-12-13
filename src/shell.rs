@@ -8,7 +8,6 @@ pub(crate) struct Word {
     pub text: String,
     /// The shell rewrites the word before the command sees it, so `text` is not its value.
     pub opaque: bool,
-    /// The word stands for the text of a heredoc.
     pub heredoc: bool,
 }
 
@@ -160,7 +159,6 @@ fn literal_heredoc(chars: &mut Peekable<Chars>) -> Option<()> {
 struct Words {
     command: Command,
     current: Option<Word>,
-    /// The next word names the target of a redirection, not an argument.
     redirected: bool,
 }
 
@@ -182,7 +180,6 @@ impl Words {
 mod tests {
     use super::*;
 
-    /// Commands as word lists, an opaque word prefixed with `?`.
     fn read(line: &str) -> Option<Vec<Vec<String>>> {
         let shown = |word: &Word| format!("{}{}", if word.opaque { "?" } else { "" }, word.text);
         chain(line).map(|commands| {
