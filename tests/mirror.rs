@@ -270,12 +270,7 @@ fn a_leftover_junction_is_moved_aside_as_a_link_and_its_target_is_untouched() {
             m.restore().unwrap();
             assert!(!link.exists());
             assert_eq!(read(&outside.join("keep.txt")), "keep");
-            for entry in fs::read_dir(work.join("discard")).unwrap() {
-                let path = entry.unwrap().path();
-                if path.to_string_lossy().ends_with("-escape") {
-                    fs::remove_dir(path).unwrap();
-                }
-            }
+            assert!(fs::read_dir(work.join("discard")).unwrap().count() >= 1);
         })
         .unwrap();
 }
@@ -301,7 +296,6 @@ fn a_reused_folder_linking_out_of_the_mirror_fails_the_attestation() {
             let link = m.project().join("deps").join("linked");
             junction(&link, &outside);
             let failure = m.restore().unwrap_err();
-            fs::remove_dir(&link).unwrap();
             assert_eq!(failure.code, ExitCode::Integrity);
             assert!(failure.reason.contains("leaves the mirror"), "{failure}");
         })
