@@ -5,7 +5,8 @@ set -euo pipefail
 usage='usage: third-party-notices.sh <output-file> [manifest-path]'
 output=${1:?$usage}
 manifest=${2:-$(dirname "$0")/../Cargo.toml}
-# Some crates publish no license text: theirs is read from <owner>/<repository> under here.
+# Some crates publish no license text: theirs is read from <owner>/<repository> under here,
+# where COMMIT holds the upstream commit the text was copied from.
 texts=$(dirname "$0")/licenses
 allowed='["MIT","Apache-2.0","BSD-2-Clause","BSD-3-Clause","ISC","Zlib","Unicode-3.0","0BSD","MPL-2.0"]'
 
@@ -73,9 +74,11 @@ printf 'Third-party software notices for dokimasia.\n\n%s\n%s\n' \
 while IFS=$'\t' read -r name version license repository directory verdict; do
   [[ -n "$name" ]] || continue
   collect "$directory"
+  kept=
   if ((${#files[@]} == 0)) && [[ "$repository" == https://github.com/* ]]; then
     upstream=${repository#https://github.com/}
-    collect "$texts/${upstream%.git}"
+    kept="$texts/${upstream%.git}"
+    collect "$kept"
   fi
   if [[ "$verdict" != "permitted" ]]; then
     printf 'refused: %s %s: license not allowed: %s\n' "$name" "$version" "$license" >&2
@@ -86,6 +89,26 @@ while IFS=$'\t' read -r name version license repository directory verdict; do
     printf 'refused: %s %s: no license file in %s\n' "$name" "$version" "$directory" >&2
     refused=$((refused + 1))
     continue
+  fi
+  if [[ -n "$kept" ]]; then
+    published=
+    if [[ -f "$directory/.cargo_vcs_info.json" ]]; then
+      published=$(jq -r '.git.sha1 // empty' "$directory/.cargo_vcs_info.json" | tr -d '\r')
+    fi
+    recorded=
+    if [[ -f "$kept/COMMIT" ]]; then recorded=$(tr -d '[:space:]' <"$kept/COMMIT"); fi
+    if [[ -z "$published" ]]; then
+      printf 'refused: %s %s: the crate records no commit, so the text in %s cannot be checked\n' \
+        "$name" "$version" "$kept" >&2
+      refused=$((refused + 1))
+      continue
+    fi
+    if [[ "$published" != "$recorded" ]]; then
+      printf 'refused: %s %s: published from commit %s, the text in %s is from %s: check the upstream license at the published commit, then update LICENSE and COMMIT\n' \
+        "$name" "$version" "$published" "$kept" "${recorded:-no recorded commit}" >&2
+      refused=$((refused + 1))
+      continue
+    fi
   fi
   if [[ "$license" == *MPL-2.0* ]]; then
     printf 'warning: %s %s is under MPL-2.0: %s\n' "$name" "$version" "$license" >&2
