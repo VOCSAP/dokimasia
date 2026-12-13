@@ -237,7 +237,12 @@ struct Opened {
 pub fn run(cli: Cli) -> Result<ExitCode, Failure> {
     let started = (SystemTime::now(), Instant::now());
     if let (
-        Command::Gate(_) | Command::Mutate(_) | Command::Affected(_) | Command::Ci(_),
+        Command::Doctor
+        | Command::Lot(_)
+        | Command::Gate(_)
+        | Command::Mutate(_)
+        | Command::Affected(_)
+        | Command::Ci(_),
         Some(json),
     ) = (&cli.command, &cli.json)
     {

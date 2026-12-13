@@ -186,26 +186,30 @@ fn a_folder_of_the_state_home_that_links_into_the_checkout_is_refused() {
 }
 
 /// The reason names the directory the target lies in: that refusal, not a later failure.
+/// The state home inside the checkout is tried too: its own refusal must not leave an envelope.
 fn refused_json(bench: &Bench, cwd: &Path, target: &Path, args: &[&str]) {
-    let home = bench.top.join("home");
-    for with_git in [true, false] {
-        let mut all = vec!["--json", target.to_str().unwrap()];
-        all.extend(args);
-        let (code, stderr) = bench.run(cwd, &home, with_git, &all);
-        assert_eq!(code, 2, "{args:?} git={with_git}: {stderr}");
-        assert!(
-            stderr.contains("where dokimasia writes nothing"),
-            "{args:?} git={with_git}: {stderr}"
-        );
-        assert!(!target.exists(), "{args:?} git={with_git}");
-        assert!(!home.exists(), "{args:?} git={with_git}");
+    for home in [bench.top.join("home"), bench.repo.join(".state")] {
+        for with_git in [true, false] {
+            let mut all = vec!["--json", target.to_str().unwrap()];
+            all.extend(args);
+            let before = bench.snapshot();
+            let (code, stderr) = bench.run(cwd, &home, with_git, &all);
+            assert_eq!(code, 2, "{args:?} git={with_git}: {stderr}");
+            assert!(
+                stderr.contains("where dokimasia writes nothing"),
+                "{args:?} git={with_git}: {stderr}"
+            );
+            assert!(!target.exists(), "{args:?} git={with_git}");
+            assert!(!home.exists(), "{args:?} git={with_git}");
+            assert_eq!(bench.snapshot(), before, "{args:?} git={with_git}");
+        }
     }
 }
 
 #[test]
 fn json_inside_the_checkout_is_refused_and_never_written() {
     let bench = Bench::new("guard-json");
-    for args in &COMMANDS[3..] {
+    for args in COMMANDS {
         refused_json(&bench, &bench.repo, &bench.repo.join("out.json"), args);
     }
     refused_json(
