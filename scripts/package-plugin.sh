@@ -47,5 +47,6 @@ plugin_name="dokimasia-$target"
 powershell.exe -NoProfile -NonInteractive -Command "Compress-Archive -LiteralPath '$stage_dir/plugin' -DestinationPath '$archive_path' -CompressionLevel Optimal"
 sha256=$(sha256sum "$archive_path" | cut -d ' ' -f 1)
 printf '%s  %s\n' "$sha256" "$archive_name" >"$archive_path.sha256"
-printf '{\n  "name": "dokimasia",\n  "description": "Dokimasia release marketplace",\n  "owner": { "name": "Dokimasia contributors" },\n  "plugins": [\n    {\n      "name": "%s",\n      "version": "%s",\n      "description": "Deterministic verification runs for coding agents.",\n      "source": {\n        "source": "archive",\n        "url": "%s/%s",\n        "sha256": "%s"\n      }\n    }\n  ]\n}\n' "$plugin_name" "$package_version" "${archive_base_url%/}" "$archive_name" "$sha256" >"$release_dir/marketplace.json"
+mkdir -p "$release_dir/.claude-plugin"
+printf '{\n  "name": "dokimasia",\n  "description": "Dokimasia release marketplace",\n  "owner": { "name": "Dokimasia contributors" },\n  "plugins": [\n    {\n      "name": "%s",\n      "version": "%s",\n      "description": "Deterministic verification runs for coding agents.",\n      "source": {\n        "source": "archive",\n        "url": "%s/%s",\n        "sha256": "%s"\n      }\n    }\n  ]\n}\n' "$plugin_name" "$package_version" "${archive_base_url%/}" "$archive_name" "$sha256" >"$release_dir/.claude-plugin/marketplace.json"
 claude plugin validate --strict "$release_dir"
