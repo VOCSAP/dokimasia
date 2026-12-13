@@ -49,6 +49,7 @@ trap 'if (($?)); then printf "packaging failed: remove %s before retrying\n" "$r
 mkdir -p "$stage_dir/plugin/bin"
 cp -R "$repo_root/plugin/." "$stage_dir/plugin"
 cp "$repo_root/LICENSE-MIT" "$repo_root/LICENSE-APACHE" "$stage_dir/plugin"
+bash "$repo_root/scripts/third-party-notices.sh" "$stage_dir/plugin/THIRD-PARTY-NOTICES" "$repo_root/Cargo.toml"
 cp "$binary" "$stage_dir/plugin/bin/dokimasia.exe"
 archive_name="dokimasia-$package_version-$target.zip"
 archive_path="$release_dir/$archive_name"
