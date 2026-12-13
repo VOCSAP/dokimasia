@@ -1,4 +1,5 @@
 pub mod attest;
+pub mod battery;
 pub mod ci;
 pub mod cli;
 pub mod clone;
