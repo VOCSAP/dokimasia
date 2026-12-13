@@ -786,6 +786,19 @@ fn the_configuration_shown_in_the_readme_is_accepted() {
 }
 
 #[test]
+fn a_file_monitor_set_in_the_repository_is_never_run() {
+    let shop = Shop::new("affected-monitor");
+    git(
+        &shop.repo,
+        &["config", "core.fsmonitor", "echo ran>monitored #"],
+    );
+    let before = shop.snapshot();
+    let ran = shop.run(&["src/util.ts"]);
+    assert_eq!(ran.code, 0, "{}", ran.envelope);
+    assert_eq!(before, shop.snapshot());
+}
+
+#[test]
 fn a_root_test_using_the_alias_of_a_sub_folder_is_targeted() {
     let config = format!("{CONFIG}tsconfig = [\"app/tsconfig.web.json\"]\n");
     let shop = Shop::with(

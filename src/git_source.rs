@@ -145,8 +145,10 @@ const GIT_OUTPUT_LIMIT: usize = 256 * 1024 * 1024;
 
 /// Every inherited `GIT_*` variable is dropped: `GIT_DIR`, `GIT_INDEX_FILE` or
 /// `GIT_WORK_TREE` from a calling hook would point the read at another repository or index.
+/// The file monitor is turned off: it is a command of the repository config, run by a mere read.
 fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>, Failure> {
-    let mut argv: Vec<OsString> = vec!["git".into(), "-C".into(), repo.as_os_str().into()];
+    let mut argv: Vec<OsString> = vec!["git".into(), "-c".into(), "core.fsmonitor=false".into()];
+    argv.extend(["-C".into(), repo.as_os_str().into()]);
     argv.extend(args.iter().map(OsString::from));
     let spec = Spec {
         argv,

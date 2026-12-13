@@ -132,6 +132,18 @@ fn every_read_leaves_the_source_and_its_index_untouched() {
 }
 
 #[test]
+fn a_file_monitor_set_in_the_repository_is_never_run() {
+    let repo = stale_repo();
+    git(&repo, &["config", "core.fsmonitor", "echo ran>monitored #"]);
+    let source = Source::open(&repo).unwrap();
+    let before = manifest(&repo);
+    source.changed_files().unwrap();
+    source.untracked_files().unwrap();
+    source.listed_files().unwrap();
+    assert_eq!(manifest(&repo), before);
+}
+
+#[test]
 fn worktree_diff_would_rewrite_the_index_of_the_same_fixture() {
     let repo = stale_repo();
     let before = index_md5(&repo);
