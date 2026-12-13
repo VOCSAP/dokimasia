@@ -1178,6 +1178,28 @@ fn a_manifest_above_the_checkout_that_the_resolver_would_read_asks_for_the_gate(
 }
 
 #[test]
+fn a_tsconfig_the_resolver_cannot_decode_asks_for_the_gate() {
+    let config = CONFIG.replace("tests/**/*.test.ts", "app/*.test.ts");
+    let shop = Shop::with(
+        "affected-undecodable",
+        &[
+            ("dokimasia.toml", config.as_str()),
+            (".gitignore", "app/tsconfig.json\n"),
+            ("app/lib/a.ts", "export const a = 1\n"),
+            ("app/use.test.ts", "import './lib/a'\n"),
+        ],
+    );
+    fs::write(shop.repo.join("app").join("tsconfig.json"), b"\xff\xfe{}").unwrap();
+    let ran = shop.run(&["app/lib/a.ts"]);
+    assert_eq!(ran.scope(), "gate", "{}", ran.envelope);
+    assert!(
+        ran.reasons().contains("tsconfig.json: "),
+        "{}",
+        ran.reasons()
+    );
+}
+
+#[test]
 fn a_root_test_using_the_alias_of_a_sub_folder_is_targeted() {
     let config = format!("{CONFIG}tsconfig = [\"app/tsconfig.web.json\"]\n");
     let shop = Shop::with(

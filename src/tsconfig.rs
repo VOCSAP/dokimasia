@@ -13,8 +13,8 @@ use serde_json::Value;
 
 use crate::{config, graph};
 
-/// By real path, the md5 of each file the resolver read; `None` when it was refused.
-pub type Reads = Arc<Mutex<BTreeMap<PathBuf, Option<String>>>>;
+/// By real path, the md5 of each file the resolver read, or why it could not.
+pub type Reads = Arc<Mutex<BTreeMap<PathBuf, Result<String, String>>>>;
 
 /// The file system of the resolver, which finds manifests and `tsconfig` files by itself:
 /// gitignored ones, those above the checkout, and whatever they extend or reference. Each read
@@ -32,24 +32,34 @@ impl FileSystem for Watched {
     }
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        let real = fs::canonicalize(path)?;
+        let real = match fs::canonicalize(path) {
+            Ok(real) => real,
+            // A file looked for and not there is the usual case.
+            Err(e) if absent(e.kind()) => return Err(e),
+            Err(e) => return Err(self.failed(path.to_path_buf(), e)),
+        };
         let inside = real.strip_prefix(&self.trusted).ok();
         let package = real.file_name().is_some_and(|name| name == "package.json")
             && graph::installed(inside.unwrap_or(&real));
         if inside.is_none() && !package {
-            self.record(real, None);
+            self.record(real, Err(graph::OUTSIDE.to_string()));
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let bytes = fs::read(&real)?;
+        let bytes = match fs::read(&real) {
+            Ok(bytes) => bytes,
+            Err(e) => return Err(self.failed(real, e)),
+        };
         if !package {
-            self.record(real, Some(config::md5_hex(&bytes)));
+            self.record(real, Ok(config::md5_hex(&bytes)));
         }
         Ok(bytes)
     }
 
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
-        String::from_utf8(self.read(path)?)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        String::from_utf8(self.read(path)?).map_err(|e| {
+            let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            self.failed(real, io::Error::new(io::ErrorKind::InvalidData, e))
+        })
     }
 
     fn metadata(&self, path: &Path) -> io::Result<FileMetadata> {
@@ -70,10 +80,22 @@ impl FileSystem for Watched {
 }
 
 impl Watched {
-    fn record(&self, path: PathBuf, digest: Option<String>) {
+    /// A failure stays, whatever another read of the file gives.
+    fn record(&self, path: PathBuf, read: Result<String, String>) {
         let mut reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
-        reads.insert(path, digest);
+        if !matches!(reads.get(&path), Some(Err(_))) {
+            reads.insert(path, read);
+        }
     }
+
+    fn failed(&self, path: PathBuf, error: io::Error) -> io::Error {
+        self.record(path, Err(error.to_string()));
+        error
+    }
+}
+
+fn absent(kind: io::ErrorKind) -> bool {
+    matches!(kind, io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
 }
 
 #[derive(Debug, Default)]

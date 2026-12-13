@@ -169,9 +169,9 @@ pub fn build(inputs: &Inputs) -> Result<Graph, Failure> {
         .ancestors()
         .take_while(|dir| dir.starts_with(&reader.trusted))
         .any(|dir| DISCOVERED.iter().any(|name| dir.join(name).is_file()));
-    for (path, digest) in reader.resolvers.reads() {
-        match digest {
-            Some(digest) => {
+    for (path, read) in reader.resolvers.reads() {
+        match read {
+            Ok(digest) => {
                 graph
                     .shaping
                     .extend(project_relative(&reader.canonical, &path));
@@ -179,10 +179,10 @@ pub fn build(inputs: &Inputs) -> Result<Graph, Failure> {
                     .fingerprint
                     .insert(under(&reader.trusted, &path), digest);
             }
-            None if own && is_discovered_above(&reader.trusted, &path) => {}
-            None => {
+            Err(why) if own && why == OUTSIDE && is_discovered_above(&reader.trusted, &path) => {}
+            Err(why) => {
                 let shown = path.display().to_string();
-                unread.push(format!("{}: {OUTSIDE}", shown.trim_start_matches(r"\\?\")));
+                unread.push(format!("{}: {why}", shown.trim_start_matches(r"\\?\")));
             }
         }
     }
@@ -299,7 +299,7 @@ impl Reader<'_> {
     }
 }
 
-const OUTSIDE: &str = "leads outside the checkout";
+pub(crate) const OUTSIDE: &str = "leads outside the checkout";
 
 /// The real path of `path`, refused when a link or `..` takes it out of `trusted`, which is
 /// canonical.
@@ -461,7 +461,7 @@ impl Resolvers {
         }
     }
 
-    fn reads(&self) -> BTreeMap<PathBuf, Option<String>> {
+    fn reads(&self) -> BTreeMap<PathBuf, Result<String, String>> {
         let reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
         reads.clone()
     }
