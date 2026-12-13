@@ -50,7 +50,9 @@ et archivé par des tiers, y compris après suppression.
   d'outil ou de service privé, identifiant de mémoire, de carte, de spec ou de
   session. La règle vaut pour le code, les commentaires, les messages de commit,
   les docs, les fixtures et les captures. Exemples génériques à la place :
-  `example.com`, `/path/to/project`, `user@example.com`.
+  `example.com`, `/path/to/project`, `user@example.com`. Exception : les textes
+  de licence upstream sous `scripts/licenses/` sont des avis de copyright légaux
+  d'auteurs tiers publics, versionnés tels quels, et ne violent pas cette règle.
 - **Messages de commit** : le changement et sa raison, en termes du projet.
   Une issue ou une PR publique de ce dépôt peut être citée ; une session, un
   agent, un outil interne ou un tracker privé, jamais.
