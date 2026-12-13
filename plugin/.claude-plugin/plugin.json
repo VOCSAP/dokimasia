@@ -1,0 +1,8 @@
+{
+  "name": "dokimasia",
+  "version": "0.1.0",
+  "author": {
+    "name": "Dokimasia contributors"
+  },
+  "description": "Deterministic verification runs for coding agents."
+}
