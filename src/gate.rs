@@ -1019,10 +1019,11 @@ fn summary(e: &Envelope<GateResult>, files: &RunFiles) -> Vec<String> {
 }
 
 /// The marker line is already printed; the summary takes the remaining lines of the 20.
+/// A truncation keeps its last two lines, the total and the verdict.
 fn capped_after_marker(marker: String, lines: Vec<String>) -> Vec<String> {
     let mut all = vec![marker];
     all.extend(lines);
-    contract::cap_summary(all).split_off(1)
+    contract::cap_keeping_tail(all, 2).split_off(1)
 }
 
 fn exit_code(code: u64) -> ExitCode {
@@ -1304,7 +1305,8 @@ mod tests {
         let lines: Vec<String> = (0..40).map(|i| format!("line {i}")).collect();
         let capped = capped_after_marker("marker".into(), lines);
         assert_eq!(capped.len(), SUMMARY_LINES - 1);
-        assert!(capped.last().unwrap().contains("more (see --json)"));
+        assert_eq!(capped[SUMMARY_LINES - 4], "... 22 more (see --json)");
+        assert_eq!(capped[SUMMARY_LINES - 3..], ["line 38", "line 39"]);
     }
 
     #[test]

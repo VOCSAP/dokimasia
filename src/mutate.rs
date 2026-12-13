@@ -13,7 +13,7 @@ use crate::battery::{self, Execution, Judged, MutantError, Spec as MutantSpec, S
 use crate::clone::{self, LotRequest};
 use crate::config::{Config, Mutate};
 use crate::contract::{
-    self, Cleanup, CleanupStatus, Envelope, ExitCode, Failure, Project, SUMMARY_LINES, TOOL_VERSION,
+    self, Cleanup, CleanupStatus, Envelope, ExitCode, Failure, Project, TOOL_VERSION,
 };
 use crate::git_source::Source;
 use crate::mirror::{self, Mirror, Overlay};
@@ -323,7 +323,7 @@ pub fn run(
         .map_err(|e| environment(format!("cannot write the verdict: {e}")))?;
     let mut lines = vec![marker];
     lines.extend(summary(&envelope, &files, &lot_label));
-    let lines = capped(lines, TAIL_LINES).split_off(1);
+    let lines = contract::cap_keeping_tail(lines, TAIL_LINES).split_off(1);
     let mut text = lines.join("\n");
     text.push('\n');
     let summary_written = contract::write_atomic(&files.summary(), text.as_bytes());
@@ -613,20 +613,6 @@ fn mutant(
 /// Lines from the end of the summary that a truncation keeps: totals, total, verdict.
 const TAIL_LINES: usize = 3;
 
-/// At most `SUMMARY_LINES`, cutting before the last `tail` lines.
-fn capped(mut lines: Vec<String>, tail: usize) -> Vec<String> {
-    if lines.len() <= SUMMARY_LINES {
-        return lines;
-    }
-    let end = lines.split_off(lines.len() - tail);
-    let kept = SUMMARY_LINES - tail - 1;
-    let more = lines.len() - kept;
-    lines.truncate(kept);
-    lines.push(format!("... {more} more (see --json)"));
-    lines.extend(end);
-    lines
-}
-
 fn name<T: Serialize>(value: T) -> String {
     serde_json::to_value(value)
         .ok()
@@ -727,11 +713,12 @@ fn summary(e: &Envelope<MutateResult>, files: &RunFiles, lot: &str) -> Vec<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contract::SUMMARY_LINES;
 
     #[test]
     fn a_long_table_is_cut_before_the_totals_and_the_verdict() {
         let lines: Vec<String> = (0..30).map(|i| format!("line {i}")).collect();
-        let cut = capped(lines, TAIL_LINES);
+        let cut = contract::cap_keeping_tail(lines, TAIL_LINES);
         assert_eq!(cut.len(), SUMMARY_LINES);
         assert_eq!(cut[SUMMARY_LINES - 4], "... 11 more (see --json)");
         assert_eq!(cut[SUMMARY_LINES - 3..], ["line 27", "line 28", "line 29"]);

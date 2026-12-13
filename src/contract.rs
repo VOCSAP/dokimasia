@@ -160,12 +160,21 @@ impl std::error::Error for Failure {}
 /// Most lines a command prints on stdout; the full result goes to `--json`.
 pub const SUMMARY_LINES: usize = 20;
 
-pub fn cap_summary(mut lines: Vec<String>) -> Vec<String> {
-    if lines.len() > SUMMARY_LINES {
-        let more = lines.len() - (SUMMARY_LINES - 1);
-        lines.truncate(SUMMARY_LINES - 1);
-        lines.push(format!("... {more} more (see --json)"));
+pub fn cap_summary(lines: Vec<String>) -> Vec<String> {
+    cap_keeping_tail(lines, 0)
+}
+
+/// At most `SUMMARY_LINES`, cutting before the last `tail` lines.
+pub(crate) fn cap_keeping_tail(mut lines: Vec<String>, tail: usize) -> Vec<String> {
+    if lines.len() <= SUMMARY_LINES {
+        return lines;
     }
+    let end = lines.split_off(lines.len() - tail);
+    let kept = SUMMARY_LINES - tail - 1;
+    let more = lines.len() - kept;
+    lines.truncate(kept);
+    lines.push(format!("... {more} more (see --json)"));
+    lines.extend(end);
     lines
 }
 

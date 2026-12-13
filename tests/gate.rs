@@ -775,6 +775,36 @@ fn work_path_with_a_shell_metacharacter_is_refused() {
 }
 
 #[test]
+fn a_truncated_summary_still_ends_with_the_total_and_the_verdict() {
+    let steps: Vec<String> = (0..25)
+        .map(|i| step(&format!("s{i}"), &["exit", "0"]))
+        .collect();
+    let bench = Bench::new(
+        "truncated",
+        &format!("[gate]\nsteps = [{}]\n", steps.join(", ")),
+    );
+    let ran = bench.run(&["gate", "--no-lot"]);
+    assert_eq!(ran.code, 0, "{}", ran.envelope);
+
+    let verdict = bench.runs(&run_id(&ran), "verdict.json");
+    let lines = &ran.stdout;
+    assert_eq!(lines.len(), 20, "{lines:?}");
+    assert!(lines[17].ends_with("more (see --json)"), "{lines:?}");
+    assert!(lines[18].starts_with("total "), "{lines:?}");
+    assert_eq!(lines[19], format!("verdict  {}", verdict.display()));
+
+    let output = bench
+        .spawn(&["gate", "status", &run_id(&ran)])
+        .wait_with_output()
+        .unwrap();
+    let again: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(again, lines[1..]);
+}
+
+#[test]
 fn json_inside_the_source_is_refused_and_never_written() {
     let bench = Bench::new("json-source", "");
     let target = bench.repo.join("out.json");
