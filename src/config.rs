@@ -7,6 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{ExitCode, Failure};
+use crate::glob::Globs;
 use crate::state::{self, LogKind};
 
 pub const FILE_NAME: &str = "dokimasia.toml";
@@ -347,7 +348,15 @@ fn validate(c: &Config) -> Result<(), Failure> {
         }
     }
     if let Some(a) = &c.affected {
+        let globs = |key: &str, patterns: &[String]| Globs::new(key, patterns).map(drop);
+        globs("affected.tests", &a.tests)?;
+        globs("affected.helpers", &a.helpers)?;
+        globs("affected.sources", &a.sources)?;
+        globs("affected.exclude", &a.exclude)?;
+        globs("affected.wide_readers", &a.wide_readers)?;
         for r in &a.rules {
+            globs("affected.rules.when", &r.when)?;
+            globs("affected.rules.add", r.add.as_deref().unwrap_or_default())?;
             if r.add.is_some() == r.verdict.is_some() {
                 return Err(usage(format!(
                     "affected rule {:?}: set exactly one of add and verdict",
