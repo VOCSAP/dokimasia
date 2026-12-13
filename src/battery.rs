@@ -72,6 +72,9 @@ pub fn validate(specs: &[Spec], reuse_dirs: &[String]) -> Result<(), Failure> {
         if !ids.insert(&spec.id) {
             return Err(refused("id used twice"));
         }
+        if spec.file.chars().any(char::is_control) {
+            return Err(refused("a file is one line of text"));
+        }
         if spec.anchor.is_empty() {
             return Err(refused("empty anchor"));
         }

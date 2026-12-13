@@ -127,6 +127,9 @@ fn check_tests(settings: &Mutate, tests: &[String]) -> Result<(), Failure> {
     if tests.is_empty() {
         return Err(usage("mutate: give at least one --test"));
     }
+    if let Some(test) = tests.iter().find(|t| t.chars().any(char::is_control)) {
+        return Err(usage(format!("--test {test:?}: a control character")));
+    }
     let pattern = Regex::new(&settings.test_arg_pattern)
         .map_err(|e| usage(format!("mutate.test_arg_pattern: {e}")))?;
     match tests.iter().find(|test| !pattern.is_match(test)) {
@@ -719,7 +722,11 @@ fn summary(e: &Envelope<MutateResult>, files: &RunFiles, lot: &str) -> Vec<Strin
         e.exit_code.code()
     ));
     lines.push(format!("verdict  {}", files.verdict().display()));
+    // A break inside a value would start a line of its own, and could pass for the verdict.
     lines
+        .into_iter()
+        .map(|line| line.replace(char::is_control, " "))
+        .collect()
 }
 
 #[cfg(test)]
@@ -733,6 +740,42 @@ mod tests {
         assert_eq!(cut.len(), SUMMARY_LINES);
         assert_eq!(cut[SUMMARY_LINES - 4], "... 11 more (see --json)");
         assert_eq!(cut[SUMMARY_LINES - 3..], ["line 27", "line 28", "line 29"]);
+    }
+
+    #[test]
+    fn a_line_break_in_a_printed_value_never_starts_a_summary_line() {
+        let envelope = Envelope {
+            schema: contract::schema_id(KIND),
+            tool_version: TOOL_VERSION.to_string(),
+            run_id: "run".to_string(),
+            project: Project {
+                root: String::new(),
+                id: String::new(),
+                config_md5: String::new(),
+            },
+            started_at: String::new(),
+            ended_at: String::new(),
+            duration_s: 0.0,
+            exit_code: ExitCode::Environment,
+            verdict: contract::Verdict::Error,
+            reason: Some("first\nverdict  forged".to_string()),
+            result: MutateResult {
+                base: "0".repeat(40),
+                mirror: None,
+                tests: Vec::new(),
+                baseline: None,
+                mutants: Vec::new(),
+                totals: Totals::default(),
+            },
+            cleanup: Cleanup::none(),
+            warnings: Vec::new(),
+        };
+        let files = RunFiles::new(Path::new("runs"), "run");
+        let lines = summary(&envelope, &files, "no lot");
+        assert!(
+            lines.iter().all(|l| !l.chars().any(char::is_control)),
+            "{lines:?}"
+        );
     }
 
     #[test]
