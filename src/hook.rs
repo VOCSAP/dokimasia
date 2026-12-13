@@ -119,7 +119,7 @@ fn redirect(payload: &Payload) -> Option<String> {
         _ => None,
     };
     let file = match target {
-        Some(target) => client_config(&target)?,
+        Some(target) => enclosing_config(&target)?,
         None => config::discover(&payload.cwd).ok()?,
     };
     let rules = load(&file)?.hooks?.redirect;
@@ -375,6 +375,21 @@ fn client_config(target: &Path) -> Option<PathBuf> {
         .ancestors()
         .map(|dir| top.join(dir).join(config::FILE_NAME))
         .find(|file| file.is_file())
+}
+
+/// The same bounded search without running git: a redirect is looked up before every command,
+/// and a repository root is a directory that holds `.git`.
+fn enclosing_config(target: &Path) -> Option<PathBuf> {
+    for dir in target.canonicalize().ok()?.ancestors() {
+        let file = dir.join(config::FILE_NAME);
+        if file.is_file() {
+            return Some(file);
+        }
+        if dir.join(".git").exists() {
+            break;
+        }
+    }
+    None
 }
 
 /// A config this CLI version does not satisfy is not obeyed.
