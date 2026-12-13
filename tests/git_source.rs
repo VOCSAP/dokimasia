@@ -133,7 +133,11 @@ fn every_read_leaves_the_source_and_its_index_untouched() {
 
 #[test]
 fn a_file_monitor_set_in_the_repository_is_never_run() {
-    let repo = stale_repo();
+    let repo = scratch("monitored");
+    git(&repo, &["init", "-q"]);
+    fs::write(repo.join("a.txt"), "alpha\n").unwrap();
+    git(&repo, &["add", "a.txt"]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
     git(&repo, &["config", "core.fsmonitor", "echo ran>monitored #"]);
     let source = Source::open(&repo).unwrap();
     let before = manifest(&repo);
