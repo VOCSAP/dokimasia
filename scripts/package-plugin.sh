@@ -45,6 +45,7 @@ if ! mkdir "$release_dir"; then
   printf 'release directory already exists: %s\n' "$release_dir" >&2
   exit 1
 fi
+trap 'if (($?)); then printf "packaging failed: remove %s before retrying\n" "$release_dir" >&2; fi' EXIT
 mkdir -p "$stage_dir/plugin/bin"
 cp -R "$repo_root/plugin/." "$stage_dir/plugin"
 cp "$binary" "$stage_dir/plugin/bin/dokimasia.exe"
