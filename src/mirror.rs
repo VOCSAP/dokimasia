@@ -480,7 +480,6 @@ impl Mirror<'_> {
     }
 
     pub fn mark(&mut self, status: Status) -> Result<(), Failure> {
-        self.verified = status == Status::Clean;
         let path = record_path(self.request.home, self.request.project_id);
         let record = Record {
             schema: SCHEMA.to_string(),
@@ -490,7 +489,9 @@ impl Mirror<'_> {
         };
         fs::create_dir_all(dir(self.request.home))
             .and_then(|()| contract::write_json_atomic(&path, &record))
-            .map_err(|e| environment(&path, e))
+            .map_err(|e| environment(&path, e))?;
+        self.verified = status == Status::Clean;
+        Ok(())
     }
 
     fn build(&mut self, report: &mut Report) -> Result<Built, Failure> {

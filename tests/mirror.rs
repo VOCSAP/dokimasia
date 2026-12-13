@@ -383,6 +383,22 @@ fn no_fsmonitor_command_runs_in_the_mirror() {
         .unwrap();
 }
 
+#[test]
+fn a_mirror_is_verified_only_once_its_record_says_clean() {
+    let bench = Bench::new("record-write");
+    bench
+        .with(&bench.head(), &Overlay::default(), |m, _, _| {
+            m.restore().unwrap();
+            // A folder where the record goes: the write fails.
+            let record = bench.home.join("mirrors").join("project.json");
+            fs::rename(&record, bench.top.join("record.json")).unwrap();
+            fs::create_dir(&record).unwrap();
+            m.mark(Status::Clean).unwrap_err();
+            assert!(!m.is_verified());
+        })
+        .unwrap();
+}
+
 /// A filter driver named in the attested git config runs at checkout, hooks or no hooks.
 fn checkout_writing(name: &str, written: &str, reported: &str) {
     let mut bench = Bench::new(name);
