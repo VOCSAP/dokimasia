@@ -1102,6 +1102,91 @@ fn a_referenced_tsconfig_outside_the_checkout_asks_for_the_gate() {
     );
 }
 
+/// A project whose root `tsconfig.json` only references `reference`, with `lib/build.json`
+/// holding `build` and one test importing `spec`.
+fn referencing(name: &str, reference: &str, build: &str, spec: &str) -> Shop {
+    let root = format!(r#"{{ "files": [], "references": [{{ "path": "{reference}" }}] }}"#);
+    let test = format!("import '{spec}'\n");
+    Shop::with(
+        name,
+        &[
+            ("dokimasia.toml", CONFIG),
+            ("tsconfig.json", root.as_str()),
+            ("lib/build.json", build),
+            ("lib/src/x.ts", "export const x = 1\n"),
+            ("lib/src/use.ts", "import '@lib/x'\n"),
+            ("tests/a.test.ts", test.as_str()),
+        ],
+    )
+}
+
+const ALIASED: &str = r#"{ "compilerOptions": { "paths": { "@lib/*": ["./src/*"] } } }"#;
+
+#[test]
+fn an_alias_of_a_referenced_tsconfig_of_any_name_is_project_code() {
+    // The test sits outside the referenced project, where its alias does not apply.
+    let shop = referencing("affected-ref-alias", "./lib/build.json", ALIASED, "@lib/x");
+    let ran = shop.run(&["lib/src/x.ts"]);
+    assert_eq!(ran.scope(), "gate", "{}", ran.envelope);
+    assert!(
+        ran.reasons().contains(r#"cannot resolve \"@lib/x\""#),
+        "{}",
+        ran.reasons()
+    );
+}
+
+#[test]
+fn a_reference_that_is_not_there_asks_for_the_gate() {
+    let shop = referencing(
+        "affected-ref-missing",
+        "./lib/biuld.json",
+        ALIASED,
+        "../lib/src/use",
+    );
+    let ran = shop.run(&["lib/src/x.ts"]);
+    assert_eq!(ran.scope(), "gate", "{}", ran.envelope);
+    assert!(
+        ran.reasons()
+            .contains(r#"references \"./lib/biuld.json\" is not there"#),
+        "{}",
+        ran.reasons()
+    );
+}
+
+#[test]
+fn a_referenced_tsconfig_that_does_not_parse_asks_for_the_gate() {
+    let shop = referencing(
+        "affected-ref-unparsable",
+        "./lib/build.json",
+        "{ \"compilerOptions\": ",
+        "../lib/src/use",
+    );
+    let ran = shop.run(&["lib/src/x.ts"]);
+    assert_eq!(ran.scope(), "gate", "{}", ran.envelope);
+    assert!(ran.reasons().contains("build.json: "), "{}", ran.reasons());
+}
+
+#[test]
+fn a_reference_is_read_as_a_folder_or_without_extension_and_may_close_a_cycle() {
+    let back = r#"{ "compilerOptions": { "paths": { "@lib/*": ["./src/*"] } }, "references": [{ "path": ".." }] }"#;
+    for (name, reference) in [
+        ("affected-ref-bare", "./lib/build"),
+        ("affected-ref-folder", "./lib"),
+    ] {
+        let shop = referencing(name, reference, back, "../lib/src/use");
+        if reference == "./lib" {
+            shop.write("lib/tsconfig.json", back);
+        }
+        let ran = shop.run(&["lib/src/x.ts"]);
+        assert_eq!(ran.scope(), "targeted", "{name}: {}", ran.reasons());
+        assert_eq!(
+            ran.tests(),
+            pairs(&[("tests/a.test.ts", "import")]),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn a_workflow_glob_rule_adds_its_tests_for_a_changed_workflow() {
     let config = CONFIG.replace(

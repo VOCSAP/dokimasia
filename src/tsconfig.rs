@@ -1,5 +1,5 @@
 //! What the `tsconfig` chains of a project declare. Read here because the resolver skips a
-//! missing `extends` without a word.
+//! missing `extends` or reference without a word.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -169,6 +169,21 @@ pub fn read<'a>(
                     .push(format!("{shown}: extends {parent:?} is not there")),
             }
         }
+        let references = value.get("references").and_then(Value::as_array);
+        for spec in references
+            .into_iter()
+            .flatten()
+            .filter_map(|reference| reference.get("path")?.as_str())
+        {
+            let found = referenced(&dir.join(spec));
+            if found.is_file() {
+                queue.push(found);
+            } else {
+                chains
+                    .broken
+                    .push(format!("{shown}: references {spec:?} is not there"));
+            }
+        }
     }
     chains
 }
@@ -181,13 +196,25 @@ fn parse(mut bytes: Vec<u8>) -> Result<Value, String> {
     serde_json::from_slice(&bytes).map_err(|e| e.to_string())
 }
 
+fn with_json(path: &Path) -> PathBuf {
+    let mut name = OsString::from(path.as_os_str());
+    name.push(".json");
+    PathBuf::from(name)
+}
+
+/// The file a reference to `path` stands for, picked as the resolver does.
+fn referenced(path: &Path) -> PathBuf {
+    if path.is_file() {
+        path.to_path_buf()
+    } else if path.is_dir() {
+        path.join("tsconfig.json")
+    } else {
+        with_json(path)
+    }
+}
+
 /// The file `extends = spec` names from `dir`, if it is there.
 fn extended(dir: &Path, spec: &str) -> Option<PathBuf> {
-    let with_json = |path: &Path| {
-        let mut name = OsString::from(path.as_os_str());
-        name.push(".json");
-        PathBuf::from(name)
-    };
     let is_path = spec.starts_with('.') || Path::new(spec).is_absolute();
     let bases: Vec<PathBuf> = if is_path {
         vec![dir.join(spec)]
