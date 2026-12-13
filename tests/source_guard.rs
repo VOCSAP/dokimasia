@@ -242,9 +242,8 @@ fn a_project_that_does_not_open_leaves_no_verdict_in_the_checkout() {
     assert_eq!(bench.snapshot(), before);
 }
 
-#[test]
-fn json_inside_the_git_dir_of_a_linked_worktree_is_refused() {
-    let bench = Bench::new("guard-json-worktree");
+/// A linked worktree of the bench, with its git dir and the one it shares.
+fn linked_worktree(bench: &Bench) -> (PathBuf, PathBuf, PathBuf) {
     let tree = bench.top.join("tree");
     git(
         &bench.repo,
@@ -252,5 +251,74 @@ fn json_inside_the_git_dir_of_a_linked_worktree_is_refused() {
     );
     let git_dir = PathBuf::from(git(&tree, &["rev-parse", "--absolute-git-dir"]));
     assert!(!git_dir.starts_with(&tree));
-    refused_json(&bench, &tree, &git_dir.join("out.json"), &["ci", "status"]);
+    (tree, git_dir, bench.repo.join(".git"))
+}
+
+#[test]
+fn json_inside_the_git_dirs_of_a_linked_worktree_is_refused() {
+    let bench = Bench::new("guard-json-worktree");
+    let (tree, git_dir, common) = linked_worktree(&bench);
+    for dir in [git_dir, common] {
+        refused_json(&bench, &tree, &dir.join("out.json"), &["ci", "status"]);
+    }
+}
+
+fn assert_home_refused(bench: &Bench, cwd: &Path, home: &Path, args: &[&str], with_git: bool) {
+    let (code, stderr) = bench.run(cwd, home, with_git, args);
+    let reason = format!(
+        "DOKIMASIA_HOME {} is inside the source checkout",
+        home.display()
+    );
+    assert_eq!(code, 2, "{args:?} git={with_git}: {stderr}");
+    assert!(
+        stderr.contains(&reason),
+        "{args:?} git={with_git}: {stderr}"
+    );
+    assert!(!home.exists(), "{args:?} git={with_git}");
+}
+
+#[test]
+fn a_state_home_inside_the_git_dirs_of_a_linked_worktree_is_refused() {
+    let bench = Bench::new("guard-home-worktree");
+    let (tree, git_dir, common) = linked_worktree(&bench);
+    for home in [git_dir.join("state"), common.join("state")] {
+        for args in COMMANDS {
+            for with_git in [true, false] {
+                assert_home_refused(&bench, &tree, &home, args, with_git);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_state_home_inside_a_git_dir_that_sits_elsewhere_is_refused() {
+    let bench = Bench::new("guard-home-elsewhere");
+    // `.git` as a junction to a directory outside the checkout.
+    let store = bench.top.join("store");
+    fs::rename(bench.repo.join(".git"), &store).unwrap();
+    link_dir(&bench.repo.join(".git"), &store);
+    assert_home_refused(
+        &bench,
+        &bench.repo,
+        &store.join("state"),
+        &["ci", "status"],
+        true,
+    );
+
+    // `.git` as a file naming its git dir by a relative path, as a submodule does. The run
+    // starts below the root, where that path does not resolve from the cwd.
+    let pointed = bench.top.join("pointed");
+    let below = pointed.join("below").join("deeper");
+    let named = bench.top.join("named");
+    fs::create_dir_all(&below).unwrap();
+    fs::create_dir_all(&named).unwrap();
+    fs::write(pointed.join(".git"), "gitdir: ../named\n").unwrap();
+    fs::write(pointed.join("dokimasia.toml"), CONFIG).unwrap();
+    assert_home_refused(
+        &bench,
+        &below,
+        &named.join("state"),
+        &["ci", "status"],
+        true,
+    );
 }

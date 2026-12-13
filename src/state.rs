@@ -48,21 +48,35 @@ pub fn home() -> Result<PathBuf, Failure> {
     })
 }
 
-/// The root of the repository holding `dir`, links followed. It is found by its `.git`
-/// marker: the answer does not depend on git being able to run.
-pub(crate) fn repository_root(dir: &Path) -> Option<PathBuf> {
-    temp::resolved(dir)
-        .ancestors()
-        .find(|above| above.join(".git").exists())
-        .map(Path::to_path_buf)
+/// What dokimasia never writes into for the repository holding `dir`: its working tree, its
+/// git dir and, from a linked worktree, the git dir it shares. Links are followed. The
+/// repository is found by its `.git` marker: the answer does not depend on git being able to
+/// run.
+pub(crate) fn protected_dirs(dir: &Path) -> Vec<PathBuf> {
+    let start = temp::resolved(dir);
+    let Some(root) = start.ancestors().find(|above| above.join(".git").exists()) else {
+        return Vec::new();
+    };
+    let marker = root.join(".git");
+    let named = fs::read_to_string(&marker)
+        .ok()
+        .and_then(|text| Some(root.join(text.strip_prefix("gitdir:")?.trim())));
+    let git_dir = temp::resolved(&named.unwrap_or(marker));
+    let common = fs::read_to_string(git_dir.join("commondir"))
+        .ok()
+        .map(|text| temp::resolved(&git_dir.join(text.trim())));
+    [Some(root.to_path_buf()), Some(git_dir), common]
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// Whether `path` lies in the repository holding one of `dirs`, links followed.
 pub(crate) fn inside_repository_of(path: &Path, dirs: &[&Path]) -> bool {
     let target = temp::resolved(path);
     dirs.iter()
-        .filter_map(|dir| repository_root(dir))
-        .any(|root| target.starts_with(root))
+        .flat_map(|dir| protected_dirs(dir))
+        .any(|protected| target.starts_with(protected))
 }
 
 /// Refuses a state home that would write into the repository holding one of `clients`, by

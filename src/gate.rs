@@ -266,29 +266,20 @@ pub fn refuse_json_in_source(cwd: &Path, json: &Path) -> Result<(), Failure> {
     let target = temp::resolved(&cwd.join(json));
     let config = config::discover(cwd).ok();
     let clients = [Some(cwd), config.as_deref().and_then(Path::parent)];
-    for root in clients
+    for dir in clients
         .into_iter()
         .flatten()
-        .filter_map(state::repository_root)
+        .flat_map(state::protected_dirs)
     {
-        for dir in [linked_git_dir(&root), Some(root)].into_iter().flatten() {
-            if target.starts_with(&dir) {
-                return Err(usage(format!(
-                    "--json {}: inside the source {}, where dokimasia writes nothing",
-                    json.display(),
-                    dir.display()
-                )));
-            }
+        if target.starts_with(&dir) {
+            return Err(usage(format!(
+                "--json {}: inside the source {}, where dokimasia writes nothing",
+                json.display(),
+                dir.display()
+            )));
         }
     }
     Ok(())
-}
-
-/// The git dir a `.git` file names, as in a linked worktree or a submodule.
-fn linked_git_dir(root: &Path) -> Option<PathBuf> {
-    let marker = fs::read_to_string(root.join(".git")).ok()?;
-    let dir = marker.strip_prefix("gitdir:")?.trim();
-    Some(temp::resolved(&root.join(dir)))
 }
 
 fn canonical(path: &Path) -> PathBuf {

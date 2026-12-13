@@ -508,6 +508,35 @@ fn a_state_home_inside_a_client_repository_is_not_written() {
 }
 
 #[test]
+fn a_state_home_inside_the_git_dirs_of_a_linked_worktree_is_not_written() {
+    let mut bench = Bench::new("hook-home-worktree");
+    let tree = bench.top.join("tree");
+    git(
+        &bench.client,
+        &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
+    );
+    let common = bench.client.join(".git");
+    let git_dir = common.join("worktrees").join("tree");
+    assert!(git_dir.is_dir());
+
+    for home in [git_dir.join("state"), common.join("state")] {
+        bench.home = home.clone();
+        for ran in [
+            bench.pre(&tree, "git push && sh replay.sh"),
+            bench.post(&tree, "git push && sh replay.sh"),
+        ] {
+            assert!(
+                ran.code == 0 && ran.silent(),
+                "{}: {}",
+                home.display(),
+                ran.stdout
+            );
+        }
+        assert!(!home.exists(), "{}", home.display());
+    }
+}
+
+#[test]
 fn one_call_is_answered_once_per_event() {
     let bench = Bench::new("hook-once");
     let command = "git push && sh replay.sh";
