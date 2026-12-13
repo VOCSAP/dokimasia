@@ -259,7 +259,7 @@ fn refuse_metacharacters(work: &Path) -> Result<(), Failure> {
 }
 
 /// `--json` under the checkout of the repository holding `cwd`, or under its git dir, is
-/// refused: the gate writes nothing there, not even its result. The caller must then not
+/// refused: nothing is written there, not even the result. The caller must then not
 /// write a failure envelope either. Outside any repository there is no source to protect.
 pub fn refuse_json_in_source(cwd: &Path, json: &Path) -> Result<(), Failure> {
     let Ok(source) = Source::open(cwd) else {
@@ -269,7 +269,7 @@ pub fn refuse_json_in_source(cwd: &Path, json: &Path) -> Result<(), Failure> {
     for dir in [canonical(source.root()), canonical(&source.git_dir()?)] {
         if target.starts_with(&dir) {
             return Err(usage(format!(
-                "--json {}: inside the source {}, where the gate writes nothing",
+                "--json {}: inside the source {}, where dokimasia writes nothing",
                 json.display(),
                 dir.display()
             )));
@@ -903,11 +903,11 @@ fn run_steps(
     }
 }
 
-fn short(sha: &str) -> &str {
+pub(crate) fn short(sha: &str) -> &str {
     &sha[..sha.len().min(7)]
 }
 
-fn human(seconds: f64) -> String {
+pub(crate) fn human(seconds: f64) -> String {
     let s = seconds.round() as u64;
     match s {
         0..60 => format!("{s}s"),

@@ -11,6 +11,7 @@ pub mod git_source;
 pub mod lock;
 pub mod lot;
 pub mod mirror;
+pub mod mutate;
 pub mod runner;
 pub mod schema;
 pub mod state;

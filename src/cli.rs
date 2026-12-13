@@ -10,7 +10,7 @@ use crate::config::{self, Config};
 use crate::contract::{self, Cleanup, Envelope, ExitCode, Failure, Project, TOOL_VERSION, Verdict};
 use crate::git_source::Source;
 use crate::runner::Cancel;
-use crate::{ci, doctor, gate, lot, schema, state, user_config};
+use crate::{battery, ci, doctor, gate, lot, mutate, schema, state, user_config};
 
 #[derive(Debug, Parser)]
 #[command(name = "dokimasia", version, about, disable_help_subcommand = true)]
@@ -30,6 +30,8 @@ pub enum Command {
     Lot(LotCommand),
     /// Run the gate in a disposable clone, or read back a run with `gate status <run_id>`.
     Gate(GateArgs),
+    /// Run a mutant battery on the project's persistent mirror.
+    Mutate(MutateArgs),
     /// Print the JSON Schema of a command result or of the config file.
     Schema { target: String },
     /// Check the toolchain and prerequisites.
@@ -90,6 +92,36 @@ pub struct GateArgs {
     pub work: Option<PathBuf>,
 }
 
+/// At most one of `--manifest` and `--files`; checked by `mutate_request` so the refusal
+/// still writes its `--json` envelope.
+#[derive(Debug, clap::Args)]
+pub struct MutateArgs {
+    /// Commit to mutate; HEAD of the checkout by default.
+    #[arg(long)]
+    pub base: Option<String>,
+    /// Lot frozen with `lot freeze`.
+    #[arg(long, value_name = "LOT")]
+    pub manifest: Option<String>,
+    /// Files of the checkout to overlay, frozen now.
+    #[arg(long, num_args = 1.., value_name = "FILE")]
+    pub files: Vec<PathBuf>,
+    /// JSON array of `{ id, file, anchor, replacement }`.
+    #[arg(long, value_name = "FILE")]
+    pub mutants: Vec<PathBuf>,
+    /// One mutant as `<file>:<anchor>=><replacement>`.
+    #[arg(long, value_name = "MUTANT")]
+    pub mutant: Vec<String>,
+    /// Separator of `--mutant`, when the code holds `=>`.
+    #[arg(long, default_value = battery::DEFAULT_SEPARATOR)]
+    pub sep: String,
+    /// Test files to run against each mutant.
+    #[arg(long, num_args = 1.., value_name = "TEST")]
+    pub test: Vec<String>,
+    /// Wait up to this many seconds for another battery of this project.
+    #[arg(long, value_name = "SECONDS")]
+    pub wait: Option<u64>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum GateCommand {
     /// Current state or final summary of a run.
@@ -128,6 +160,8 @@ Usage
   dokimasia gate (--manifest <lot> | --files <f>... | --no-lot) [--base <sha>]
                  [--keep] [--wait <s>] [--work <dir>]  run the gate in a disposable clone
   dokimasia gate status <run_id>                      state or final summary of a run
+  dokimasia mutate (--mutants <f.json> | --mutant '<file>:<anchor>=><new>') --test <./t>...
+                   [--sep <s>] [--base] [--manifest|--files] [--wait <s>]  mutant battery
   dokimasia doctor                                    toolchain, CLI version, gh
   dokimasia ci status [--sha <rev>] [--wait [--timeout <min>]]  CI runs of HEAD via gh
   dokimasia schema <target>                           JSON Schema (config, lot, lot-check, gate, ...)
@@ -151,7 +185,7 @@ Files
   lots       lots/<project-id>.<name>.json
   results    lot and doctor write their envelope only where --json points;
              a failed command still writes it, with verdict error and reason
-  runs       gate writes runs/<run_id>.verdict.json, .summary.txt, then .done;
+  runs       gate, mutate write runs/<run_id>.verdict.json, .summary.txt, .done;
              ci status writes runs/<run_id>.verdict.json; its path ends the output
 
 Rules
@@ -175,7 +209,7 @@ struct Opened {
 
 pub fn run(cli: Cli) -> Result<ExitCode, Failure> {
     let started = (SystemTime::now(), Instant::now());
-    if let (Command::Gate(_), Some(json)) = (&cli.command, &cli.json) {
+    if let (Command::Gate(_) | Command::Mutate(_), Some(json)) = (&cli.command, &cli.json) {
         gate::refuse_json_in_source(&current_dir()?, json)?;
     }
     let failure_json = cli.json.clone();
@@ -289,6 +323,22 @@ fn execute(
             let opened = open_project(&cwd, project)?;
             gate::run(
                 gate::Gated {
+                    root: &opened.root,
+                    config: &opened.config,
+                    project: &opened.project,
+                },
+                &cwd,
+                request,
+                cli.json.as_deref(),
+                started,
+                cancel,
+            )
+        }
+        Command::Mutate(args) => {
+            let request = mutate_request(args)?;
+            let opened = open_project(&cwd, project)?;
+            mutate::run(
+                mutate::Target {
                     root: &opened.root,
                     config: &opened.config,
                     project: &opened.project,
@@ -438,6 +488,29 @@ fn gate_request(args: GateArgs) -> Result<gate::Request, Failure> {
         keep: args.keep,
         wait: args.wait,
         work: args.work,
+    })
+}
+
+fn mutate_request(args: MutateArgs) -> Result<mutate::Request, Failure> {
+    let lot = match (args.manifest, args.files.is_empty()) {
+        (Some(name), true) => gate::LotRequest::Manifest(name),
+        (None, false) => gate::LotRequest::Files(args.files),
+        (None, true) => gate::LotRequest::None,
+        (Some(_), false) => {
+            return Err(Failure::new(
+                ExitCode::Usage,
+                "mutate: give at most one of --manifest and --files",
+            ));
+        }
+    };
+    Ok(mutate::Request {
+        base: args.base,
+        lot,
+        batteries: args.mutants,
+        inline: args.mutant,
+        separator: args.sep,
+        tests: args.test,
+        wait: args.wait,
     })
 }
 
@@ -665,6 +738,7 @@ fn kind(command: &Command) -> &'static str {
         Command::Lot(LotCommand::Freeze { .. }) => "lot-freeze",
         Command::Lot(LotCommand::Check { .. }) => "lot-check",
         Command::Gate(_) => gate::KIND,
+        Command::Mutate(_) => mutate::KIND,
         Command::Schema { .. } => "schema",
         Command::Doctor => "doctor",
         Command::Ci(CiCommand::Status { .. }) => "ci",

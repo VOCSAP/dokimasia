@@ -7,6 +7,7 @@ use crate::contract::{Envelope, ExitCode, Failure, schema_id};
 use crate::doctor::Report;
 use crate::gate::GateResult;
 use crate::lot::{LotCheckResult, LotManifest};
+use crate::mutate::MutateResult;
 use crate::user_config::UserConfig;
 
 /// Accepted by `schema_for`; command envelopes whose result is not specified yet keep an
@@ -36,7 +37,8 @@ pub fn schema_for(target: &str) -> Result<Value, Failure> {
         "doctor" => envelope::<Report>(target),
         "gate" => envelope::<GateResult>(target),
         "ci" => envelope::<CiResult>(target),
-        "mutate" | "affected" => envelope::<Value>(target),
+        "mutate" => envelope::<MutateResult>(target),
+        "affected" => envelope::<Value>(target),
         other => {
             return Err(Failure::new(
                 ExitCode::Usage,

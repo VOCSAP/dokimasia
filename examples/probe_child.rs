@@ -153,6 +153,82 @@ fn fake_gh(args: &[String]) {
     std::process::exit(97);
 }
 
+/// A test runner over `files`, read from the cwd: each line of a file is an assertion, or an
+/// action taken when a source holds a marker. Reports like `bun test` and exits 1 on a failure.
+/// - `contains <file> <text>`, `absent <path>`: assertions.
+/// - `when <file> <marker> <action> <argument>`: `write`, `mkdir`, `append`, `readonly` a path,
+///   `say` a line and fail, or `hang` 60 s unless the argument file exists, creating it first.
+fn fake_test(files: &[String]) {
+    let (mut pass, mut fail) = (0u32, 0u32);
+    for file in files {
+        for line in fs::read_to_string(file).expect("test file").lines() {
+            let mut words = line.splitn(2, ' ');
+            let (verb, rest) = (words.next().unwrap(), words.next().unwrap_or_default());
+            let holds = |file: &str, text: &str| {
+                fs::read_to_string(file).is_ok_and(|content| content.contains(text))
+            };
+            match verb {
+                "contains" | "absent" => {
+                    let held = match rest.split_once(' ') {
+                        Some((file, text)) if verb == "contains" => holds(file, text),
+                        _ => !Path::new(rest).exists(),
+                    };
+                    if held {
+                        pass += 1;
+                    } else {
+                        fail += 1;
+                        eprintln!("(fail) {line}");
+                    }
+                }
+                "when" => {
+                    let mut words = rest.splitn(4, ' ');
+                    let mut next = || words.next().unwrap_or_default();
+                    let (file, marker, action, argument) = (next(), next(), next(), next());
+                    if !holds(file, marker) {
+                        continue;
+                    }
+                    let path = Path::new(argument);
+                    if let Some(parent) = path.parent().filter(|_| action != "say") {
+                        fs::create_dir_all(parent).ok();
+                    }
+                    match action {
+                        "write" => fs::write(path, "left behind\n").expect("write"),
+                        "mkdir" => fs::create_dir_all(path).expect("mkdir"),
+                        "append" => OpenOptions::new()
+                            .append(true)
+                            .open(path)
+                            .and_then(|mut f| f.write_all(b"appended\n"))
+                            .expect("append"),
+                        "readonly" => {
+                            let mut permissions = fs::metadata(path).expect("file").permissions();
+                            permissions.set_readonly(true);
+                            fs::set_permissions(path, permissions).expect("readonly");
+                        }
+                        "say" => {
+                            fail += 1;
+                            eprintln!("{argument}");
+                        }
+                        "hang" => {
+                            if !path.exists() {
+                                fs::write(path, "hanging\n").expect("flag");
+                                sleep(Duration::from_secs(60));
+                            }
+                        }
+                        other => panic!("unknown action {other}"),
+                    }
+                }
+                other => panic!("unknown line {other}"),
+            }
+        }
+    }
+    let ran = pass + fail;
+    eprintln!(
+        "\n {pass} pass\n {fail} fail\nRan {ran} tests across {} files. [1.0s]",
+        files.len()
+    );
+    std::process::exit(i32::from(fail > 0));
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let exe = env::current_exe().expect("exe");
@@ -161,6 +237,7 @@ fn main() {
     }
     let rest = &args[1..];
     match args[0].as_str() {
+        "fake-test" => fake_test(rest),
         "argv-echo" => {
             for arg in rest {
                 let hex: String = arg.bytes().map(|b| format!("{b:02x}")).collect();
