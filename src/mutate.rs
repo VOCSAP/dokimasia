@@ -703,11 +703,7 @@ fn summary(e: &Envelope<MutateResult>, files: &RunFiles, lot: &str) -> Vec<Strin
         e.exit_code.code()
     ));
     lines.push(format!("verdict  {}", files.verdict().display()));
-    // A break inside a value would start a line of its own, and could pass for the verdict.
-    lines
-        .into_iter()
-        .map(|line| line.replace(char::is_control, " "))
-        .collect()
+    contract::single_lines(lines)
 }
 
 #[cfg(test)]

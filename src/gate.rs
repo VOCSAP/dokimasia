@@ -1015,7 +1015,7 @@ fn summary(e: &Envelope<GateResult>, files: &RunFiles) -> Vec<String> {
         e.exit_code.code()
     ));
     lines.push(format!("verdict  {}", files.verdict().display()));
-    lines
+    contract::single_lines(lines)
 }
 
 /// The marker line is already printed; the summary takes the remaining lines of the 20.
@@ -1315,7 +1315,7 @@ mod tests {
     }
 
     #[test]
-    fn a_truncated_summary_keeps_the_error_line_with_its_footer() {
+    fn a_truncated_summary_keeps_the_error_line_on_one_line_with_its_footer() {
         let envelope = Envelope {
             schema: contract::schema_id(KIND),
             tool_version: TOOL_VERSION.to_string(),
@@ -1330,7 +1330,7 @@ mod tests {
             duration_s: 1.0,
             exit_code: ExitCode::Environment,
             verdict: cli::verdict(ExitCode::Environment),
-            reason: Some("boom".to_string()),
+            reason: Some("boom\nsecond\r\nthird".to_string()),
             result: GateResult {
                 base: "0".repeat(40),
                 checkout_head: String::new(),
@@ -1351,7 +1351,7 @@ mod tests {
                         exit: Some(0),
                         status: StepStatus::Pass,
                         duration_s: 0.0,
-                        note: None,
+                        note: (i == 0).then(|| "two\nlines".to_string()),
                     })
                     .collect(),
                 failures: Vec::new(),
@@ -1384,7 +1384,15 @@ mod tests {
             capped[SUMMARY_LINES - 5].ends_with("more (see --json)"),
             "{capped:?}"
         );
-        assert_eq!(capped[SUMMARY_LINES - 4], "error  boom", "{capped:?}");
+        assert_eq!(
+            capped[SUMMARY_LINES - 4],
+            "error  boom second  third",
+            "{capped:?}"
+        );
+        assert!(
+            capped.iter().all(|line| !line.contains(char::is_control)),
+            "{capped:?}"
+        );
         assert!(
             capped[SUMMARY_LINES - 3].starts_with("total "),
             "{capped:?}"

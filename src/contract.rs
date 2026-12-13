@@ -160,6 +160,14 @@ impl std::error::Error for Failure {}
 /// Most lines a command prints on stdout; the full result goes to `--json`.
 pub const SUMMARY_LINES: usize = 20;
 
+/// A break inside a value would start a line of its own, and could pass for the verdict.
+pub(crate) fn single_lines(lines: Vec<String>) -> Vec<String> {
+    lines
+        .into_iter()
+        .map(|line| line.replace(char::is_control, " "))
+        .collect()
+}
+
 pub fn cap_summary(lines: Vec<String>) -> Vec<String> {
     cap_keeping_tail(lines, 0)
 }
