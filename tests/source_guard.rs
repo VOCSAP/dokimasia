@@ -231,6 +231,45 @@ fn json_inside_the_checkout_is_refused_and_never_written() {
 }
 
 #[test]
+fn doctor_without_a_usable_state_home_writes_no_log_anywhere_in_the_checkout() {
+    let bench = Bench::new("guard-no-home");
+    fs::write(
+        bench.repo.join("dokimasia.toml"),
+        "schema = 1\ntoolchain = [{ name = \"missing\", probe = ['dokimasia-absent'], matches = 'x' }]\n",
+    )
+    .unwrap();
+    fs::write(bench.repo.join(".gitignore"), "*.log\n").unwrap();
+    let temp = bench.repo.join("tmp");
+    fs::create_dir_all(&temp).unwrap();
+    let state = || {
+        let status = git(
+            &bench.repo,
+            &[
+                "status",
+                "--porcelain",
+                "--ignored",
+                "--untracked-files=all",
+            ],
+        );
+        (bench.snapshot().0, status)
+    };
+    let before = state();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_dokimasia"))
+        .arg("doctor")
+        .current_dir(&bench.repo)
+        .env("DOKIMASIA_HOME", "relative-home")
+        .envs(["TEMP", "TMP", "TMPDIR"].map(|key| (key, &temp)))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert_eq!(state(), before, "{stdout}");
+    assert!(stdout.contains("log not written"), "{stdout}");
+    assert!(stdout.contains("must be an absolute path"), "{stdout}");
+}
+
+#[test]
 fn a_project_that_does_not_open_leaves_no_verdict_in_the_checkout() {
     let bench = Bench::new("guard-broken-config");
     fs::write(bench.repo.join("dokimasia.toml"), "not toml [").unwrap();

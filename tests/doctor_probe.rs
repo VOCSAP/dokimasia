@@ -11,14 +11,14 @@ use dokimasia::state::{LogKind, RunFiles};
 
 fn system_probe(dir: &Path, env: &EnvSection) -> SystemProbe {
     SystemProbe {
-        logs: RunFiles::new(&dir.join("runs"), "run"),
+        logs: Some(RunFiles::new(&dir.join("runs"), "run")),
         env: doctor::env_policy(env),
         cancel: Cancel::new(),
     }
 }
 
 fn tool_log(probe: &SystemProbe) -> PathBuf {
-    probe.logs.log(LogKind::Toolchain, "tool")
+    probe.logs.as_ref().unwrap().log(LogKind::Toolchain, "tool")
 }
 
 fn probe_argv(args: &[&str]) -> Vec<String> {

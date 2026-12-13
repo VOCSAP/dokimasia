@@ -313,12 +313,11 @@ fn execute(
                 },
                 Err(f) => doctor::UserSource::Unavailable(f.reason.clone()),
             };
-            let runs = match &home {
-                Ok(home) => state::runs_dir(home),
-                Err(_) => std::env::temp_dir(),
-            };
             let probe = doctor::SystemProbe {
-                logs: state::RunFiles::new(&runs, &run_id),
+                logs: home
+                    .as_ref()
+                    .ok()
+                    .map(|home| state::RunFiles::new(&state::runs_dir(home), &run_id)),
                 cancel: cancel.clone(),
                 env: opened
                     .as_ref()
