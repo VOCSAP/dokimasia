@@ -535,6 +535,10 @@ fn union<'a>(
                 | ResolveError::MatchedAliasNotFound(..)
                 | ResolveError::ExtensionAlias(..),
             ) => {}
+            // An installed package hides no project code. A linked one of the workspace does not
+            // count: its real folder lies outside node_modules.
+            Err(ResolveError::PackagePathNotExported { package_path, .. })
+                if fs::canonicalize(&package_path).is_ok_and(|real| installed(&real)) => {}
             Err(error) => {
                 failed.insert(error.to_string());
             }

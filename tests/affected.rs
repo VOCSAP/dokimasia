@@ -1249,6 +1249,53 @@ fn a_tsconfig_above_a_checkout_whose_own_cannot_be_read_is_a_reason() {
     );
 }
 
+/// Exports a type only, so that nothing resolves under the conditions of a run.
+const TYPES_ONLY: &str =
+    r#"{ "name": "@acme/lib", "exports": { ".": { "types": "./index.d.ts" } } }"#;
+
+fn typed(name: &str, package: &str) -> Shop {
+    Shop::with(
+        name,
+        &[
+            ("dokimasia.toml", CONFIG),
+            (".gitignore", "node_modules/\n"),
+            (&format!("{package}/package.json"), TYPES_ONLY),
+            (&format!("{package}/index.d.ts"), "export type A = 1\n"),
+            ("src/core.ts", "export const core = 1\n"),
+            (
+                "tests/a.test.ts",
+                "import type { A } from '@acme/lib'\nimport '../src/core'\n",
+            ),
+        ],
+    )
+}
+
+#[test]
+fn an_installed_package_with_nothing_to_run_is_no_reason_for_the_gate() {
+    let shop = typed("affected-types-installed", "node_modules/@acme/lib");
+    let ran = shop.run(&["src/core.ts"]);
+    assert_eq!(ran.scope(), "targeted", "{}", ran.reasons());
+    assert_eq!(ran.tests(), pairs(&[("tests/a.test.ts", "import")]));
+}
+
+#[test]
+fn a_linked_workspace_package_with_nothing_to_run_asks_for_the_gate() {
+    let shop = typed("affected-types-linked", "packages/lib");
+    let installed = shop.repo.join("node_modules").join("@acme");
+    fs::create_dir_all(&installed).unwrap();
+    link_dir(
+        &installed.join("lib"),
+        &shop.repo.join("packages").join("lib"),
+    );
+    let ran = shop.run(&["src/core.ts"]);
+    assert_eq!(ran.scope(), "gate", "{}", ran.envelope);
+    assert!(
+        ran.reasons().contains("is not exported"),
+        "{}",
+        ran.reasons()
+    );
+}
+
 #[test]
 fn a_root_test_using_the_alias_of_a_sub_folder_is_targeted() {
     let config = format!("{CONFIG}tsconfig = [\"app/tsconfig.web.json\"]\n");
