@@ -1200,6 +1200,56 @@ fn a_tsconfig_the_resolver_cannot_decode_asks_for_the_gate() {
 }
 
 #[test]
+fn a_resolution_that_fails_on_something_else_than_a_missing_file_asks_for_the_gate() {
+    let shop = Shop::with(
+        "affected-failure",
+        &[
+            ("dokimasia.toml", CONFIG),
+            (".gitignore", "node_modules/\n"),
+            ("node_modules/pkg/package.json", "{ nonsense"),
+            ("src/core.ts", "export const core = 1\n"),
+            (
+                "tests/a.test.ts",
+                "import 'pkg'\nimport 'not-installed'\nimport 'node:fs'\nimport '../src/core'\n",
+            ),
+        ],
+    );
+    let ran = shop.run(&["src/core.ts"]);
+    assert_eq!(ran.scope(), "gate", "{}", ran.envelope);
+    let reasons = ran.reasons();
+    assert!(
+        reasons.contains("tests/a.test.ts: cannot resolve \\\"pkg\\\""),
+        "{reasons}"
+    );
+    assert!(!reasons.contains("not-installed"), "{reasons}");
+    assert!(!reasons.contains("node:fs"), "{reasons}");
+}
+
+/// Its own `tsconfig` cannot be read, so nothing of the project stands in for the one above.
+#[test]
+fn a_tsconfig_above_a_checkout_whose_own_cannot_be_read_is_a_reason() {
+    let shop = Shop::with(
+        "affected-own-broken",
+        &[
+            ("dokimasia.toml", CONFIG),
+            (".gitignore", "tsconfig.json\n"),
+            ("lib/a.ts", "export const a = 1\n"),
+            ("tests/a.test.ts", "import '../lib/a'\n"),
+        ],
+    );
+    fs::write(shop.repo.join("tsconfig.json"), b"\xff\xfe{}").unwrap();
+    fs::write(shop.repo.parent().unwrap().join("tsconfig.json"), "{}\n").unwrap();
+    let ran = shop.run(&["lib/a.ts"]);
+    assert_eq!(ran.scope(), "gate", "{}", ran.envelope);
+    assert!(
+        ran.reasons()
+            .contains("tsconfig.json: leads outside the checkout"),
+        "{}",
+        ran.reasons()
+    );
+}
+
+#[test]
 fn a_root_test_using_the_alias_of_a_sub_folder_is_targeted() {
     let config = format!("{CONFIG}tsconfig = [\"app/tsconfig.web.json\"]\n");
     let shop = Shop::with(

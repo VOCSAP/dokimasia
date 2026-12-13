@@ -35,6 +35,8 @@ pub struct Node {
     pub imports: BTreeSet<String>,
     /// Lines of the specifiers built at run time, which make no edge.
     pub computed: Vec<u32>,
+    /// Specifiers whose resolution failed on something else than a missing file, with the error.
+    pub failures: Vec<(String, String)>,
     /// Specifiers that only the `tsconfig` of another folder resolves.
     pub borrowed: usize,
     pub parse_error: Option<String>,
@@ -168,7 +170,10 @@ pub fn build(inputs: &Inputs) -> Result<Graph, Failure> {
         .canonical
         .ancestors()
         .take_while(|dir| dir.starts_with(&reader.trusted))
-        .any(|dir| DISCOVERED.iter().any(|name| dir.join(name).is_file()));
+        .any(|dir| {
+            let sound = |name: &&str| tsconfig::is_sound(&reader.trusted, &dir.join(name));
+            DISCOVERED.iter().any(sound)
+        });
     for (path, read) in reader.resolvers.reads() {
         match read {
             Ok(digest) => {
@@ -186,6 +191,16 @@ pub fn build(inputs: &Inputs) -> Result<Graph, Failure> {
             }
         }
     }
+    // One line per error, at the first place that met it.
+    let mut failed = BTreeMap::new();
+    for (file, node) in &graph.nodes {
+        for (spec, error) in &node.failures {
+            failed
+                .entry(error)
+                .or_insert_with(|| format!("{file}: cannot resolve {spec:?}: {error}"));
+        }
+    }
+    unread.extend(failed.into_values());
     // The workers finish in no fixed order.
     unread.sort();
     graph.broken.append(&mut unread);
@@ -273,7 +288,11 @@ impl Reader<'_> {
                 .collect();
         }
         for (spec, at) in found.specifiers {
-            let Some((targets, borrowed)) = self.resolvers.targets(file, &path, &spec) else {
+            let mut failed = BTreeSet::new();
+            let found = self.resolvers.targets(file, &path, &spec, &mut failed);
+            node.failures
+                .extend(failed.into_iter().map(|error| (spec.clone(), error)));
+            let Some((targets, borrowed)) = found else {
                 if is_internal(&spec, &self.aliases, &self.packages) {
                     node.unresolved
                         .push(format!("line {}: cannot resolve {spec:?}", line(at)));
@@ -468,15 +487,21 @@ impl Resolvers {
 
     /// Every file `spec` may stand for, and whether only the `tsconfig` of another folder gave
     /// it; `None` when no configuration resolves it. A builtin resolves to no file.
-    fn targets(&self, file: &str, path: &Path, spec: &str) -> Option<(Vec<PathBuf>, bool)> {
+    fn targets(
+        &self,
+        file: &str,
+        path: &Path,
+        spec: &str,
+        failed: &mut BTreeSet<String>,
+    ) -> Option<(Vec<PathBuf>, bool)> {
         let under = |(folder, _): &&(String, Resolver)| file.starts_with(folder.as_str());
         let own = self.declared.iter().filter(under).map(|(_, r)| r);
-        if let Some(found) = union(std::iter::once(&self.auto).chain(own), path, spec) {
+        if let Some(found) = union(std::iter::once(&self.auto).chain(own), path, spec, failed) {
             return Some((found, false));
         }
         // A test imports or mocks an alias that only the code it drives declares.
         let others = self.declared.iter().filter(|d| !under(d)).map(|(_, r)| r);
-        union(others, path, spec).map(|found| (found, true))
+        union(others, path, spec, failed).map(|found| (found, true))
     }
 }
 
@@ -485,6 +510,7 @@ fn union<'a>(
     resolvers: impl Iterator<Item = &'a Resolver>,
     path: &Path,
     spec: &str,
+    failed: &mut BTreeSet<String>,
 ) -> Option<Vec<PathBuf>> {
     let mut found: Option<Vec<PathBuf>> = None;
     for resolver in resolvers {
@@ -495,7 +521,14 @@ fn union<'a>(
             Err(ResolveError::Builtin { .. }) => {
                 found.get_or_insert_default();
             }
-            Err(_) => {}
+            Err(
+                ResolveError::NotFound(_)
+                | ResolveError::MatchedAliasNotFound(..)
+                | ResolveError::ExtensionAlias(..),
+            ) => {}
+            Err(error) => {
+                failed.insert(error.to_string());
+            }
         }
     }
     found

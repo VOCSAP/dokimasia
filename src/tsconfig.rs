@@ -94,6 +94,11 @@ impl Watched {
     }
 }
 
+/// Whether `path` is a `tsconfig` that can be read and parsed.
+pub(crate) fn is_sound(trusted: &Path, path: &Path) -> bool {
+    graph::read_confined(trusted, path).is_ok_and(|(_, bytes)| parse(bytes).is_ok())
+}
+
 fn absent(kind: io::ErrorKind) -> bool {
     matches!(kind, io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
 }
