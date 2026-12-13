@@ -9,8 +9,20 @@ coûteuses en contexte quatre opérations de vérification menées par des agent
 de code : gate isolé dans un clone jetable, batterie de mutants sur miroir,
 sélection des tests touchés par un changement, lecture de la CI.
 
-Le dépôt est en phase de conception : aucun code, aucune commande de build ni
-de test pour l'instant. Cette section se complète avec le premier lot de code.
+Le code est un paquet Rust unique (bibliothèque et binaire) qui fournit les
+commandes `lot`, `gate`, `mutate`, `affected`, `ci`, `doctor` et `schema`, avec
+le plugin Claude Code sous `plugin/`. Le plugin n'est empaqueté que pour Windows
+x64 (`scripts/package-plugin.sh`).
+
+Build et vérifications, à lancer avec un `TEMP`, `TMP`, `TMPDIR` et un
+`CARGO_TARGET_DIR` jetables (les tests ne suppriment jamais leurs dossiers) :
+
+```sh
+cargo +1.100.1 build --examples
+cargo +1.100.1 test
+cargo +1.100.1 clippy --all-targets -- -D warnings
+cargo +1.100.1 fmt --check
+```
 
 ## Agent skills
 <!-- setup-matt-pocock-skills: 1.3.1 -->
