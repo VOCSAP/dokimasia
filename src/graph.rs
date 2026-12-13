@@ -124,10 +124,12 @@ pub fn build(inputs: &Inputs) -> Result<Graph, Failure> {
         }
         let mut found = Facts::new(inputs.read_calls);
         found.visit_program(&parsed.program);
-        let line = |offset: u32| {
-            let before = &source.as_bytes()[..offset as usize];
-            before.iter().filter(|b| **b == b'\n').count() as u32 + 1
-        };
+        // Indexed once: a test file holds thousands of strings.
+        let breaks: Vec<u32> = source
+            .match_indices('\n')
+            .map(|(at, _)| at as u32)
+            .collect();
+        let line = |offset: u32| breaks.partition_point(|at| *at < offset) as u32 + 1;
         node.computed = found.computed.iter().map(|at| line(*at)).collect();
         node.computed_reads = found.computed_reads.iter().map(|at| line(*at)).collect();
         if found.reads {
