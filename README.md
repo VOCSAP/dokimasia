@@ -42,7 +42,7 @@ Lists the test files a change reaches: by import (`certain`, or `probable` when 
 The verdict is `gate` when the list cannot be trusted:
 
 - `dokimasia.toml`, a `package.json` or a `tsconfig` changed, or a rule says so;
-- a `tsconfig` chain is broken or leaves the checkout, or a `package.json` does not parse;
+- a `tsconfig` chain (`extends` and `references`) is broken or leaves the checkout, or a `package.json` does not parse;
 - a `tsconfig` outside the checkout would be read, except one sitting above a project that has its own;
 - a file of the project cannot be read, disappears while being read, or leads outside the checkout;
 - a file reached by a test has a parse error, or an import that does not resolve or leads to code outside the checkout;
