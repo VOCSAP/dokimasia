@@ -14,11 +14,10 @@ Whether a hazard matters depends on what runs at the same time. Find the runner 
 | runner and mode | runs at the same time | shared between concurrent tests |
 |---|---|---|
 | `bun test` (default) | nothing: files one after the other, tests in order | one process and one global object for the whole suite |
-| `bun test --parallel[=N]` | test files, in worker processes | filesystem, ports, databases, containers. `--parallel` implies `--isolate`: `globalThis`, `process.env` and `process.cwd()` are restored between files, unless `--no-isolate` |
+| `bun test --parallel[=N]` | test files, in worker processes; with one worker (`--parallel=1`, or a suite of one file) the files run in the main process | filesystem, ports, databases, containers. `--parallel` implies `--isolate`: `globalThis`, `process.env` and `process.cwd()` are restored between files, unless `--no-isolate` |
 | `bun test --concurrent`, `test.concurrent` | async tests of one file, on one thread | everything in the file, module state included; order inside the file is lost |
 | `bun test --shard=i/n` | slices of the file list, on other jobs | whatever the jobs share (same host: all of the above) |
-| `cargo test` (libtest, default) | tests of ONE binary, as threads of one process; binaries (unit tests, each `tests/*.rs`, doctests) one after the other | everything, process state included: env vars, current dir, statics. This is already live today |
-| `cargo test -- --test-threads=N` | same, N threads | same |
+| `cargo test` (default, or `-- --test-threads=N` for N threads) | libtest binaries: tests of ONE binary run as threads of one process; binaries (unit tests, each `tests/*.rs`, then doctests) one after the other. Rustdoc doctests: each doctest runs in its own process (even when the 2024 edition merges their compilation) | libtest binaries: everything, process state included: env vars, current dir, statics; this is already live today. Doctests: external resources stay shared (filesystem, ports, databases) |
 | `cargo nextest run` | every test in its own process | filesystem, ports, databases. A `static Mutex` or `#[serial]` that serializes tests stops working: it is per process |
 | several commands at once (gate steps, CI jobs on one runner, two suites on one checkout) | whole commands | the checkout, build dir (`target/`, `node_modules/.cache`), ports, databases, containers |
 | other runners | read their docs for the unit: thread, process or machine | thread: all hazards. Process on one host: all but in-process state. Machine: external services only |
@@ -29,7 +28,7 @@ List every test target first (each test file, each Rust test binary, each comman
 
 | hazard | look for | parallel-safe form |
 |---|---|---|
-| fixed network port | `listen(`, `Bun.serve({ port`, `TcpListener::bind("127.0.0.1:8080")`, `localhost:<digits>`, port constants | port 0 and read the bound port back; a port derived from `BUN_TEST_WORKER_ID` |
+| fixed network port | `listen(`, `Bun.serve({ port`, `TcpListener::bind("127.0.0.1:8080")`, `localhost:<digits>`, port constants | port 0 (the OS assigns a free port) and read the bound port back. A port derived from `BUN_TEST_WORKER_ID` is distinct only inside ONE `bun test --parallel` invocation with no concurrent tests in a file: every invocation numbers its workers from 1, so for several commands or shards at once on one host use port 0 or a prefix unique per run |
 | fixed path outside a per-test temp dir | writes to a literal or relative path, `/tmp/<fixed name>`, `env::temp_dir().join("<fixed>")`, the home or config dir | `mkdtemp`, `tempfile::tempdir()`, a name with pid and counter |
 | fixtures written into the repo | writes under the checkout (relative to cwd, `__dirname`, `CARGO_MANIFEST_DIR`), snapshot or golden updates | write under a temp dir; read fixtures, never write them |
 | Docker resources with fixed names | `docker run --name`, `container_name:`, fixed compose project, named volumes, image tags built by tests | names suffixed with a run id; compose `-p <unique>` |
@@ -41,7 +40,7 @@ List every test target first (each test file, each Rust test binary, each comman
 | current directory changed | `process.chdir`, `env::set_current_dir`, relative paths that depend on cwd | absolute paths; `Command::current_dir`, `Bun.spawn({ cwd })` |
 | order assumed | a test reading what an earlier test wrote (file, variable, row), state shared through `beforeAll` and mutated by tests | each test builds its own input |
 
-In a Rust binary with several threads, `env::set_var` and `env::remove_var` are unsound on every OS but Windows even when no other test reads that variable: any thread that reads the environment at the same time (a child spawn, a DNS lookup) races with it. A `// SAFETY: no other test reads it` comment does not cover that.
+In a Rust binary with several threads, treat `env::set_var` and `env::remove_var` as unsound on every OS but Windows, even when no test reads that variable and whatever a `// SAFETY` comment says, because any thread reading the environment (a child spawn, a DNS lookup) races with them; pass the variable to the child with `Command::env` instead.
 
 ## 3. Give each target a verdict
 
@@ -64,16 +63,3 @@ Write these five sections, in this order, every time:
    - a comparison of the per-test outcomes, not only the totals: a junit report (`bun test --reporter=junit --reporter-outfile=<file>`, `cargo nextest run` with a junit profile), or the `test <name> ... ok|FAILED` lines of libtest.
    A test whose outcome differs between runs is interference or flakiness. Equal outcomes raise confidence; they do not prove absence. When a test writes into the checkout or uses a shared external service, run the measure in a disposable clone, not in the user's checkout.
 5. **Not verified**: what this read could not settle, named: paths, ports or names computed at run time; code outside the repo (dependencies, compose services, CI images); timing under load; targets not opened. Never leave it empty: a static read always leaves something.
-
-## Example
-
-User: "We want to move this crate to `cargo nextest run` and split it into two CI jobs. Is that safe?"
-
-| target | verdict | hazard | evidence |
-|---|---|---|---|
-| `tests/parse.rs` | parallelizable | none found | pure functions, no I/O |
-| `tests/server.rs` | blocking | fixed port, bound by every test of the file; under nextest they run as concurrent processes | `tests/server.rs:14` `TcpListener::bind("127.0.0.1:7878")` |
-| `tests/cache.rs` | blocking | fixed dir in the shared temp dir, cleared by each test | `tests/cache.rs:9` `env::temp_dir().join("app-cache")`, `:11` `remove_dir_all` |
-| `tests/config.rs` | isolate | process env changed while other threads run (already live under libtest) | `tests/config.rs:22` `unsafe { env::set_var("APP_MODE", "test") }` |
-
-Under nextest `tests/config.rs` gets its own process, so its `set_var` stops racing; the port and the temp dir do not.
