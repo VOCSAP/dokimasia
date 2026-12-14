@@ -37,6 +37,17 @@ pub struct Config {
     pub hooks: Option<Hooks>,
 }
 
+/// A config without a gate step stays valid for the other commands; `gate` refuses it, since
+/// it would verify nothing and still read as green.
+pub const NO_GATE_STEP: &str = "[gate].steps lists no step, so a gate would verify nothing: \
+                                add at least one { name = \"...\", argv = [\"...\"] } to it";
+
+impl Config {
+    pub fn has_gate_step(&self) -> bool {
+        self.gate.iter().any(|g| !g.steps.is_empty())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Toolchain {

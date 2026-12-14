@@ -4,6 +4,8 @@ Command-line tool that makes isolated gates, mutation batteries, affected-test s
 
 ## Failed tests of a gate
 
+A gate needs at least one entry in `[gate].steps`: without one, `dokimasia gate` exits 2 before anything runs, and `dokimasia doctor` says so. The other commands accept such a config.
+
 A gate step that publishes a result document has its failing tests named and classed, instead of only a red step:
 
 ```toml

@@ -47,6 +47,11 @@ fn step(name: &str, args: &[&str]) -> String {
     )
 }
 
+/// A gate section for the benches whose subject is not the steps.
+fn one_step() -> String {
+    format!("[gate]\nsteps = [{}]\n", step("ok", &["exit", "0"]))
+}
+
 struct Bench {
     repo: PathBuf,
     home: PathBuf,
@@ -354,9 +359,10 @@ fn toolchain_mismatch_is_an_environment_error_before_any_install() {
         &format!(
             "toolchain = [{{ name = \"tool\", probe = [{}, 'env', 'TOOL_V'], equals_file = '.tool-version' }}]\n\
              [env]\nset = {{ TOOL_V = \"1.0\" }}\n\
-             [workspace]\ninstall = [{}]\n",
+             [workspace]\ninstall = [{}]\n{}",
             probe(),
-            step("deps", &["write", "{work}/installed", "x"])
+            step("deps", &["write", "{work}/installed", "x"]),
+            one_step()
         ),
     );
     let ran = bench.run(&["gate", "--no-lot"]);
@@ -479,7 +485,7 @@ fn second_gate_names_the_holder_waits_and_then_acquires() {
 
 #[test]
 fn wait_beyond_the_clock_range_is_a_usage_error() {
-    let bench = Bench::new("wait-range", "");
+    let bench = Bench::new("wait-range", &one_step());
     let ran = bench.run(&["gate", "--no-lot", "--wait", "18446744073709551615"]);
     assert_eq!(ran.code, 2, "{}", ran.envelope);
 }
@@ -555,7 +561,10 @@ fn ctrl_c_interrupts_a_gate_waiting_for_the_lock() {
 
 #[test]
 fn carry_is_seeded_from_the_store_first_and_the_source_git_dir_is_never_written() {
-    let bench = Bench::new("carry", "[gate]\ncarry_git_paths = [\"weights.json\"]\n");
+    let bench = Bench::new(
+        "carry",
+        &format!("{}carry_git_paths = [\"weights.json\"]\n", one_step()),
+    );
     let source_weights = bench.repo.join(".git").join("weights.json");
     fs::write(&source_weights, "w1").unwrap();
     let ran = bench.run(&["gate", "--no-lot"]);
@@ -778,7 +787,7 @@ fn work_with_a_linked_entry_is_refused_before_the_lock_and_any_run_file() {
         assert!(made.status.success(), "mklink {}", link.display());
     };
     for (name, dangling) in [("repo", true), ("tmp", false)] {
-        let bench = Bench::new(&format!("adopt-link-{name}"), "");
+        let bench = Bench::new(&format!("adopt-link-{name}"), &one_step());
         let work = scratch(&format!("adopt-link-{name}-work"));
         let mut target = scratch(&format!("adopt-link-{name}-target"));
         if dangling {
@@ -797,7 +806,7 @@ fn work_with_a_linked_entry_is_refused_before_the_lock_and_any_run_file() {
 
 #[test]
 fn work_path_with_a_shell_metacharacter_is_refused() {
-    let bench = Bench::new("metachar", "");
+    let bench = Bench::new("metachar", &one_step());
     let work = scratch("amp&work");
     let ran = bench.run(&["gate", "--no-lot", "--work", work.to_str().unwrap()]);
     assert_eq!(ran.code, 2, "{}", ran.envelope);
@@ -836,7 +845,7 @@ fn a_truncated_summary_still_ends_with_the_total_and_the_verdict() {
 
 #[test]
 fn json_inside_the_source_is_refused_and_never_written() {
-    let bench = Bench::new("json-source", "");
+    let bench = Bench::new("json-source", &one_step());
     let target = bench.repo.join("out.json");
     let git_target = bench.repo.join(".git").join("out.json");
     let nested_target = bench.repo.join("new").join("deeper").join("out.json");
@@ -864,7 +873,7 @@ fn json_inside_the_source_is_refused_and_never_written() {
 
 #[test]
 fn home_inside_the_source_is_refused_before_anything_is_written() {
-    let bench = Bench::new("home-source", "");
+    let bench = Bench::new("home-source", &one_step());
     let before = bench.snapshot();
     let home = bench.repo.join("h");
     let output = Command::new(env!("CARGO_BIN_EXE_dokimasia"))
@@ -917,8 +926,9 @@ fn toolchain_actual_is_one_clean_bounded_line() {
         &format!(
             "toolchain = [\
              {{ name = \"lines\", probe = [{p}, 'argv-echo', 'a', 'b'], matches = '^ARG' }}, \
-             {{ name = \"long\", probe = [{p}, 'print', '500'], matches = '^x+$' }}]\n",
-            p = probe()
+             {{ name = \"long\", probe = [{p}, 'print', '500'], matches = '^x+$' }}]\n{gate}",
+            p = probe(),
+            gate = one_step()
         ),
     );
     let ran = bench.run(&["gate", "--no-lot"]);
@@ -929,7 +939,7 @@ fn toolchain_actual_is_one_clean_bounded_line() {
 
 #[test]
 fn clone_has_no_remote_back_to_the_source() {
-    let bench = Bench::new("remote", "");
+    let bench = Bench::new("remote", &one_step());
     let ran = bench.run(&["gate", "--no-lot"]);
     assert_eq!(ran.code, 0, "{}", ran.envelope);
     assert_eq!(git(&work_dir(&ran).join("repo"), &["remote"]).trim(), "");
@@ -955,7 +965,7 @@ fn clone_has_no_remote_back_to_the_source() {
 
 #[test]
 fn failed_work_adoption_reports_the_recorded_cleanup() {
-    let bench = Bench::new("adopt-fail", "");
+    let bench = Bench::new("adopt-fail", &one_step());
     let given = scratch("tmp-is-a-file");
     fs::write(given.join("tmp"), "not a directory").unwrap();
     let ran = bench.run(&["gate", "--no-lot", "--work", given.to_str().unwrap()]);
@@ -1060,7 +1070,7 @@ fn in_linked_worktree(bench: &mut Bench) -> PathBuf {
 
 #[test]
 fn work_inside_the_shared_git_dir_of_a_linked_worktree_is_refused() {
-    let mut bench = Bench::new("work-shared-git", "");
+    let mut bench = Bench::new("work-shared-git", &one_step());
     let work = in_linked_worktree(&mut bench).join("work");
     fs::create_dir_all(&work).unwrap();
     let ran = bench.run(&["gate", "--no-lot", "--work", work.to_str().unwrap()]);
@@ -1070,7 +1080,7 @@ fn work_inside_the_shared_git_dir_of_a_linked_worktree_is_refused() {
 
 #[test]
 fn provider_folder_inside_the_shared_git_dir_is_refused_and_left_empty() {
-    let mut bench = Bench::new("provider-shared-git", "");
+    let mut bench = Bench::new("provider-shared-git", &one_step());
     let root = in_linked_worktree(&mut bench).join("scratch-root");
     let trash = scratch("shared-trash");
     fs::create_dir_all(&root).unwrap();
@@ -1100,7 +1110,7 @@ fn provider_folder_inside_the_shared_git_dir_is_refused_and_left_empty() {
 
 #[test]
 fn provider_folder_inside_the_source_is_refused_before_anything_is_written() {
-    let bench = Bench::new("provider-inside", "");
+    let bench = Bench::new("provider-inside", &one_step());
     let (root, trash) = (bench.repo.join("scratch-root"), scratch("inside-trash"));
     fs::create_dir_all(&root).unwrap();
     fs::write(
@@ -1135,6 +1145,44 @@ fn provider_folder_inside_the_source_is_refused_before_anything_is_written() {
             assert!(inside.is_empty(), "{} holds {inside:?}", dir.display());
         }
     }
+}
+
+#[test]
+fn a_config_without_a_gate_step_is_refused_before_any_run_and_doctor_says_so() {
+    let bench = Bench::new("no-step", "");
+    let install = format!(
+        "[workspace]\ninstall = [{}]\n",
+        step("deps", &["exit", "0"])
+    );
+    for config in [
+        "",
+        "[gate]\nsteps = []\n",
+        "[gate]\ncarry_git_paths = [\"weights.json\"]\n",
+        install.as_str(),
+    ] {
+        bench.configure(config);
+        let ran = bench.run(&["gate", "--no-lot"]);
+        assert_eq!(ran.code, 2, "{config:?}: {}", ran.envelope);
+        let reason = ran.envelope["reason"].as_str().unwrap();
+        assert!(reason.contains("[gate].steps"), "{config:?}: {reason}");
+        for made in ["runs", "work"] {
+            assert!(!bench.home.join(made).exists(), "{config:?}: {made}");
+        }
+
+        let doctor = bench.run(&["doctor"]);
+        assert!(
+            doctor.stdout.iter().any(|l| l.contains("[gate].steps")),
+            "{config:?}: {:?}",
+            doctor.stdout
+        );
+    }
+    bench.configure(&one_step());
+    let doctor = bench.run(&["doctor"]);
+    assert!(
+        !doctor.stdout.iter().any(|l| l.contains("[gate].steps")),
+        "{:?}",
+        doctor.stdout
+    );
 }
 
 #[test]
@@ -1174,7 +1222,7 @@ fn gate_timeout_is_red_and_still_finishes_its_run_files() {
 
 #[test]
 fn bad_requests_are_usage_errors_with_an_envelope() {
-    let bench = Bench::new("usage", "");
+    let bench = Bench::new("usage", &one_step());
     let inside = bench.repo.join("inner");
     fs::create_dir_all(&inside).unwrap();
     let inside = inside.to_string_lossy().into_owned();

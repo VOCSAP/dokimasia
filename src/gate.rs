@@ -196,6 +196,9 @@ fn environment(reason: impl Into<String>) -> Failure {
 }
 
 fn plan(config: &Config) -> Result<Vec<Planned>, Failure> {
+    if !config.has_gate_step() {
+        return Err(usage(config::NO_GATE_STEP));
+    }
     let installs = config
         .workspace
         .iter()

@@ -104,6 +104,9 @@ pub fn run(
                 Ok(()) => check("version", true, format!("CLI {TOOL_VERSION}")),
                 Err(f) => check("version", false, f.reason),
             });
+            if !p.config.has_gate_step() {
+                checks.push(check("gate", true, config::NO_GATE_STEP));
+            }
             for t in &p.config.toolchain {
                 checks.push(toolchain(p.root, t, probe));
             }
