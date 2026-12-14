@@ -483,6 +483,7 @@ mod confine {
     use std::os::windows::process::CommandExt;
     use std::process::{Child, Command};
     use std::ptr::null;
+    use std::sync::OnceLock;
 
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -494,7 +495,8 @@ mod confine {
         SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess, OpenThread, ResumeThread,
+        THREAD_SUSPEND_RESUME,
     };
 
     struct OwnedHandle(HANDLE);
@@ -590,13 +592,40 @@ mod confine {
         Ok(())
     }
 
+    /// Puts this process in a kill-on-close job, once: a child is then born in a job that ends
+    /// with its parent, even before it joins its own. The handle is never closed, since closing
+    /// it ends this process.
+    fn confine_own_process() -> Result<(), String> {
+        static CONFINED: OnceLock<Result<(), String>> = OnceLock::new();
+        CONFINED
+            .get_or_init(|| {
+                let job = create_job()?;
+                // SAFETY: the job handle is valid and the pseudo handle names this process.
+                if unsafe { AssignProcessToJobObject(job.0, GetCurrentProcess()) } == 0 {
+                    return Err(os_error("AssignProcessToJobObject on this process"));
+                }
+                std::mem::forget(job);
+                Ok(())
+            })
+            .clone()
+    }
+
+    /// Test injection point, between the spawn of a child and its job assignment.
+    #[cfg(test)]
+    pub static AFTER_SPAWN: OnceLock<fn(u32)> = OnceLock::new();
+
     /// The child is created suspended and joins the job before its first instruction, so
     /// nothing it starts can escape. Stable `Command` exposes no job attribute list, and
     /// building the command line by hand would lose its batch-file argument escaping.
     pub fn spawn(command: &mut Command) -> Result<Confined, String> {
+        confine_own_process()?;
         let job = create_job()?;
         command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
         let mut child = command.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+        #[cfg(test)]
+        if let Some(hook) = AFTER_SPAWN.get() {
+            hook(child.id());
+        }
         // SAFETY: both handles are valid; the child handle is owned by `child`.
         let assigned = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) };
         let started = if assigned == 0 {
@@ -750,6 +779,70 @@ mod tests {
             .code(),
             3
         );
+    }
+
+    #[cfg(windows)]
+    const DIE_AT_SPAWN: &str = "DOKIMASIA_UNIT_DIE_AT_SPAWN";
+
+    /// Ends the parent at the worst moment, after naming the child it leaves.
+    #[cfg(windows)]
+    fn die_before_the_job_assignment(pid: u32) {
+        let created = crate::state::process_created(pid).unwrap();
+        let named = std::env::var_os(DIE_AT_SPAWN).unwrap();
+        std::fs::write(named, format!("{pid} {created}")).unwrap();
+        std::process::exit(0);
+    }
+
+    /// The test binary runs this test again as the parent that dies.
+    #[cfg(windows)]
+    #[test]
+    fn a_parent_dead_before_the_job_assignment_leaves_no_child() {
+        if std::env::var_os(DIE_AT_SPAWN).is_some() {
+            confine::AFTER_SPAWN
+                .set(die_before_the_job_assignment)
+                .unwrap();
+            let spec = Spec {
+                argv: ["ping", "-n", "60", "127.0.0.1"]
+                    .map(OsString::from)
+                    .to_vec(),
+                cwd: std::env::temp_dir(),
+                env: EnvPolicy {
+                    inherit: true,
+                    ..EnvPolicy::default()
+                },
+                timeout: None,
+                output: Output::Discard,
+            };
+            let run = run(&spec, &Cancel::new());
+            panic!("the parent survived its spawn: {:?}", run.outcome);
+        }
+        let named =
+            std::env::temp_dir().join(format!("dokimasia-unit-{}-orphan", std::process::id()));
+        let parent = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runner::tests::a_parent_dead_before_the_job_assignment_leaves_no_child",
+            ])
+            .env(DIE_AT_SPAWN, &named)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(parent.success(), "{parent}");
+        let left = std::fs::read_to_string(&named).unwrap();
+        std::fs::remove_file(&named).unwrap();
+        let (pid, created) = left.split_once(' ').unwrap();
+        let (pid, created) = (pid.parse().unwrap(), created.parse().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while crate::state::process_alive(pid, Some(created)) {
+            if Instant::now() >= deadline {
+                let _ = Command::new("taskkill")
+                    .args(["/F", "/PID", &pid.to_string()])
+                    .status();
+                panic!("child {pid} outlived its parent");
+            }
+            thread::sleep(POLL);
+        }
     }
 
     #[test]
