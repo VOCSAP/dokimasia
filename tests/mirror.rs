@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use common::{probe_exe, scratch};
 use dokimasia::config::{self, Config};
@@ -932,4 +932,64 @@ fn drop_never_hands_a_link_or_a_folder_of_the_source_to_the_provider() {
     }
     assert!(top.join("repo").is_dir());
     assert!(inside.join("b.txt").is_file());
+}
+
+#[cfg(windows)]
+#[test]
+fn ctrl_c_during_a_drop_kills_the_provider_and_keeps_a_dirty_record() {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let bench = project("drop-ctrl-c");
+    let top = built(&bench);
+    let pidfile = bench.top.join("remove.pids");
+    // The remove command records itself and a child, then never ends on its own.
+    fs::write(
+        bench.home.join("config.toml"),
+        format!(
+            "[scratch]\ncreate = ['{probe}', 'scratch-create', '{}']\n\
+             remove = ['{probe}', 'tree', '{}', 'stay']\n",
+            bench.top.display(),
+            pidfile.display(),
+            probe = probe_exe().display(),
+        ),
+    )
+    .unwrap();
+    let json = bench.top.join("drop.json");
+    let started = Instant::now();
+    // Its own hidden console: the Ctrl-C reaches the helper and dokimasia, not this test.
+    let output = Command::new(probe_exe())
+        .args(["console-events", "clear"])
+        .arg(&pidfile)
+        .args(["2", "c"])
+        .arg(env!("CARGO_BIN_EXE_dokimasia"))
+        .arg("--json")
+        .arg(&json)
+        .args(["mirror", "drop"])
+        .current_dir(&bench.repo)
+        .env("DOKIMASIA_HOME", &bench.home)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .unwrap();
+
+    let code = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    assert_eq!(code, "130", "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
+    let pids = common::read_pids(&pidfile);
+    assert_eq!(pids.len(), 2, "remove command and its child recorded");
+    assert_eq!(common::survivors(&pids), Vec::<u32>::new());
+    assert!(top.join("repo").is_dir());
+    assert_eq!(
+        mirror::record(&bench.home, &bench.project_id)
+            .unwrap()
+            .status,
+        Status::Dirty
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
+    assert_eq!(envelope["exit_code"], 130);
+    assert_eq!(envelope["result"]["record_erased"], false);
 }

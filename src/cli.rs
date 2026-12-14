@@ -407,8 +407,13 @@ fn execute(
                 None,
                 cancel,
             )?;
-            let dropped =
-                mirror::drop_recorded(&home, &opened.project.id, &opened.root, provider.as_ref())?;
+            let dropped = mirror::drop_recorded(
+                &home,
+                &opened.project.id,
+                &opened.root,
+                provider.as_ref(),
+                cancel,
+            )?;
             let code = match dropped.cleanup.status {
                 _ if cancel.is_cancelled() => ExitCode::Interrupted,
                 CleanupStatus::Left => ExitCode::Environment,

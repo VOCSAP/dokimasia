@@ -69,7 +69,6 @@ pub fn record(home: &Path, project_id: &str) -> Option<Record> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Result of `mirror drop`.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct DropResult {
     /// The mirror recorded when the command started.
@@ -97,6 +96,7 @@ pub fn drop_recorded(
     project_id: &str,
     source_root: &Path,
     provider: Option<&ScratchProvider>,
+    cancel: &Cancel,
 ) -> Result<Dropped, Failure> {
     let path = record_path(home, project_id);
     let bytes = match fs::read(&path) {
@@ -133,7 +133,7 @@ pub fn drop_recorded(
                 };
                 contract::write_json_atomic(&path, &dirty).map_err(|e| environment(&path, e))?;
             }
-            temp::remove(provider, &top, PROVIDER_TIMEOUT)
+            temp::remove(provider, &top, PROVIDER_TIMEOUT, cancel)
         }
     };
     let record_erased = cleanup.status != CleanupStatus::Left;
@@ -502,7 +502,7 @@ fn reuse_dirs(request: &Request) -> Vec<String> {
 }
 
 fn discard(request: &Request, top: &Path, report: &mut Report) {
-    let cleanup = temp::remove(request.provider, top, PROVIDER_TIMEOUT);
+    let cleanup = temp::remove(request.provider, top, PROVIDER_TIMEOUT, &Cancel::new());
     if cleanup.status != CleanupStatus::Removed {
         report.warnings.push(format!(
             "previous mirror left at {}: {}",

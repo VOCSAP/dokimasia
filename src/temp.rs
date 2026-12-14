@@ -172,7 +172,7 @@ impl WorkDir {
 
     fn release(&self) -> Cleanup {
         match &self.origin {
-            Origin::Provider(provider) => provider_remove(provider, &self.path),
+            Origin::Provider(provider) => provider_remove(provider, &self.path, &Cancel::new()),
             Origin::Fallback => left_without_provider(&self.path),
             Origin::Caller => self.kept(),
         }
@@ -273,9 +273,14 @@ pub fn create_persistent(
 }
 
 /// Removes a folder through the provider; without one it is left where it is.
-pub fn remove(provider: Option<&ScratchProvider>, path: &Path, timeout: Duration) -> Cleanup {
+pub fn remove(
+    provider: Option<&ScratchProvider>,
+    path: &Path,
+    timeout: Duration,
+    cancel: &Cancel,
+) -> Cleanup {
     match provider {
-        Some(commands) => provider_remove(&provider_of(commands, timeout), path),
+        Some(commands) => provider_remove(&provider_of(commands, timeout), path, cancel),
         None => left_without_provider(path),
     }
 }
@@ -397,7 +402,12 @@ fn first_line(bytes: &[u8]) -> String {
 const PROVIDER_OUTPUT_LIMIT: usize = 64 * 1024;
 
 /// Runs a provider command; `Err` carries why it did not exit 0.
-fn invoke(provider: &Provider, argv: &[OsString], extra: Option<&Path>) -> Result<Run, String> {
+fn invoke(
+    provider: &Provider,
+    argv: &[OsString],
+    extra: Option<&Path>,
+    cancel: &Cancel,
+) -> Result<Run, String> {
     let mut argv = argv.to_vec();
     argv.extend(extra.map(|path| path.as_os_str().to_os_string()));
     let spec = Spec {
@@ -409,7 +419,7 @@ fn invoke(provider: &Provider, argv: &[OsString], extra: Option<&Path>) -> Resul
             limit: PROVIDER_OUTPUT_LIMIT,
         },
     };
-    let run = runner::run(&spec, &Cancel::new());
+    let run = runner::run(&spec, cancel);
     match &run.outcome {
         RunOutcome::Exited { code: 0 } => Ok(run),
         RunOutcome::Exited { code } => Err(format!("exit {code}: {}", first_line(&run.stderr))),
@@ -426,7 +436,7 @@ fn provider_create(provider: &Provider) -> Result<PathBuf, Failure> {
             format!("scratch provider create: {reason}"),
         )
     };
-    let run = invoke(provider, &provider.commands.create, None).map_err(refused)?;
+    let run = invoke(provider, &provider.commands.create, None, &Cancel::new()).map_err(refused)?;
     let path = PathBuf::from(first_line(&run.stdout));
     if !path.is_dir() {
         return Err(refused(format!(
@@ -437,14 +447,14 @@ fn provider_create(provider: &Provider) -> Result<PathBuf, Failure> {
     Ok(path)
 }
 
-fn provider_remove(provider: &Provider, path: &Path) -> Cleanup {
+fn provider_remove(provider: &Provider, path: &Path, cancel: &Cancel) -> Cleanup {
     let left = |reason: String| Cleanup {
         work_dir: Some(display(path)),
         status: CleanupStatus::Left,
         reason: Some(reason),
         operator_command: Some(operator_command(&provider.commands.remove, path)),
     };
-    match invoke(provider, &provider.commands.remove, Some(path)) {
+    match invoke(provider, &provider.commands.remove, Some(path), cancel) {
         Err(reason) => left(format!("scratch provider remove: {reason}")),
         Ok(_) if path.exists() => {
             left("scratch provider remove: the directory is still there".to_string())
