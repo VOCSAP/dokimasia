@@ -388,6 +388,22 @@ fn main() {
             fs::create_dir(files.log(dokimasia::state::LogKind::Step, &rest[1])).expect("occupy");
             std::process::exit(1);
         }
+        // Makes the run state unwritable (`readonly`) or unreadable (`folder`).
+        "spoil-state" => {
+            let state = fs::read_dir(&rest[0])
+                .expect("runs dir")
+                .map(|e| e.expect("entry").path())
+                .find(|path| path.to_string_lossy().ends_with(".state.json"))
+                .expect("a run state");
+            if rest[1] == "folder" {
+                fs::remove_file(&state).expect("remove");
+                fs::create_dir(&state).expect("folder");
+            } else {
+                let mut permissions = fs::metadata(&state).expect("state").permissions();
+                permissions.set_readonly(true);
+                fs::set_permissions(&state, permissions).expect("readonly");
+            }
+        }
         "tree" => {
             let pidfile = PathBuf::from(&rest[0]);
             record(&pidfile);

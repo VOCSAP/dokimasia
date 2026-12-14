@@ -182,7 +182,7 @@ pub struct Started {
     pub unix_s: u64,
 }
 
-/// The `result` of a `gate status` envelope while the run is alive.
+/// Where a run still alive stands.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct GateRunning {
     pub steps: Vec<Step>,
@@ -197,12 +197,13 @@ pub struct CurrentStep {
     pub elapsed_s: u64,
 }
 
-/// What `result` holds in a `gate` envelope, for its schema.
-#[derive(JsonSchema)]
-#[schemars(untagged)]
-pub enum GateDocument {
-    Finished(Box<GateResult>),
-    Running(GateRunning),
+/// The `gate` envelope. `progress` is there for a run still alive, whose `result` is null.
+#[derive(Serialize, JsonSchema)]
+pub struct GateEnvelope<R> {
+    #[serde(flatten)]
+    pub envelope: Envelope<R>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<GateRunning>,
 }
 
 impl Progress {
@@ -552,6 +553,7 @@ pub fn run(
                 deadline_unix_s: Cell::new(None),
                 log_room: Cell::new(attribution::LOG_TOTAL_LIMIT),
             };
+            let mut logs_only_in_work = false;
             let outcome = refuse_metacharacters(work.path()).and_then(|()| {
                 execute(
                     &context,
@@ -559,16 +561,16 @@ pub fn run(
                     &planned,
                     &mut result,
                     &mut warnings,
+                    &mut logs_only_in_work,
                 )
             });
-            let logs_only_in_work = matches!(outcome, Ok((_, true)));
             let cleanup = if request.keep || logs_only_in_work {
                 work.keep()
             } else {
                 work.finish()
             };
             match outcome {
-                Ok((code, _)) => (code, None, cleanup),
+                Ok(code) => (code, None, cleanup),
                 Err(failure) => (failure.code, Some(failure.reason), cleanup),
             }
         }
@@ -675,11 +677,9 @@ impl Context<'_> {
         self.git(&argv)
     }
 
-    /// Best effort: a progress that cannot be written changes neither the run nor its verdict.
-    fn record_progress(&self, steps: &[Step], current: Option<&str>) {
-        let Ok(mut recorded) = state::read_state(self.files) else {
-            return;
-        };
+    fn record_progress(&self, steps: &[Step], current: Option<&str>) -> Result<(), Failure> {
+        let failed = |e: std::io::Error| environment(format!("cannot write run state: {e}"));
+        let mut recorded = state::read_state(self.files).map_err(failed)?;
         recorded.progress = Some(Progress {
             steps: steps.to_vec(),
             current: current.map(|name| Started {
@@ -689,22 +689,23 @@ impl Context<'_> {
             timeout_s: self.budget.map(|b| b.as_secs()),
             deadline_unix_s: self.deadline_unix_s.get(),
         });
-        let _ = state::write_state(self.files, &recorded);
+        state::write_state(self.files, &recorded).map_err(failed)
     }
 }
 
-/// Everything between the work directory and the verdict. `Ok` is a run that reached its
-/// steps, with whether a log exists only in the work directory; `Err` stopped before them
-/// (integrity, environment, interruption).
+/// Everything between the work directory and the verdict. `Ok` is a run whose steps decide it;
+/// `Err` is one that could not go on (integrity, environment, interruption).
+/// `logs_only_in_work` is set, in both cases, when a log exists only in the work directory.
 fn execute(
     ctx: &Context,
     manifest: Option<&LotManifest>,
     planned: &[Planned],
     result: &mut GateResult,
     warnings: &mut Vec<String>,
-) -> Result<(ExitCode, bool), Failure> {
+    logs_only_in_work: &mut bool,
+) -> Result<ExitCode, Failure> {
     let started = Instant::now();
-    ctx.record_progress(&result.steps, Some("clone+overlay"));
+    ctx.record_progress(&result.steps, Some("clone+overlay"))?;
     let prepared = prepare(ctx, manifest, result);
     result.steps.push(Step {
         name: "clone+overlay".to_string(),
@@ -721,15 +722,19 @@ fn execute(
         note: prepared.as_ref().err().map(|f| f.reason.clone()),
     });
     prepared?;
-    ctx.record_progress(&result.steps, Some("toolchain"));
+    ctx.record_progress(&result.steps, Some("toolchain"))?;
     check_toolchain(ctx, result)?;
-    let ran = run_steps(ctx, planned, result, warnings);
+    let mut ran = run_steps(ctx, planned, result, warnings);
+    *logs_only_in_work = ran.logs_only_in_work;
+    if let Some(failure) = ran.unrecorded.take() {
+        return Err(failure);
+    }
     if ran.complete {
         harvest(ctx, warnings);
     }
-    let (code, logs_only_in_work) = (ran.code, ran.logs_only_in_work);
-    attribution::attribute(ctx, manifest, ran, result);
-    Ok((code, logs_only_in_work))
+    let code = ran.code;
+    attribution::attribute(ctx, manifest, ran, result)?;
+    Ok(code)
 }
 
 /// Clone, overlay of the lot with every copy checked, `git add`/`git rm` in the clone, carry.
@@ -912,6 +917,8 @@ struct StepsRun {
     red_on_lot: Vec<(usize, Spec)>,
     /// End of the `timeout_min` budget, which the reruns share.
     deadline: Option<Instant>,
+    /// The progress could not be recorded: no step started after it.
+    unrecorded: Option<Failure>,
 }
 
 fn run_steps(
@@ -929,6 +936,7 @@ fn run_steps(
     let mut logs_only_in_work = false;
     let mut replays = Vec::new();
     let mut red_on_lot = Vec::new();
+    let mut unrecorded = None;
     for p in planned {
         let argv: Vec<String> = p.argv.iter().map(|a| substitute(a, &work)).collect();
         let cwd = ctx.clone_project().join(&p.cwd);
@@ -989,7 +997,13 @@ fn run_steps(
         let existed = document
             .as_ref()
             .is_some_and(|d| fs::symlink_metadata(d).is_ok());
-        ctx.record_progress(&result.steps, Some(&p.name));
+        if let Err(failure) = ctx.record_progress(&result.steps, Some(&p.name)) {
+            step.note = Some(failure.reason.clone());
+            unrecorded = Some(failure);
+            stopped = Some("progress not recorded");
+            result.steps.push(step);
+            continue;
+        }
         let run = runner::run(&spec, ctx.cancel);
         step.duration_s = run.duration.as_secs_f64();
         match run.outcome {
@@ -1059,7 +1073,7 @@ fn run_steps(
         }
         result.steps.push(step);
     }
-    ctx.record_progress(&result.steps, None);
+    let unrecorded = unrecorded.or(ctx.record_progress(&result.steps, None).err());
     let failed = result
         .steps
         .iter()
@@ -1082,6 +1096,7 @@ fn run_steps(
         replays,
         red_on_lot,
         deadline,
+        unrecorded,
     }
 }
 
@@ -1314,7 +1329,7 @@ pub fn status(run_id: &str, json: Option<&Path>) -> Result<ExitCode, Failure> {
         }
         if let Some(path) = json {
             let now = SystemTime::now();
-            let pending = Envelope {
+            let envelope = Envelope {
                 schema: contract::schema_id(KIND),
                 tool_version: TOOL_VERSION.to_string(),
                 run_id: run_id.to_string(),
@@ -1328,7 +1343,7 @@ pub fn status(run_id: &str, json: Option<&Path>) -> Result<ExitCode, Failure> {
                 exit_code: ExitCode::Busy,
                 verdict: cli::verdict(ExitCode::Busy),
                 reason: Some(format!("running (pid {})", st.pid)),
-                result: running,
+                result: (),
                 cleanup: st.cleanup.clone().unwrap_or(Cleanup {
                     work_dir: st.work_dir.clone(),
                     status: CleanupStatus::None,
@@ -1336,6 +1351,10 @@ pub fn status(run_id: &str, json: Option<&Path>) -> Result<ExitCode, Failure> {
                     operator_command: None,
                 }),
                 warnings: Vec::new(),
+            };
+            let pending = GateEnvelope {
+                envelope,
+                progress: running,
             };
             contract::write_json_atomic(path, &pending)
                 .map_err(|e| environment(format!("{}: {e}", path.display())))?;
@@ -1474,6 +1493,9 @@ mod tests {
         };
         let source = Source::open(&root).unwrap();
         let files = RunFiles::new(&runs, "20261210T000000-gate-0000");
+        let recorded =
+            RunState::for_current_process(files.run_id(), KIND, project.clone(), SystemTime::now());
+        state::write_state(&files, &recorded).unwrap();
         let env = EnvPolicy {
             inherit: true,
             ..Default::default()
@@ -1616,6 +1638,9 @@ mod tests {
         };
         let source = Source::open(&root).unwrap();
         let files = RunFiles::new(&runs, "20261210T000000-gate-0000");
+        let recorded =
+            RunState::for_current_process(files.run_id(), KIND, project.clone(), SystemTime::now());
+        state::write_state(&files, &recorded).unwrap();
         let env = EnvPolicy {
             inherit: true,
             ..Default::default()
@@ -1675,7 +1700,7 @@ mod tests {
         let started = Instant::now();
         let ran = run_steps(&ctx, &[step, checked], &mut result, &mut Vec::new());
         let code = ran.code;
-        attribution::attribute(&ctx, None, ran, &mut result);
+        attribution::attribute(&ctx, None, ran, &mut result).unwrap();
         assert!(
             started.elapsed() < Duration::from_secs(30),
             "a rerun outlived the budget"

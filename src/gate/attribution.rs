@@ -12,7 +12,7 @@ use super::{
     BaselineMode, Context, FailureClass, GateResult, Isolated, Observation, OnBase, Step,
     StepStatus, StepsRun, TestFailure, substitute,
 };
-use crate::contract::ExitCode;
+use crate::contract::{ExitCode, Failure};
 use crate::lot::{self, LotManifest};
 use crate::replay::{self, Seen, Verdict};
 use crate::runner::{self, Outcome, Output, Spec};
@@ -30,6 +30,8 @@ const AGENT_MARKERS: [&str; 4] = ["AGENT", "REPL_ID", "CLAUDECODE", "FORCE_COLOR
 
 /// What one replay step leaves to attribute once every step has run.
 pub(super) struct Replayed {
+    /// Index of the step in `result.steps`: names may repeat across sections.
+    at: usize,
     step: String,
     docker: bool,
     /// The producer ended red by itself and collected everything it ran.
@@ -91,6 +93,7 @@ pub(super) fn read_step(
     }
 
     Some(Replayed {
+        at: result.steps.len(),
         step: step.name.clone(),
         docker: step.argv.iter().any(|a| a == "--docker"),
         attributable: code == 1 && document.verdict == Verdict::Fail && document.complete,
@@ -172,7 +175,7 @@ pub(super) fn attribute(
     manifest: Option<&LotManifest>,
     ran: StepsRun,
     result: &mut GateResult,
-) {
+) -> Result<(), Failure> {
     let StepsRun {
         code,
         replays,
@@ -193,7 +196,7 @@ pub(super) fn attribute(
         .as_ref()
         .map_or(&[][..], |g| &g.rerun_argv);
     let mut alone: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    let read_a_document = !replays.is_empty();
+    let documented: BTreeSet<usize> = replays.iter().map(|r| r.at).collect();
 
     for replayed in replays {
         if replayed.failures.is_empty() {
@@ -250,7 +253,7 @@ pub(super) fn attribute(
     }
 
     if !alone.is_empty() || !red_on_lot.is_empty() {
-        ctx.record_progress(&result.steps, Some("reruns"));
+        ctx.record_progress(&result.steps, Some("reruns"))?;
     }
 
     let mut reproduced: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -325,12 +328,20 @@ pub(super) fn attribute(
         }
     }
 
-    // Nothing was red enough to be compared.
     if result.failures.is_empty() && reasons.is_empty() && !compared {
-        if read_a_document {
-            result.baseline.reasons = vec!["no failure to compare".to_string()];
+        if !documented.is_empty() {
+            let unreported = result.steps.iter().enumerate().any(|(at, step)| {
+                matches!(step.status, StepStatus::Fail | StepStatus::Timeout)
+                    && !documented.contains(&at)
+            });
+            let reason = if unreported {
+                "no reported test failure to compare; another step verdict comes from its exit code"
+            } else {
+                "no failure to compare"
+            };
+            result.baseline.reasons = vec![reason.to_string()];
         }
-        return;
+        return Ok(());
     }
     if !compared && reasons.is_empty() {
         reasons.insert("no failure could be compared with the base".to_string());
@@ -349,6 +360,7 @@ pub(super) fn attribute(
     result.baseline.not_checked = not_run.count() as u32;
     result.baseline.comparison_valid = compared;
     result.baseline.reasons = reasons.into_iter().collect();
+    Ok(())
 }
 
 fn in_clone(ctx: &Context, file: &str) -> bool {

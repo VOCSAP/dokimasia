@@ -415,7 +415,6 @@ impl Holder {
         Holder::over(bench, &["gate", "--no-lot"], release)
     }
 
-    /// Starts the gate the source config describes, which holds until `release` exists.
     fn over(bench: &Bench, args: &[&str], release: PathBuf) -> Holder {
         #[allow(
             clippy::zombie_processes,
@@ -527,7 +526,6 @@ fn status_of_a_live_run_is_pending_under_its_own_run_id() {
     assert_eq!(holder.release(), 0);
 }
 
-/// `gate status` of a live run, polled until its running step is `name`.
 fn status_while(bench: &Bench, run_id: &str, name: &str) -> Ran {
     let wanted = format!("RUN {name} ");
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -568,7 +566,7 @@ fn status_of_a_live_run_shows_finished_steps_the_running_one_and_the_budget() {
     let holder = Holder::over(&bench, &["gate", "--no-lot"], release);
 
     let probing = status_while(&bench, &holder.run_id, "toolchain");
-    assert_eq!(probing.envelope["result"]["budget_left_s"], 600);
+    assert_eq!(probing.envelope["progress"]["budget_left_s"], 600);
     assert!(
         has_line(&probing, "PASS clone+overlay "),
         "{:?}",
@@ -590,20 +588,21 @@ fn status_of_a_live_run_shows_finished_steps_the_running_one_and_the_budget() {
         "{:?}",
         status.stdout
     );
-    assert_eq!(
-        statuses(&status),
-        [
-            ("clone+overlay".to_string(), "pass".to_string()),
-            ("quick".to_string(), "pass".to_string())
-        ]
-    );
-    let result = &status.envelope["result"];
-    assert!(result["steps"][1]["duration_s"].is_f64(), "{result}");
-    assert_eq!(result["current"]["name"], "slow");
-    let elapsed = result["current"]["elapsed_s"].as_u64().unwrap();
-    assert!((2..60).contains(&elapsed), "{result}");
-    let left = result["budget_left_s"].as_u64().unwrap();
-    assert!((500..600).contains(&left), "{result}");
+    assert_eq!(status.envelope["result"], Value::Null);
+    let progress = &status.envelope["progress"];
+    let finished: Vec<(&str, &str)> = progress["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["name"].as_str().unwrap(), s["status"].as_str().unwrap()))
+        .collect();
+    assert_eq!(finished, [("clone+overlay", "pass"), ("quick", "pass")]);
+    assert!(progress["steps"][1]["duration_s"].is_f64(), "{progress}");
+    assert_eq!(progress["current"]["name"], "slow");
+    let elapsed = progress["current"]["elapsed_s"].as_u64().unwrap();
+    assert!((2..60).contains(&elapsed), "{progress}");
+    let left = progress["budget_left_s"].as_u64().unwrap();
+    assert!((500..600).contains(&left), "{progress}");
     assert_eq!(holder.release(), 0);
 }
 
@@ -636,10 +635,35 @@ fn a_long_status_keeps_the_running_step_and_the_verdict_path() {
     );
     assert!(has_line(&status, "... "), "{:?}", status.stdout);
     assert!(!has_line(&status, "budget "), "{:?}", status.stdout);
-    let result = &status.envelope["result"];
-    assert_eq!(result["budget_left_s"], Value::Null);
-    assert_eq!(result["steps"].as_array().unwrap().len(), 25);
+    let progress = &status.envelope["progress"];
+    assert_eq!(progress["budget_left_s"], Value::Null);
+    assert_eq!(progress["steps"].as_array().unwrap().len(), 25);
     assert_eq!(holder.release(), 0);
+}
+
+#[test]
+fn a_progress_that_cannot_be_recorded_stops_the_gate_before_the_next_step() {
+    for (how, followed) in [("readonly", true), ("folder", true), ("readonly", false)] {
+        let bench = Bench::new(&format!("state-{how}-{followed}"), "");
+        let marker = bench.home.join("next-ran");
+        let runs = bench.home.join("runs");
+        let mut steps = vec![step("spoil", &["spoil-state", runs.to_str().unwrap(), how])];
+        if followed {
+            steps.push(step("next", &["write", marker.to_str().unwrap(), "ran"]));
+        }
+        bench.configure(&format!("[gate]\nsteps = [{}]\n", steps.join(", ")));
+
+        let ran = bench.run(&["gate", "--no-lot"]);
+
+        assert_eq!(ran.code, 3, "{how}: {}", ran.envelope);
+        assert_eq!(ran.envelope["verdict"], "error", "{how}");
+        let reason = ran.envelope["reason"].as_str().unwrap();
+        assert!(reason.contains("run state"), "{how}: {reason}");
+        assert!(!marker.exists(), "{how}: the next step ran");
+        if followed {
+            assert_eq!(statuses(&ran)[2], ("next".into(), "skipped".into()));
+        }
+    }
 }
 
 #[test]
@@ -701,6 +725,7 @@ fn status_of_a_live_run_without_recorded_progress_keeps_the_short_form() {
     );
     assert!(status.stdout[1].starts_with("verdict  "));
     assert_eq!(status.envelope["result"], Value::Null);
+    assert_eq!(status.envelope.get("progress"), None);
 }
 
 #[cfg(windows)]
@@ -1555,6 +1580,29 @@ fn a_run_without_failures_blames_exit_codes_only_when_no_step_published_a_docume
     assert_eq!(
         baseline(&unread)["reasons"],
         json!(["step verdicts come from exit codes: no failure to compare"])
+    );
+}
+
+#[test]
+fn a_red_step_without_a_document_is_not_hidden_by_a_green_one() {
+    let steps = [
+        replay_step("0", "doc.json", &[]),
+        step("plain", &["exit", "1"]),
+    ];
+    let bench = Bench::replay(
+        "mixed-document",
+        &replay_config(&steps),
+        &document("pass", true, &[]),
+        &[],
+    );
+    let ran = bench.run(&["gate", "--no-lot"]);
+    assert_eq!(ran.code, 1, "{}", ran.envelope);
+    assert_eq!(baseline(&ran)["comparison_valid"], false);
+    assert_eq!(
+        baseline(&ran)["reasons"],
+        json!([
+            "no reported test failure to compare; another step verdict comes from its exit code"
+        ])
     );
 }
 
