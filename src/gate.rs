@@ -21,6 +21,7 @@ use crate::state::{self, LogKind, RunFiles, RunState};
 use crate::temp::{self, WorkDir};
 use crate::{admission, cli, doctor, user_config};
 
+pub use crate::admission::{AdmissionReport, RefusalCode};
 pub use crate::clone::{LotRequest, LotSource, ToolchainCheck};
 
 mod attribution;
@@ -204,6 +205,9 @@ pub struct GateEnvelope<R> {
     pub envelope: Envelope<R>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress: Option<GateRunning>,
+    /// There for a run that admission refused, and for one still alive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission: Option<AdmissionReport>,
 }
 
 impl Progress {
@@ -617,6 +621,7 @@ pub fn run(
         code
     };
 
+    let report = reason.as_deref().and_then(admission::refusal_report);
     let envelope = Envelope {
         schema: contract::schema_id(KIND),
         tool_version: TOOL_VERSION.to_string(),
@@ -632,9 +637,14 @@ pub fn run(
         cleanup,
         warnings,
     };
+    let envelope = GateEnvelope {
+        envelope,
+        progress: None,
+        admission: report,
+    };
     state::write_verdict(&files, &envelope)
         .map_err(|e| environment(format!("cannot write the verdict: {e}")))?;
-    let lines = capped_after_marker(marker, summary(&envelope, &files));
+    let lines = capped_after_marker(marker, summary(&envelope.envelope, &files));
     let mut text = lines.join("\n");
     text.push('\n');
     let summary_written = contract::write_atomic(&files.summary(), text.as_bytes());
@@ -1396,6 +1406,7 @@ pub fn status(run_id: &str, json: Option<&Path>) -> Result<ExitCode, Failure> {
             let pending = GateEnvelope {
                 envelope,
                 progress: running,
+                admission: admission::running_report(&home, run_id),
             };
             contract::write_json_atomic(path, &pending)
                 .map_err(|e| environment(format!("{}: {e}", path.display())))?;

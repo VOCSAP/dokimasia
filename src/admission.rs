@@ -9,6 +9,7 @@ use std::path::{self, Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -35,8 +36,81 @@ const COUNTED: bool = cfg!(windows);
 
 const RESERVE_ATTEMPTS: usize = 64;
 
-/// How a refusal for a `--json` destination in use starts: nothing may then be written there.
-const OUTPUT_BUSY: &str = "gate busy [output]";
+/// Why a gate was not admitted. Its refusal starts with `gate busy [<code>]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum RefusalCode {
+    /// A gate of the same repository runs.
+    Repository,
+    /// Every place of the state directory is taken.
+    Capacity,
+    /// A running gate works in the folder this one would work in.
+    Work,
+    /// A running gate holds the `--json` destination.
+    Output,
+    /// A build that runs one gate at a time holds the state directory.
+    OlderBuild,
+}
+
+impl RefusalCode {
+    const ALL: [RefusalCode; 5] = [
+        RefusalCode::Repository,
+        RefusalCode::Capacity,
+        RefusalCode::Work,
+        RefusalCode::Output,
+        RefusalCode::OlderBuild,
+    ];
+
+    fn prefix(self) -> String {
+        let tag = match self {
+            RefusalCode::Repository => "repository",
+            RefusalCode::Capacity => "capacity",
+            RefusalCode::Work => "work",
+            RefusalCode::Output => "output",
+            RefusalCode::OlderBuild => "older-build",
+        };
+        format!("gate busy [{tag}]")
+    }
+
+    /// The code `reason` starts with, if it is an admission refusal.
+    fn of(reason: &str) -> Option<RefusalCode> {
+        RefusalCode::ALL
+            .into_iter()
+            .find(|code| reason.starts_with(&code.prefix()))
+    }
+
+    fn refusal(self, why: &str) -> Failure {
+        Failure::new(ExitCode::Busy, format!("{}: {why}", self.prefix()))
+    }
+}
+
+/// What admission has to say about a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdmissionReport {
+    /// Why the gate was refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<RefusalCode>,
+    /// The git directory that the worktrees of the gated repository share.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repository: Option<PathBuf>,
+}
+
+/// The report of a run that ended on `reason`, if admission refused it.
+pub fn refusal_report(reason: &str) -> Option<AdmissionReport> {
+    RefusalCode::of(reason).map(|code| AdmissionReport {
+        reason_code: Some(code),
+        repository: None,
+    })
+}
+
+/// The report of the running gate `run_id`, once its place is recorded.
+pub fn running_report(home: &Path, run_id: &str) -> Option<AdmissionReport> {
+    let holder = read_place(&entry(&gates(home), run_id)).ok().flatten()?;
+    Some(AdmissionReport {
+        reason_code: None,
+        repository: Some(holder.common_dir),
+    })
+}
 
 /// A place as `admission/gates/<run_id>.json` records it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,7 +120,10 @@ struct Holder {
     pid: u32,
     /// Pins the PID against reuse.
     process_created: Option<u64>,
+    /// The identity of the shared git directory.
     repository: String,
+    /// Its canonical path, for whoever reads the refusal or the status.
+    common_dir: PathBuf,
     /// The work directory, once known.
     work: Option<PathBuf>,
     /// The `--json` destination.
@@ -116,8 +193,8 @@ impl Admission {
         let mut others = places(&gates(&self.home), COUNTED)?;
         others.retain(|other| other.run_id != self.holder.run_id);
         let path = temp::resolved(path);
-        if let Some(why) = conflict(&others, Some(&path), None, None) {
-            return Err(Failure::new(ExitCode::Busy, format!("gate busy {why}")));
+        if let Some((code, why)) = conflict(&others, Some(&path), None, None) {
+            return Err(code.refusal(&why));
         }
         self.holder.work = Some(path);
         self.record()
@@ -152,7 +229,7 @@ impl Drop for Admission {
 
 struct Candidate<'a> {
     home: &'a Path,
-    common_dir: &'a Path,
+    common_dir: PathBuf,
     repository: String,
     work: Option<PathBuf>,
     work_root: Option<PathBuf>,
@@ -162,7 +239,7 @@ struct Candidate<'a> {
 
 enum Turn {
     Admitted(Box<Admission>),
-    Refused(String),
+    Refused(RefusalCode, String),
 }
 
 /// Takes a place for a gate of the repository whose shared git directory is `common_dir`,
@@ -180,7 +257,7 @@ pub fn admit(
     let deadline = lock::deadline(wait)?;
     let candidate = Candidate {
         home,
-        common_dir,
+        common_dir: temp::resolved(common_dir),
         repository: repository_key(common_dir)?,
         work: claims.work.map(temp::resolved),
         work_root: claims.work_root.map(temp::resolved),
@@ -196,10 +273,10 @@ pub fn admit(
         }
         match candidate.turn(cancel, next_run_id)? {
             Turn::Admitted(admission) => return Ok(admission),
-            Turn::Refused(why) if Instant::now() >= deadline => {
-                return Err(Failure::new(ExitCode::Busy, format!("gate busy {why}")));
+            Turn::Refused(code, why) if Instant::now() >= deadline => {
+                return Err(code.refusal(&why));
             }
-            Turn::Refused(_) => thread::sleep(POLL),
+            Turn::Refused(..) => thread::sleep(POLL),
         }
     }
 }
@@ -215,15 +292,12 @@ pub fn claimed(home: &Path, path: &Path) -> Option<String> {
 
 /// The refusal of a command that would write `output` while a gate holds it.
 pub fn output_busy(output: &Path, holder: &str) -> Failure {
-    Failure::new(
-        ExitCode::Busy,
-        format!("{OUTPUT_BUSY}: {} is in use by {holder}", output.display()),
-    )
+    RefusalCode::Output.refusal(&format!("{} is in use by {holder}", output.display()))
 }
 
 /// Whether `failure` must leave `json` untouched, its destination being in use.
 pub fn keeps_off(failure: &Failure, home: Option<&Path>, json: &Path) -> bool {
-    failure.reason.starts_with(OUTPUT_BUSY)
+    RefusalCode::of(&failure.reason) == Some(RefusalCode::Output)
         || home.is_some_and(|home| claimed(home, json).is_some())
 }
 
@@ -236,16 +310,18 @@ impl Candidate<'_> {
     ) -> Result<Turn, Failure> {
         let admission = self.home.join("admission");
         let gates = gates(self.home);
-        let repository = exclusive::RepositoryLock::try_take(self.common_dir, &self.repository)
-            .map_err(|e| environment(self.common_dir, e))?;
+        let repository = exclusive::RepositoryLock::try_take(&self.common_dir, &self.repository)
+            .map_err(|e| environment(&self.common_dir, e))?;
         let Some(repository) = repository else {
             let holder = running(&gates)
                 .into_iter()
                 .find(|holder| holder.repository == self.repository);
-            return Ok(Turn::Refused(match holder {
-                Some(holder) => format!("[repository]: {holder} of this repository is running"),
-                None => "[repository]: another gate of this repository is running".to_string(),
-            }));
+            let common_dir = self.common_dir.display();
+            let why = match holder {
+                Some(holder) => format!("{holder} of this repository ({common_dir}) is running"),
+                None => format!("another gate of this repository ({common_dir}) is running"),
+            };
+            return Ok(Turn::Refused(RefusalCode::Repository, why));
         };
         let barrier = if COUNTED {
             lock::try_shared(self.home, GATE)?
@@ -254,10 +330,22 @@ impl Candidate<'_> {
         };
         let Some(barrier) = barrier else {
             let owner = lock::owner(self.home, GATE).unwrap_or_else(|| "another gate".to_string());
-            return Ok(Turn::Refused(format!(
-                "[capacity]: {owner} holds {}",
-                self.home.join("gate.lock").display()
-            )));
+            let path = self.home.join("gate.lock");
+            // Where places are counted, gates of this build only share that lock.
+            return Ok(if COUNTED {
+                Turn::Refused(
+                    RefusalCode::OlderBuild,
+                    format!(
+                        "{owner} of a build that runs one gate at a time holds {}",
+                        path.display()
+                    ),
+                )
+            } else {
+                Turn::Refused(
+                    RefusalCode::Capacity,
+                    format!("{owner} holds {}", path.display()),
+                )
+            });
         };
         let transaction = free(lock::acquire(
             &admission,
@@ -268,27 +356,31 @@ impl Candidate<'_> {
         ))?;
         let Some(transaction) = transaction else {
             return Ok(Turn::Refused(
-                "[capacity]: another gate is being admitted".to_string(),
+                RefusalCode::Capacity,
+                "another gate is being admitted".to_string(),
             ));
         };
         fs::create_dir_all(&gates).map_err(|e| environment(&gates, e))?;
         let live = places(&gates, COUNTED)?;
-        if let Some(why) = conflict(
+        if let Some((code, why)) = conflict(
             &live,
             self.work.as_deref(),
             self.work_root.as_deref(),
             self.output.as_deref(),
         ) {
-            return Ok(Turn::Refused(why));
+            return Ok(Turn::Refused(code, why));
         }
         if live.len() >= self.places.get() as usize {
             let holders: Vec<String> = live.iter().map(Holder::to_string).collect();
-            return Ok(Turn::Refused(format!(
-                "[capacity]: {}/{} places taken by {}",
-                live.len(),
-                self.places,
-                holders.join(", ")
-            )));
+            return Ok(Turn::Refused(
+                RefusalCode::Capacity,
+                format!(
+                    "{}/{} places taken by {}",
+                    live.len(),
+                    self.places,
+                    holders.join(", ")
+                ),
+            ));
         }
         let run_id = reserve(self.home, next_run_id)?;
         let pid = std::process::id();
@@ -300,6 +392,7 @@ impl Candidate<'_> {
                 pid,
                 process_created: state::process_created(pid),
                 repository: self.repository.clone(),
+                common_dir: self.common_dir.clone(),
                 work: self.work.clone(),
                 output: self.output.clone(),
             },
@@ -338,25 +431,22 @@ fn conflict(
     work: Option<&Path>,
     work_root: Option<&Path>,
     output: Option<&Path>,
-) -> Option<String> {
+) -> Option<(RefusalCode, String)> {
     live.iter().find_map(|holder| {
         let touched = |path: &Path| holder.claims().any(|claim| overlaps(claim, path));
         if let Some(output) = output.filter(|path| touched(path)) {
-            return Some(format!(
-                "[output]: {} is in use by {holder}",
-                output.display()
-            ));
+            let why = format!("{} is in use by {holder}", output.display());
+            return Some((RefusalCode::Output, why));
         }
         if let Some(work) = work.filter(|path| touched(path)) {
-            return Some(format!("[work]: {} is in use by {holder}", work.display()));
+            let why = format!("{} is in use by {holder}", work.display());
+            return Some((RefusalCode::Work, why));
         }
         let root = work_root?;
         let held = holder.work.as_deref()?;
         folded(root).starts_with(folded(held)).then(|| {
-            format!(
-                "[work]: {} lies in the work directory of {holder}",
-                root.display()
-            )
+            let why = format!("{} lies in the work directory of {holder}", root.display());
+            (RefusalCode::Work, why)
         })
     })
 }
@@ -678,6 +768,7 @@ mod tests {
                 pid,
                 process_created,
                 repository: String::new(),
+                common_dir: PathBuf::new(),
                 work: None,
                 output: None,
             };

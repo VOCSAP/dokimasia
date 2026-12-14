@@ -11,7 +11,7 @@ One gate runs per repository, all its worktrees and projects together, whatever 
 max_parallel = 2
 ```
 
-A refused gate exits 5 and says why: `gate busy [repository]` while a gate of the same repository runs, `gate busy [capacity]` when every place is taken, `gate busy [work]` when a running gate works in the `--work` folder or in the folder the scratch provider returned, `gate busy [output]` when it holds the `--json` destination. A refused folder or file is neither written nor removed. `--wait <seconds>` retries for that long; without it, a gate that arrives while another is being admitted is refused. A build without this rule only excludes the other gates of its own state directory.
+A refused gate exits 5 and says why: `gate busy [repository]` while a gate of the same repository runs, `gate busy [capacity]` when every place is taken, `gate busy [work]` when a running gate works in the `--work` folder or in the folder the scratch provider returned, `gate busy [output]` when it holds the `--json` destination, `gate busy [older-build]` when a build that runs one gate at a time holds the state directory. A refused folder or file is neither written nor removed. With `--json`, a refusal carries the code in `admission.reason_code`, and `gate status` of a running gate names its repository in `admission.repository`. `--wait <seconds>` retries for that long; without it, a gate that arrives while another is being admitted is refused. A build without this rule only excludes the other gates of its own state directory.
 
 More than one place needs Windows, where a place is tied to its process. Elsewhere `max_parallel` above 1 is refused and one gate runs per state directory.
 

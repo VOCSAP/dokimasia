@@ -2500,6 +2500,145 @@ mod admission {
     }
 
     #[test]
+    fn a_build_that_runs_alone_is_named_as_the_reason() {
+        let bench = Bench::new("older-holder", &one_step());
+        let flags = scratch("older-holder-flags");
+        let (ready, release) = (flags.join("ready"), flags.join("release"));
+        let mut probe = Command::new(probe_exe().with_file_name("probe_repo_lock.exe"))
+            .arg("lock-hold")
+            .arg(&bench.home)
+            .arg("exclusive")
+            .args([&ready, &release])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !ready.is_file() {
+            assert!(Instant::now() < deadline, "the probe never held the lock");
+            sleep(Duration::from_millis(10));
+        }
+
+        let ran = bench.run(&["gate", "--no-lot"]);
+        fs::write(&release, "").unwrap();
+        assert!(probe.wait().unwrap().success());
+
+        assert_eq!(ran.code, 5, "{}", ran.envelope);
+        let reason = ran.envelope["reason"].as_str().unwrap();
+        assert!(reason.contains("[older-build]"), "{reason}");
+        assert_eq!(ran.envelope["admission"]["reason_code"], "older-build");
+    }
+
+    #[test]
+    fn a_refusal_carries_its_reason_code() {
+        let bench = Bench::new("reason-code", &one_step());
+        let other = neighbour(&bench, "reason-code-other");
+        let holder = holding(&bench, &["gate", "--no-lot"]);
+
+        for (refused, code) in [(&other, "capacity"), (&bench, "repository")] {
+            let ran = refused.run(&["gate", "--no-lot"]);
+            assert_eq!(ran.code, 5, "{}", ran.envelope);
+            assert_eq!(ran.envelope["admission"]["reason_code"], code);
+        }
+        assert_eq!(holder.release(), 0);
+
+        // A failure that is not a refusal has nothing to say about admission.
+        let unknown = bench.run(&["gate", "--manifest", "unknown"]);
+        assert_eq!(unknown.code, 2, "{}", unknown.envelope);
+        assert_eq!(unknown.envelope.get("admission"), None);
+    }
+
+    #[test]
+    fn a_work_folder_refused_after_the_run_started_is_coded_in_its_verdict() {
+        let bench = Bench::new("late-refusal", &one_step());
+        let given = scratch("late-refusal-dir");
+        fs::write(
+            bench.home.join("config.toml"),
+            format!(
+                "[scratch]\ncreate = [{p}, 'echo', '{}']\nremove = [{p}, 'exit', '0']\n[gate]\nmax_parallel = 2\n",
+                given.display(),
+                p = probe()
+            ),
+        )
+        .unwrap();
+        let other = neighbour(&bench, "late-refusal-other");
+        let holder = holding(&bench, &["gate", "--no-lot"]);
+        status_while(&bench, &holder.run_id, "hold");
+
+        let ran = other.run(&["gate", "--no-lot"]);
+        assert_eq!(ran.code, 5, "{}", ran.envelope);
+        assert_eq!(ran.envelope["admission"]["reason_code"], "work");
+        let status = other.run(&["gate", "status", &run_id(&ran)]);
+        assert_eq!(status.code, 5, "{}", status.envelope);
+        assert_eq!(status.envelope["admission"]["reason_code"], "work");
+        assert_eq!(holder.release(), 0);
+    }
+
+    #[test]
+    fn the_shared_git_directory_is_named_by_a_refusal_and_by_the_status() {
+        let bench = Bench::new("named-repository", &one_step());
+        let tree = worktree(&bench, "named-repository-tree");
+        let common = canonical(&bench.repo.join(".git"));
+        let holder = holding(&bench, &["gate", "--no-lot"]);
+        status_while(&bench, &holder.run_id, "hold");
+
+        let reason = refusal(&tree);
+        assert!(reason.contains(&common.display().to_string()), "{reason}");
+        let status = bench.run(&["gate", "status", &holder.run_id]);
+        assert_eq!(status.code, 5, "{}", status.envelope);
+        let repository = status.envelope["admission"]["repository"].as_str().unwrap();
+        assert_eq!(canonical(Path::new(repository)), common);
+        assert_eq!(status.envelope["admission"].get("reason_code"), None);
+        assert_eq!(holder.release(), 0);
+    }
+
+    #[test]
+    #[ignore = "needs DOKIMASIA_OLD_BIN, an older build that takes gate.lock alone"]
+    fn an_older_build_and_this_one_exclude_each_other() {
+        let old = std::env::var_os("DOKIMASIA_OLD_BIN").expect("DOKIMASIA_OLD_BIN");
+        let bench = Bench::new("interop", &one_step());
+        let other = neighbour(&bench, "interop-other");
+        let older = |bench: &Bench| {
+            let mut command = Command::new(&old);
+            command
+                .args(["gate", "--no-lot"])
+                .current_dir(&bench.repo)
+                .env("DOKIMASIA_HOME", &bench.home)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            command
+        };
+
+        let holder = holding(&bench, &["gate", "--no-lot"]);
+        let refused = older(&other).output().unwrap();
+        assert_eq!(
+            refused.status.code(),
+            Some(5),
+            "{}",
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert_eq!(holder.release(), 0);
+
+        let release = bench.repo.with_extension("older-release");
+        bench.configure(&format!(
+            "[gate]\nsteps = [{}]\n",
+            step("hold", &["wait-file", release.to_str().unwrap(), "60"])
+        ));
+        let running = older(&bench).spawn().unwrap();
+        let owner = bench.home.join("gate.lock.json");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !owner.is_file() {
+            assert!(Instant::now() < deadline, "the older build never held");
+            sleep(Duration::from_millis(20));
+        }
+        let reason = refusal(&other);
+        fs::write(&release, "").unwrap();
+        let ended = running.wait_with_output().unwrap();
+        assert!(reason.contains("[older-build]"), "{reason}");
+        assert!(reason.contains("run "), "{reason}");
+        assert_eq!(ended.status.code(), Some(0));
+    }
+
+    #[test]
     fn a_place_of_an_unknown_protocol_stops_the_gate_before_counting() {
         for (name, entry) in [
             (

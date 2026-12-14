@@ -29,7 +29,7 @@ Run one command as a background shell command and wait for its completion notice
 - uncommitted work: `dokimasia gate --manifest <lot>` (after `lot freeze`), or `dokimasia gate --files <file>...`
 - committed work only: `dokimasia gate --no-lot`
 
-The gate runs the configured steps in a disposable clone, never in your checkout. The first line is `dokimasia gate: run <run_id> started, verdict <path>`. The summary has one `PASS`/`FAIL`/`TIMEOUT` line per step and ends with `total <time>  exit <N>  cleanup <state>`, then `verdict  <path>`. Open a log only for a step the summary marks `FAIL` or `TIMEOUT`: its path is in `result.logs` of the verdict JSON. If the output is lost, `dokimasia gate status <run_id>` prints the summary again. On a run still alive it exits 5 and shows the finished steps, the running one with its elapsed time and, under `timeout_min`, the budget left. Exit 5 of `gate` itself means another gate holds the lock: add `--wait <seconds>` rather than starting your own clone.
+The gate runs the configured steps in a disposable clone, never in your checkout. The first line is `dokimasia gate: run <run_id> started, verdict <path>`. The summary has one `PASS`/`FAIL`/`TIMEOUT` line per step and ends with `total <time>  exit <N>  cleanup <state>`, then `verdict  <path>`. Open a log only for a step the summary marks `FAIL` or `TIMEOUT`: its path is in `result.logs` of the verdict JSON. If the output is lost, `dokimasia gate status <run_id>` prints the summary again. On a run still alive it exits 5 and shows the finished steps, the running one with its elapsed time and, under `timeout_min`, the budget left. Exit 5 of `gate` itself means it was not admitted, and the reason starts with `gate busy [<code>]`: `repository` (a gate of this repository runs, in any worktree), `capacity` (every place is taken), `older-build` (a build that runs one gate at a time holds the state directory), `work` (a running gate works in that folder) or `output` (it holds that `--json` file). For the first three add `--wait <seconds>` rather than starting your own clone; for `work` and `output` pass another folder or file, or wait for the named run.
 
 ## 4. Mutants: never edit the checkout
 
@@ -59,7 +59,7 @@ Right after each `git push`, run `dokimasia ci status --wait` as a background sh
 | 2 | usage or invalid config, unknown lot |
 | 3 | environment: toolchain, version pin, gh |
 | 4 | integrity: lot drift, non-conforming restore |
-| 5 | busy: lock held, CI still running, affected on a gate verdict |
+| 5 | busy: gate not admitted or lock held, CI still running, affected on a gate verdict |
 | 6 | nothing to read: no CI run |
 | 130 | interrupted, children killed |
 

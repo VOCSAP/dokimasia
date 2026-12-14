@@ -937,7 +937,18 @@ fn write_failure(
     failure: &Failure,
 ) {
     let envelope = failure_envelope(kind, run_id, project, started, failure);
-    if let Err(e) = contract::write_json_atomic(path, &envelope) {
+    let written = match admission::refusal_report(&failure.reason) {
+        Some(report) => contract::write_json_atomic(
+            path,
+            &gate::GateEnvelope {
+                envelope,
+                progress: None,
+                admission: Some(report),
+            },
+        ),
+        None => contract::write_json_atomic(path, &envelope),
+    };
+    if let Err(e) = written {
         eprintln!("dokimasia: cannot write {}: {e}", path.display());
     }
 }

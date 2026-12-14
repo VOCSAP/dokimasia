@@ -125,6 +125,18 @@ mod tests {
     }
 
     #[test]
+    fn gate_admission_is_optional_and_lists_its_refusals() {
+        let s = schema_for("gate").unwrap();
+        assert!(s["properties"]["admission"].is_object());
+        let required = s["required"].as_array().unwrap();
+        assert!(!required.contains(&json!("admission")), "{required:?}");
+        let codes = s["$defs"]["RefusalCode"].to_string();
+        for code in ["repository", "capacity", "work", "output", "older-build"] {
+            assert!(codes.contains(&format!("\"{code}\"")), "{code}: {codes}");
+        }
+    }
+
+    #[test]
     fn exit_code_schema_lists_the_contract_codes() {
         let s = schema_for("lot-check").unwrap();
         let exit = &s["$defs"]["ExitCode"]["enum"];

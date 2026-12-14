@@ -321,7 +321,7 @@ pub fn read_state(files: &RunFiles) -> io::Result<RunState> {
     serde_json::from_slice(&bytes).map_err(io::Error::other)
 }
 
-pub fn write_verdict<R: Serialize>(files: &RunFiles, envelope: &Envelope<R>) -> io::Result<()> {
+pub fn write_verdict<E: Serialize>(files: &RunFiles, envelope: &E) -> io::Result<()> {
     fs::create_dir_all(&files.dir)?;
     write_json_atomic(&files.verdict(), envelope)
 }
