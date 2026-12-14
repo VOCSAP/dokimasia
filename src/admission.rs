@@ -1,5 +1,7 @@
 //! Which gates may run at once: one per repository whatever the state directory, and a
-//! number of places per state directory, none of which writes where another does.
+//! number of places per state directory. The gates of one state directory never write the
+//! same work directory or `--json` file; the successful `--json` of another command is not
+//! reserved.
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -44,6 +46,8 @@ pub enum RefusalCode {
     Repository,
     /// Every place of the state directory is taken.
     Capacity,
+    /// Another gate was being admitted at that instant.
+    Admission,
     /// A running gate works in the folder this one would work in.
     Work,
     /// A running gate holds the `--json` destination.
@@ -53,9 +57,10 @@ pub enum RefusalCode {
 }
 
 impl RefusalCode {
-    const ALL: [RefusalCode; 5] = [
+    const ALL: [RefusalCode; 6] = [
         RefusalCode::Repository,
         RefusalCode::Capacity,
+        RefusalCode::Admission,
         RefusalCode::Work,
         RefusalCode::Output,
         RefusalCode::OlderBuild,
@@ -65,6 +70,7 @@ impl RefusalCode {
         let tag = match self {
             RefusalCode::Repository => "repository",
             RefusalCode::Capacity => "capacity",
+            RefusalCode::Admission => "admission",
             RefusalCode::Work => "work",
             RefusalCode::Output => "output",
             RefusalCode::OlderBuild => "older-build",
@@ -284,7 +290,7 @@ pub fn admit(
 /// The running gate of `home` whose work directory or `--json` destination `path` touches.
 pub fn claimed(home: &Path, path: &Path) -> Option<String> {
     let path = target(path);
-    running(&gates(home))
+    running(home, COUNTED)
         .into_iter()
         .find(|holder| holder.claims().any(|claim| overlaps(claim, &path)))
         .map(|holder| holder.to_string())
@@ -313,7 +319,7 @@ impl Candidate<'_> {
         let repository = exclusive::RepositoryLock::try_take(&self.common_dir, &self.repository)
             .map_err(|e| environment(&self.common_dir, e))?;
         let Some(repository) = repository else {
-            let holder = running(&gates)
+            let holder = running(self.home, COUNTED)
                 .into_iter()
                 .find(|holder| holder.repository == self.repository);
             let common_dir = self.common_dir.display();
@@ -356,7 +362,7 @@ impl Candidate<'_> {
         ))?;
         let Some(transaction) = transaction else {
             return Ok(Turn::Refused(
-                RefusalCode::Capacity,
+                RefusalCode::Admission,
                 "another gate is being admitted".to_string(),
             ));
         };
@@ -573,14 +579,18 @@ fn places(gates: &Path, counted: bool) -> Result<Vec<Holder>, Failure> {
     Ok(live)
 }
 
-/// The places of live processes, read without the transaction and removing nothing. An
-/// entry that cannot be read is passed over: this only names a holder.
-fn running(gates: &Path) -> Vec<Holder> {
-    entries(gates)
+/// The places of running gates, read without the transaction and removing nothing. An
+/// entry that cannot be read is passed over. Where places are not counted no PID is asked:
+/// a place stands as long as `gate.lock` is held alone.
+fn running(home: &Path, counted: bool) -> Vec<Holder> {
+    if !counted && !lock::held_exclusively(home, GATE) {
+        return Vec::new();
+    }
+    entries(&gates(home))
         .unwrap_or_default()
         .iter()
         .filter_map(|path| read_place(path).ok().flatten())
-        .filter(|holder| state::process_alive(holder.pid, holder.process_created))
+        .filter(|holder| !counted || state::process_alive(holder.pid, holder.process_created))
         .collect()
 }
 
@@ -790,6 +800,31 @@ mod tests {
 
         assert_eq!(held, ["alive"]);
         assert!(!entry(&gates, "reused-pid").exists());
+    }
+
+    #[test]
+    fn where_places_are_not_counted_a_place_runs_as_long_as_gate_lock_is_held() {
+        let home = folder("uncounted-running");
+        two_places(&gates(&home));
+        let names = |counted| {
+            let mut names: Vec<String> = running(&home, counted)
+                .into_iter()
+                .map(|holder| holder.run_id)
+                .collect();
+            names.sort();
+            names
+        };
+        assert!(names(false).is_empty(), "nothing holds gate.lock");
+
+        let held = lock::acquire(&home, GATE, GATE, None, &Cancel::new()).unwrap();
+        let owner = home.join("gate.lock.json");
+        fs::write(&owner, "{}").unwrap();
+
+        assert_eq!(names(false), ["alive", "reused-pid"]);
+        assert!(owner.is_file(), "looking must remove nothing");
+        drop(held);
+        assert!(names(false).is_empty());
+        assert_eq!(entries(&gates(&home)).unwrap().len(), 2);
     }
 
     #[test]

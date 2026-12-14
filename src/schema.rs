@@ -131,7 +131,14 @@ mod tests {
         let required = s["required"].as_array().unwrap();
         assert!(!required.contains(&json!("admission")), "{required:?}");
         let codes = s["$defs"]["RefusalCode"].to_string();
-        for code in ["repository", "capacity", "work", "output", "older-build"] {
+        for code in [
+            "repository",
+            "capacity",
+            "work",
+            "output",
+            "older-build",
+            "admission",
+        ] {
             assert!(codes.contains(&format!("\"{code}\"")), "{code}: {codes}");
         }
     }

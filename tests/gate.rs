@@ -2452,34 +2452,54 @@ mod admission {
         assert_eq!(written["run_id"], run_id.as_str());
     }
 
-    /// A probe holding the admission transaction of `home` until the returned flag exists.
-    fn transaction_held(home: &Path) -> (Child, PathBuf) {
-        let flags = scratch("transaction");
-        let (ready, release) = (flags.join("ready"), flags.join("release"));
-        let child = Command::new(probe_exe().with_file_name("probe_repo_lock.exe"))
-            .arg("lock-hold")
-            .arg(home.join("admission"))
-            .arg("exclusive")
-            .args([&ready, &release])
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !ready.is_file() {
-            assert!(Instant::now() < deadline, "the probe never held the lock");
-            sleep(Duration::from_millis(10));
+    /// A probe holding `<dir>/gate.lock` alone until released, or until a test fails.
+    struct LockHeld {
+        probe: Child,
+        release: PathBuf,
+    }
+
+    impl LockHeld {
+        fn start(dir: &Path) -> LockHeld {
+            let flags = scratch("lock-held");
+            let (ready, release) = (flags.join("ready"), flags.join("release"));
+            let probe = Command::new(probe_exe().with_file_name("probe_repo_lock.exe"))
+                .arg("lock-hold")
+                .arg(dir)
+                .arg("exclusive")
+                .args([&ready, &release])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let held = LockHeld { probe, release };
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !ready.is_file() {
+                assert!(Instant::now() < deadline, "the probe never held the lock");
+                sleep(Duration::from_millis(10));
+            }
+            held
         }
-        (child, release)
+
+        fn release(mut self) {
+            fs::write(&self.release, "").unwrap();
+            assert!(self.probe.wait().unwrap().success());
+        }
+    }
+
+    impl Drop for LockHeld {
+        fn drop(&mut self) {
+            let _ = self.probe.kill();
+            let _ = self.probe.wait();
+        }
     }
 
     #[test]
     fn only_wait_governs_how_long_a_busy_admission_is_retried() {
         let bench = Bench::new("transaction-busy", &one_step());
-        let (mut probe, release) = transaction_held(&bench.home);
+        let transaction = LockHeld::start(&bench.home.join("admission"));
 
         let started = Instant::now();
         let reason = refusal(&bench);
-        assert!(reason.contains("[capacity]"), "{reason}");
+        assert!(reason.contains("[admission]"), "{reason}");
         assert!(
             started.elapsed() < Duration::from_secs(8),
             "{:?}",
@@ -2488,7 +2508,7 @@ mod admission {
 
         let waiting = bench.spawn(&["gate", "--no-lot", "--wait", "60"]);
         sleep(Duration::from_secs(12));
-        fs::write(&release, "").unwrap();
+        transaction.release();
         let output = waiting.wait_with_output().unwrap();
         assert_eq!(
             output.status.code(),
@@ -2496,31 +2516,15 @@ mod admission {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(probe.wait().unwrap().success());
     }
 
     #[test]
     fn a_build_that_runs_alone_is_named_as_the_reason() {
         let bench = Bench::new("older-holder", &one_step());
-        let flags = scratch("older-holder-flags");
-        let (ready, release) = (flags.join("ready"), flags.join("release"));
-        let mut probe = Command::new(probe_exe().with_file_name("probe_repo_lock.exe"))
-            .arg("lock-hold")
-            .arg(&bench.home)
-            .arg("exclusive")
-            .args([&ready, &release])
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !ready.is_file() {
-            assert!(Instant::now() < deadline, "the probe never held the lock");
-            sleep(Duration::from_millis(10));
-        }
+        let older = LockHeld::start(&bench.home);
 
         let ran = bench.run(&["gate", "--no-lot"]);
-        fs::write(&release, "").unwrap();
-        assert!(probe.wait().unwrap().success());
+        older.release();
 
         assert_eq!(ran.code, 5, "{}", ran.envelope);
         let reason = ran.envelope["reason"].as_str().unwrap();

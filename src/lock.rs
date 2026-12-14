@@ -82,6 +82,19 @@ pub fn try_shared(dir: &Path, name: &str) -> Result<Option<Lock>, Failure> {
     }
 }
 
+/// Whether `<dir>/<name>.lock` is held exclusively, creating and removing nothing. A lock
+/// that cannot be probed counts as held.
+pub fn held_exclusively(dir: &Path, name: &str) -> bool {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, LOCK_SHARE_MODE);
+    match options.open(dir.join(format!("{name}.lock"))) {
+        Ok(file) => file.try_lock_shared().is_err(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 /// The holder the owner file of `<dir>/<name>.lock` names, if it names one.
 pub fn owner(dir: &Path, name: &str) -> Option<String> {
     fs::read(owner_path(dir, name))
