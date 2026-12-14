@@ -236,16 +236,7 @@ struct Opened {
 
 pub fn run(cli: Cli) -> Result<ExitCode, Failure> {
     let started = (SystemTime::now(), Instant::now());
-    if let (
-        Command::Doctor
-        | Command::Lot(_)
-        | Command::Gate(_)
-        | Command::Mutate(_)
-        | Command::Affected(_)
-        | Command::Ci(_),
-        Some(json),
-    ) = (&cli.command, &cli.json)
-    {
+    if let Some(json) = &cli.json {
         gate::refuse_json_in_source(&current_dir()?, json)?;
     }
     let failure_json = cli.json.clone();

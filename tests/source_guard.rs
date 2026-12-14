@@ -130,7 +130,12 @@ impl Bench {
         entries.sort();
         let status = git(
             &self.repo,
-            &["status", "--porcelain", "--untracked-files=all"],
+            &[
+                "status",
+                "--porcelain",
+                "--ignored",
+                "--untracked-files=all",
+            ],
         );
         (entries, status)
     }
@@ -210,6 +215,10 @@ fn refused_json(bench: &Bench, cwd: &Path, target: &Path, args: &[&str]) {
 fn json_inside_the_checkout_is_refused_and_never_written() {
     let bench = Bench::new("guard-json");
     for args in COMMANDS {
+        refused_json(&bench, &bench.repo, &bench.repo.join("out.json"), args);
+    }
+    // Outside `COMMANDS`: nothing under the state home, but the global `--json` still applies.
+    for args in [&["schema", "bogus"][..], &["schema", "config"], &["help"]] {
         refused_json(&bench, &bench.repo, &bench.repo.join("out.json"), args);
     }
     refused_json(
