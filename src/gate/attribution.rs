@@ -650,7 +650,7 @@ mod tests {
     }
 
     #[test]
-    fn leaf_logs_are_copied_within_the_limit_of_one_file_and_of_the_run() {
+    fn a_leaf_log_is_copied_up_to_32_mib_and_left_past_it() {
         let top = folder("log-limit");
         with_context(&top, |ctx| {
             let sized = |name: &str, length: u64| {
@@ -662,30 +662,24 @@ mod tests {
             let mut keep = |log: &Path, warnings: &mut Vec<String>| {
                 keep_log(ctx, "replay", "leaf", log, &mut logs, warnings)
             };
-            let full = sized("full.log", LOG_FILE_LIMIT);
+            let full = sized("full.log", 32 * 1024 * 1024);
             assert_eq!(keep(&full, &mut warnings), Some(()), "{warnings:?}");
-            let over = sized("over.log", LOG_FILE_LIMIT + 1);
+            let over = sized("over.log", 32 * 1024 * 1024 + 1);
             assert_eq!(keep(&over, &mut warnings), None);
             assert!(warnings[0].contains("over.log"), "{warnings:?}");
-
-            ctx.log_room.set(10);
-            assert_eq!(keep(&sized("six.log", 6), &mut warnings), Some(()));
-            assert_eq!(keep(&sized("next.log", 6), &mut warnings), None);
-            assert!(warnings[1].contains("next.log"), "{warnings:?}");
-            assert_eq!(keep(&sized("four.log", 4), &mut warnings), Some(()));
-            assert_eq!(logs.len(), 3, "{logs:?}");
+            assert_eq!(logs.len(), 1, "{logs:?}");
         });
     }
 
     #[test]
-    fn a_document_is_read_up_to_its_limit_and_refused_past_it() {
+    fn a_document_is_read_up_to_8_mib_and_refused_past_it() {
         let work = folder("document-limit");
         let document = work.join("result.json");
         let file = fs::File::create(&document).unwrap();
-        file.set_len(DOCUMENT_LIMIT).unwrap();
-        let read = document_bytes(&document, &work).map(|b| b.len() as u64);
-        assert_eq!(read, Ok(DOCUMENT_LIMIT));
-        file.set_len(DOCUMENT_LIMIT + 1).unwrap();
+        file.set_len(8 * 1024 * 1024).unwrap();
+        let read = document_bytes(&document, &work).map(|b| b.len());
+        assert_eq!(read, Ok(8 * 1024 * 1024));
+        file.set_len(8 * 1024 * 1024 + 1).unwrap();
         let read = document_bytes(&document, &work).map(|b| b.len());
         assert!(
             read.as_ref().is_err_and(|e| e.contains("larger than")),

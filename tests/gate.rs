@@ -1651,6 +1651,42 @@ fn the_logs_of_red_leaves_are_kept_with_the_run() {
     assert_eq!(kept.len(), 2, "the step log and the leaf log: {kept:?}");
 }
 
+#[test]
+fn the_leaf_logs_of_a_run_are_copied_up_to_128_mib_across_its_steps() {
+    let listing = |logs: &[&str]| {
+        let mut doc: Value = serde_json::from_str(&document("fail", true, &[])).unwrap();
+        doc["steps"][0]["substeps"][0]["logs"] = json!(logs);
+        doc.to_string()
+    };
+    let full = "{dir}/full.log";
+    let again = replay_step("1", "more.json", &[])
+        .replace("name = \"replay\"", "name = \"again\"")
+        .replace("{work}/result.json", "{work}/more-result.json");
+    let config = replay_config(&[replay_step("1", "doc.json", &[]), again]);
+    let bench = Bench::replay("log-total", &config, &listing(&[full, full]), &[]);
+    bench.write("more.json", &listing(&[full, full, "{dir}/one.log"]));
+    bench.commit();
+    let work = bench.home.parent().unwrap().join("work");
+    fs::create_dir_all(&work).unwrap();
+    for (name, length) in [("full.log", 32 * 1024 * 1024), ("one.log", 1)] {
+        let file = fs::File::create(work.join(name)).unwrap();
+        file.set_len(length).unwrap();
+    }
+    let ran = bench.run(&["gate", "--no-lot", "--work", work.to_str().unwrap()]);
+    // Four logs of 32 MiB fill the run to the byte; one byte more is left where it is.
+    let copied: Vec<u64> = ran.envelope["result"]["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| fs::metadata(l.as_str().unwrap()).unwrap().len())
+        .collect();
+    let whole = copied.iter().filter(|&&l| l == 32 * 1024 * 1024).count();
+    assert_eq!(whole, 4, "{copied:?} {}", ran.envelope);
+    assert!(!copied.contains(&1), "{copied:?}");
+    let warnings = ran.envelope["warnings"].to_string();
+    assert!(warnings.contains("one.log"), "{warnings}");
+}
+
 /// An exit-code step running the test file, rerun on the base when red.
 fn checked_step() -> String {
     step("check", &["bun-like", P2]).replace(" }", ", rerun_on_base = true }")
