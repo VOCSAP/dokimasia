@@ -1780,15 +1780,16 @@ fn a_tracked_folder_turned_into_a_link_blocks_the_comparison() {
     assert!(reasons(&ran).contains("link"), "{}", reasons(&ran));
 }
 
-/// Runs the switch with `link`, in the clone, pointing at an untracked file of the source.
-fn switch_over_a_file_link(name: &str, link: &str) -> Ran {
+/// Runs the switch with `link`, in the clone, made by `kind` to reach an untracked file of the
+/// source.
+fn switch_over_a_file_link(name: &str, kind: &str, link: &str) -> Ran {
     // With HEAD moved, the switch back writes its reflog.
     let commit = "{ name = \"commit\", argv = ['git', '-c', 'user.name=t', '-c', \
                   'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'step'] }";
     let mut marker = PathBuf::new();
     let ran = switch_after(name, |source| {
         marker = Path::new(source).join("untracked.txt");
-        let link = step("link a file", &["link", link, marker.to_str().unwrap()]);
+        let link = step("link a file", &[kind, link, marker.to_str().unwrap()]);
         vec![commit.to_string(), link]
     });
     let kept = fs::read_to_string(&marker).unwrap();
@@ -1798,7 +1799,7 @@ fn switch_over_a_file_link(name: &str, link: &str) -> Ran {
 
 #[test]
 fn a_tracked_file_turned_into_a_link_is_not_written_through() {
-    let ran = switch_over_a_file_link("linked-file", "held/tracked.txt");
+    let ran = switch_over_a_file_link("linked-file", "link", "held/tracked.txt");
     assert_eq!(
         failure(&ran, 0),
         expected("fails", "green", "regression"),
@@ -1812,14 +1813,17 @@ fn a_tracked_file_turned_into_a_link_is_not_written_through() {
 #[test]
 fn a_link_inside_the_git_dir_of_the_clone_blocks_the_comparison() {
     // Git appends to a reflog in place.
-    let ran = switch_over_a_file_link("linked-reflog", ".git/logs/HEAD");
-    assert_eq!(
-        failure(&ran, 0),
-        expected("fails", "not-checked", "unknown"),
-        "{}",
-        ran.envelope
-    );
-    assert!(reasons(&ran).contains("link"), "{}", reasons(&ran));
+    for kind in ["link", "hardlink"] {
+        let name = format!("reflog-{kind}");
+        let ran = switch_over_a_file_link(&name, kind, ".git/logs/HEAD");
+        assert_eq!(
+            failure(&ran, 0),
+            expected("fails", "not-checked", "unknown"),
+            "{kind}: {}",
+            ran.envelope
+        );
+        assert!(reasons(&ran).contains("link"), "{}", reasons(&ran));
+    }
 }
 
 #[test]

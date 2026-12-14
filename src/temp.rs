@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -344,6 +345,30 @@ pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
     #[cfg(not(windows))]
     {
         meta.file_type().is_symlink()
+    }
+}
+
+/// How many names the file at `path` has: more than one means hard links.
+pub(crate) fn link_count(path: &Path) -> io::Result<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let file = fs::File::open(path)?;
+        // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is a valid value.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: the handle is open for the call and `info` is a valid place to write.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.nNumberOfLinks.into())
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(path).map(|meta| meta.nlink())
     }
 }
 

@@ -454,12 +454,17 @@ fn main() {
             std::process::exit(rest[0].parse().expect("exit code"));
         }
         // Puts a link to `rest[1]` at `rest[0]`, setting aside what was there.
-        "link" => {
+        // `hardlink` gives the file `rest[1]` a second name instead.
+        "link" | "hardlink" => {
             let link = Path::new(&rest[0]);
             if link.exists() {
                 fs::rename(link, format!("{}.aside", rest[0])).expect("set aside");
             }
-            link_to(link, Path::new(&rest[1]));
+            if args[0] == "hardlink" {
+                fs::hard_link(&rest[1], link).expect("hard link");
+            } else {
+                link_to(link, Path::new(&rest[1]));
+            }
         }
         "both-streams" => {
             println!("from stdout");

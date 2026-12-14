@@ -393,7 +393,7 @@ fn switch_to_base(ctx: &Context, base: &str, deadline: Option<Instant>) -> Resul
             ));
         }
     }
-    if let Some(link) = link_inside(&git_dir)? {
+    if let Some(link) = link_inside(&git_dir, &git_dir.join("objects"))? {
         return Err(format!(
             "{} is a link a step put in the git dir: not compared",
             link.display()
@@ -444,17 +444,23 @@ fn git_before(
         .map_err(|f| format!("cannot {doing}: {}", f.reason))
 }
 
-/// The first link under `folder`. Git appends to a reflog in place, so through a link there.
-fn link_inside(folder: &Path) -> Result<Option<PathBuf>, String> {
+/// The first link under `folder`, a second name of a file included. Git appends to a reflog in
+/// place, so through either. Under `objects`, hard links are how a local clone shares the objects
+/// of its source, and git never rewrites one.
+fn link_inside(folder: &Path, objects: &Path) -> Result<Option<PathBuf>, String> {
     let unread = |e: io::Error| format!("cannot list {}: {e}", folder.display());
     for entry in fs::read_dir(folder).map_err(unread)? {
         let path = entry.map_err(unread)?.path();
         let meta = fs::symlink_metadata(&path).map_err(unread)?;
-        if temp::is_link(&meta) {
+        if temp::is_link(&meta)
+            || (meta.is_file()
+                && !path.starts_with(objects)
+                && temp::link_count(&path).map_err(unread)? > 1)
+        {
             return Ok(Some(path));
         }
         if meta.is_dir()
-            && let Some(link) = link_inside(&path)?
+            && let Some(link) = link_inside(&path, objects)?
         {
             return Ok(Some(link));
         }
