@@ -8,6 +8,7 @@ use regex::Regex;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::bun_log::{self, uncoloured};
 use crate::clone;
 use crate::contract::{ExitCode, Failure};
 use crate::runner::Outcome;
@@ -178,54 +179,17 @@ pub struct FailedTest {
     pub error_lines: Vec<String>,
 }
 
-static FILE_HEADER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(\S.*\.[cm]?[jt]sx?):$").unwrap());
-static FAILED: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\(fail\) (.*?)(?: \[[0-9.]+m?s\])?$").unwrap());
-static RECAP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d+ tests? failed:$").unwrap());
-
 /// The failures a `bun test` run names, each with the error printed above it.
 pub fn parse_failures(output: &str) -> Vec<FailedTest> {
-    let mut failures = Vec::new();
-    let mut file = None;
-    let mut error_lines: Vec<String> = Vec::new();
-    for line in output.lines().map(uncoloured) {
-        let line = line.trim_end();
-        // What follows repeats the failures already read.
-        if RECAP.is_match(line) {
-            break;
-        }
-        if let Some(header) = FILE_HEADER.captures(line) {
-            let path = header[1].replace('\\', "/");
-            file = Some(path.trim_start_matches("./").to_string());
-            error_lines.clear();
-        } else if let Some(failed) = FAILED.captures(line) {
-            failures.push(FailedTest {
-                file: file.clone(),
-                name: clone::probe_line(&failed[1]),
-                error_lines: std::mem::take(&mut error_lines),
-            });
-        } else if line.starts_with("(pass)") || line.starts_with("(skip)") {
-            error_lines.clear();
-        } else if (line.starts_with("error:") || !error_lines.is_empty())
-            && !line.trim().is_empty()
-            && error_lines.len() < 5
-        {
-            error_lines.push(clone::probe_line(line));
-        }
-    }
-    failures
-}
-
-/// `line` without ANSI colour sequences.
-pub(crate) fn uncoloured(line: &str) -> String {
-    let escape = char::from(0x1b);
-    let mut parts = line.split(escape);
-    let mut text = parts.next().unwrap_or_default().to_string();
-    for part in parts {
-        text.push_str(part.split_once('m').map_or(part, |(_, rest)| rest));
-    }
-    text
+    bun_log::entries(&bun_log::lines(output))
+        .into_iter()
+        .filter(|entry| !entry.passed)
+        .map(|entry| FailedTest {
+            file: entry.file,
+            name: clone::probe_line(&entry.name),
+            error_lines: entry.error.iter().map(|l| clone::probe_line(l)).collect(),
+        })
+        .collect()
 }
 
 /// One execution of the tests.

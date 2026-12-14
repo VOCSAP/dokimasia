@@ -2,18 +2,12 @@
 //! of its failing tests.
 
 use std::collections::HashSet;
-use std::sync::LazyLock;
 
-use regex::Regex;
 use serde::Deserialize;
 
-use crate::battery;
+use crate::bun_log;
 
 pub const SCHEMA_VERSION: u64 = 1;
-
-static RESULT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\((pass|fail)\) (.*?)(?: \[[0-9.]+m?s\])?$").unwrap());
-static RECAP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d+ tests? failed:$").unwrap());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -138,7 +132,7 @@ fn coherent(document: &Document) -> Result<(), String> {
     }
 }
 
-fn is_project_path(path: &str) -> bool {
+pub(crate) fn is_project_path(path: &str) -> bool {
     !path.contains(['\\', ':'])
         && path
             .split('/')
@@ -159,19 +153,14 @@ pub fn seen(reporter: &str, name: &str) -> Seen {
         return Seen::Unread;
     }
     let mut found = Seen::Unread;
-    for line in reporter.lines().map(battery::uncoloured) {
-        let line = line.trim_end();
-        // The closing list repeats the failures.
-        if RECAP.is_match(line) {
-            break;
-        }
-        let Some(result) = RESULT.captures(line).filter(|r| &r[2] == name) else {
+    for line in bun_log::lines(reporter) {
+        let Some(result) = bun_log::test_line(&line).filter(|t| t.name == name) else {
             continue;
         };
         if found != Seen::Unread {
             return Seen::Unread;
         }
-        found = if &result[1] == "pass" {
+        found = if result.passed {
             Seen::Passed
         } else {
             Seen::Failed
