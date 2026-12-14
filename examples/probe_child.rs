@@ -172,7 +172,8 @@ fn fake_gh(args: &[String]) {
 /// action taken when a source holds a marker. Reports like `bun test` and exits 1 on a failure.
 /// - `contains <file> <text>`, `absent <path>`: assertions.
 /// - `when <file> <marker> <action> <argument>`: `write`, `mkdir`, `append`, `readonly` a path,
-///   `say` a line and fail, or `hang` 60 s unless the argument file exists, creating it first.
+///   `say` a line and fail, `hang` 60 s unless the argument file exists, creating it first, or
+///   `link` / `hardlink` with the two paths of the subcommand of that name.
 fn fake_test(files: &[String]) {
     let (mut pass, mut fail) = (0u32, 0u32);
     for file in files {
@@ -203,10 +204,15 @@ fn fake_test(files: &[String]) {
                         continue;
                     }
                     let path = Path::new(argument);
-                    if let Some(parent) = path.parent().filter(|_| action != "say") {
+                    let plants = matches!(action, "link" | "hardlink");
+                    if let Some(parent) = path.parent().filter(|_| !plants && action != "say") {
                         fs::create_dir_all(parent).ok();
                     }
                     match action {
+                        "link" | "hardlink" => {
+                            let (at, target) = argument.split_once(' ').expect("two paths");
+                            plant(action, at, target);
+                        }
                         "write" => fs::write(path, "left behind\n").expect("write"),
                         "mkdir" => fs::create_dir_all(path).expect("mkdir"),
                         "append" => OpenOptions::new()
@@ -306,6 +312,20 @@ fn link_to(link: &Path, target: &Path) {
     }
     #[cfg(not(windows))]
     std::os::unix::fs::symlink(target, link).expect("symlink");
+}
+
+/// Puts a link to `target` at `at`, setting aside what was there. `hardlink` gives the file
+/// `target` a second name instead.
+fn plant(kind: &str, at: &str, target: &str) {
+    let link = Path::new(at);
+    if link.exists() {
+        fs::rename(link, format!("{at}.aside")).expect("set aside");
+    }
+    if kind == "hardlink" {
+        fs::hard_link(target, link).expect("hard link");
+    } else {
+        link_to(link, Path::new(target));
+    }
 }
 
 fn main() {
@@ -457,19 +477,7 @@ fn main() {
             }
             std::process::exit(rest[0].parse().expect("exit code"));
         }
-        // Puts a link to `rest[1]` at `rest[0]`, setting aside what was there.
-        // `hardlink` gives the file `rest[1]` a second name instead.
-        "link" | "hardlink" => {
-            let link = Path::new(&rest[0]);
-            if link.exists() {
-                fs::rename(link, format!("{}.aside", rest[0])).expect("set aside");
-            }
-            if args[0] == "hardlink" {
-                fs::hard_link(&rest[1], link).expect("hard link");
-            } else {
-                link_to(link, Path::new(&rest[1]));
-            }
-        }
+        "link" | "hardlink" => plant(&args[0], &rest[0], &rest[1]),
         "both-streams" => {
             println!("from stdout");
             eprintln!("from stderr");

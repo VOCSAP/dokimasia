@@ -13,6 +13,7 @@ pub mod glob;
 pub mod graph;
 pub mod hook;
 pub mod incidence;
+mod links;
 pub mod lock;
 pub mod lot;
 pub mod mirror;

@@ -418,6 +418,135 @@ fn a_mirror_recorded_in_the_shared_git_dir_is_left_alone() {
     );
 }
 
+/// A file outside every mirror, to prove that nothing was written to it.
+#[cfg(windows)]
+fn witness(dir: &Path, rel: &str) -> PathBuf {
+    let path = dir.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "witness\n").unwrap();
+    path
+}
+
+#[cfg(windows)]
+fn refused_restore(mirror: &mut Mirror, witness: &Path) {
+    let before = read(witness);
+    let restored = mirror.restore();
+    assert_eq!(read(witness), before, "written outside the mirror");
+    let failure = restored.expect_err("restored over a link");
+    assert_eq!(failure.code, ExitCode::Integrity, "{failure}");
+    assert!(failure.reason.contains("is a link"), "{failure}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_restore_writes_nothing_through_a_junction_over_a_tracked_folder() {
+    let bench = Bench::new("link-tracked-folder");
+    fs::create_dir_all(bench.repo.join("src").join("deep").join("nested")).unwrap();
+    let base = bench.commit("src/deep/nested/c.txt", "gamma\n");
+    let outside = scratch("link-tracked-folder-target");
+    let witness = witness(&outside, "nested/c.txt");
+    bench
+        .with(&base, &Overlay::default(), |m, _, _| {
+            let deep = m.project().join("src").join("deep");
+            fs::rename(&deep, bench.top.join("deep-aside")).unwrap();
+            junction(&deep, &outside);
+            refused_restore(m, &witness);
+        })
+        .unwrap();
+}
+
+/// Git appends to a reflog in place, so through a second name or a link to the file.
+#[cfg(windows)]
+#[test]
+fn a_restore_writes_nothing_through_a_link_in_the_git_dir() {
+    for kind in ["symbolic", "hard", "folder", "git-dir"] {
+        let bench = Bench::new(&format!("link-git-{kind}"));
+        let outside = scratch(&format!("link-git-{kind}-target"));
+        bench
+            .with(&bench.head(), &Overlay::default(), |m, _, _| {
+                // A HEAD the checkout has to move: git then appends to its reflog.
+                git(&m.repo(), &["commit", "-q", "--allow-empty", "-m", "moved"]);
+                let git_dir = m.repo().join(".git");
+                let log = git_dir.join("logs").join("HEAD");
+                let witness = match kind {
+                    "symbolic" | "hard" => {
+                        let witness = witness(&outside, "witness");
+                        fs::remove_file(&log).unwrap();
+                        if kind == "hard" {
+                            fs::hard_link(&witness, &log).unwrap();
+                        } else {
+                            std::os::windows::fs::symlink_file(&witness, &log).unwrap();
+                        }
+                        witness
+                    }
+                    "folder" => {
+                        let witness = witness(&outside, "HEAD");
+                        fs::rename(git_dir.join("logs"), bench.top.join("logs-aside")).unwrap();
+                        junction(&git_dir.join("logs"), &outside);
+                        witness
+                    }
+                    _ => {
+                        let moved = outside.join("git");
+                        fs::rename(&git_dir, &moved).unwrap();
+                        junction(&git_dir, &moved);
+                        moved.join("logs").join("HEAD")
+                    }
+                };
+                let before = read(&witness);
+                let restored = m.restore();
+                assert_eq!(read(&witness), before, "{kind}: written outside the mirror");
+                let failure = restored.expect_err(kind);
+                assert_eq!(failure.code, ExitCode::Integrity, "{kind}: {failure}");
+            })
+            .unwrap();
+    }
+}
+
+/// A forced checkout replaces the file under its name, so the second name keeps its bytes.
+#[test]
+fn a_restore_replaces_a_hard_link_over_a_tracked_file() {
+    let bench = Bench::new("link-tracked-file");
+    let witness = bench.top.join("witness");
+    fs::write(&witness, "witness\n").unwrap();
+    bench
+        .with(&bench.head(), &Overlay::default(), |m, _, _| {
+            let tracked = m.project().join("src").join("b.txt");
+            fs::remove_file(&tracked).unwrap();
+            fs::hard_link(&witness, &tracked).unwrap();
+            m.restore().unwrap();
+            assert_eq!(read(&tracked), "beta\n");
+        })
+        .unwrap();
+    assert_eq!(read(&witness), "witness\n");
+}
+
+/// An install step is project code too: the checkout that follows it is guarded alike.
+#[cfg(windows)]
+#[test]
+fn what_an_install_leaves_never_leads_the_next_checkout_outside() {
+    let probe = probe_exe();
+    let probe = probe.to_str().unwrap();
+    for kind in ["junction", "worktree"] {
+        let mut bench = Bench::new(&format!("link-install-{kind}"));
+        let outside = scratch(&format!("link-install-{kind}-target"));
+        let witness = witness(&outside, if kind == "junction" { "b.txt" } else { "a.txt" });
+        let target = outside.to_str().unwrap().to_string();
+        if kind == "junction" {
+            bench.also_install(&[probe, "link", "src", &target]);
+        } else {
+            bench.also_install(&["git", "config", "core.worktree", &target]);
+        }
+        let prepared = bench.with(&bench.head(), &Overlay::default(), |_, _, _| ());
+        assert_eq!(read(&witness), "witness\n", "{kind}: written outside");
+        if kind == "junction" {
+            let failure = prepared.expect_err(kind);
+            assert_eq!(failure.code, ExitCode::Integrity, "{failure}");
+        } else {
+            prepared.unwrap();
+        }
+    }
+}
+
 #[test]
 fn a_mirror_is_verified_only_once_its_record_says_clean() {
     let bench = Bench::new("record-write");

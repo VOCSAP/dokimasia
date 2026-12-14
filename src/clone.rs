@@ -146,7 +146,7 @@ pub fn git_within(
         output: Output::Capture { limit },
     };
     let run = runner::run(&spec, cancel);
-    // Leading `-c <setting>` pairs would hide which command failed.
+    // Leading `-c <setting>` pairs and the pinned folders would hide which command failed.
     let mut named = args;
     while let [flag, _, rest @ ..] = named
         && flag == "-c"
@@ -155,8 +155,9 @@ pub fn git_within(
     }
     let what = named
         .iter()
-        .take(3)
         .map(|a| a.to_string_lossy().into_owned())
+        .filter(|a| !a.starts_with("--git-dir=") && !a.starts_with("--work-tree="))
+        .take(3)
         .collect::<Vec<_>>()
         .join(" ");
     let failed =

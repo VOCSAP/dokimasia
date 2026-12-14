@@ -18,7 +18,7 @@ use crate::replay::{self, Seen, Verdict};
 use crate::runner::{self, Outcome, Output, Spec};
 use crate::selected_run::FILES;
 use crate::state::LogKind;
-use crate::{clone, temp};
+use crate::{clone, links, temp};
 
 const RERUN_LIMIT: usize = 16 * 1024 * 1024;
 const DOCUMENT_LIMIT: u64 = 8 * 1024 * 1024;
@@ -393,7 +393,7 @@ fn switch_to_base(ctx: &Context, base: &str, deadline: Option<Instant>) -> Resul
             ));
         }
     }
-    if let Some(link) = link_inside(&git_dir, &git_dir.join("objects"))? {
+    if let Some(link) = links::link_inside(&git_dir, &git_dir.join("objects"))? {
         return Err(format!(
             "{} is a link a step put in the git dir: not compared",
             link.display()
@@ -444,39 +444,14 @@ fn git_before(
         .map_err(|f| format!("cannot {doing}: {}", f.reason))
 }
 
-/// The first link under `folder`, a second name of a file included. Git appends to a reflog in
-/// place, so through either. Under `objects`, hard links are how a local clone shares the objects
-/// of its source, and git never rewrites one.
-fn link_inside(folder: &Path, objects: &Path) -> Result<Option<PathBuf>, String> {
-    let unread = |e: io::Error| format!("cannot list {}: {e}", folder.display());
-    for entry in fs::read_dir(folder).map_err(unread)? {
-        let path = entry.map_err(unread)?.path();
-        let meta = fs::symlink_metadata(&path).map_err(unread)?;
-        if temp::is_link(&meta)
-            || (meta.is_file()
-                && !path.starts_with(objects)
-                && temp::link_count(&path).map_err(unread)? > 1)
-        {
-            return Ok(Some(path));
-        }
-        if meta.is_dir()
-            && let Some(link) = link_inside(&path, objects)?
-        {
-            return Ok(Some(link));
-        }
-    }
-    Ok(None)
-}
-
-/// A link standing where the index or the base has a folder. A checkout writes and removes
-/// through it, a Windows junction included.
+/// A link standing where the index or the base has a folder.
 fn linked_folder(
     ctx: &Context,
     repo: &Path,
     base: &str,
     deadline: Option<Instant>,
 ) -> Result<Option<PathBuf>, String> {
-    let mut folders = BTreeSet::new();
+    let mut paths = String::new();
     for listing in [
         &["ls-files", "-z"][..],
         &["ls-tree", "-r", "-z", "--name-only", base][..],
@@ -484,15 +459,9 @@ fn linked_folder(
         let mut argv: Vec<OsString> = vec!["-C".into(), repo.into()];
         argv.extend(listing.iter().map(OsString::from));
         let listed = git_before(ctx, deadline, &argv, RERUN_LIMIT, "list the clone")?;
-        for path in String::from_utf8_lossy(&listed).split_terminator('\0') {
-            let above = Path::new(path).ancestors().skip(1);
-            folders.extend(above.map(Path::to_path_buf));
-        }
+        paths.push_str(&String::from_utf8_lossy(&listed));
     }
-    Ok(folders
-        .into_iter()
-        .map(|folder| repo.join(folder))
-        .find(|folder| fs::symlink_metadata(folder).is_ok_and(|m| temp::is_link(&m))))
+    Ok(links::linked_folder(repo, paths.split_terminator('\0')))
 }
 
 const SPENT: &str = "gate timeout_min reached: reruns stopped";

@@ -20,7 +20,7 @@ use crate::mirror::{self, Mirror, Overlay};
 use crate::runner::{self, Cancel, EnvPolicy, Outcome, Output, Spec};
 use crate::state::{self, RunFiles, RunState};
 use crate::temp::{self, WorkDir};
-use crate::{cli, doctor, gate, lock, lot, user_config};
+use crate::{cli, doctor, gate, links, lock, lot, user_config};
 
 pub const KIND: &str = "mutate";
 
@@ -578,10 +578,12 @@ fn mutant(
     };
     let mutated = battery::splice(&original, at, anchor.len(), &replacement);
     let failed = |e: std::io::Error| environment(format!("{}: {e}", target.display()));
+    let names = temp::link_count(&target).map_err(failed)?;
     fs::write(&target, &mutated).map_err(failed)?;
     let applied = fs::read(&target).map_err(failed)? == mutated && mutated != original;
     let execution = tests.execute(&project)?;
-    let restored = fs::write(&target, &original).is_ok()
+    let restored = links::writes_in_place(&mirror.repo(), &target, names)
+        && fs::write(&target, &original).is_ok()
         && fs::read(&target).is_ok_and(|bytes| bytes == original);
     let reusable = if restored {
         restore_or_poison(mirror)

@@ -434,6 +434,48 @@ fn a_mutated_file_that_cannot_be_restored_is_restore_mismatch() {
     assert_eq!(bench.mirror_record().unwrap()["status"], "poisoned");
 }
 
+/// The mutated file is put back in place: nothing the test left may lead that write outside.
+#[cfg(windows)]
+#[test]
+fn a_mutated_file_is_not_put_back_through_a_link_the_test_left() {
+    for (action, at) in [
+        ("hardlink", "src/a.ts"),
+        ("link", "src/a.ts"),
+        ("link", "src"),
+    ] {
+        let name = format!("put-back-{action}-{}", at.len());
+        let bench = Bench::new(&name, ASSERTS);
+        let outside = bench.top.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let witness = outside.join("a.ts");
+        fs::write(&witness, "witness\n").unwrap();
+        let target = if at == "src" { &outside } else { &witness };
+        bench.write(
+            "tests/a.test.ts",
+            &format!(
+                "{ASSERTS}when src/a.ts PLANT {action} {at} {}\n",
+                target.display()
+            ),
+        );
+        bench.commit("planting test");
+
+        let ran = bench.mutate(&[mutant("plant", "'x'", "'PLANT'"), killing("m02")]);
+
+        assert_eq!(
+            fs::read_to_string(&witness).unwrap(),
+            "witness\n",
+            "{action} {at}: written outside the mirror"
+        );
+        assert_eq!(ran.code, 4, "{action} {at}: {}", ran.envelope);
+        assert_eq!(
+            ran.verdicts(),
+            ["error:restore-mismatch", "error:not-run"],
+            "{action} {at}"
+        );
+        assert_eq!(bench.mirror_record().unwrap()["status"], "poisoned");
+    }
+}
+
 #[test]
 fn a_test_past_its_timeout_is_an_error_and_the_battery_goes_on() {
     let bench = Bench::new("timeout", ASSERTS);

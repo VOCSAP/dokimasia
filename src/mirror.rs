@@ -19,6 +19,7 @@ use crate::clone::{self, ToolchainCheck};
 use crate::config::{self, Config, md5_hex};
 use crate::contract::{self, Cleanup, CleanupStatus, ExitCode, Failure};
 use crate::git_source::Source;
+use crate::links;
 use crate::lot::{self, FileState, LotManifest};
 use crate::runner::{self, Cancel, EnvPolicy, Outcome, Output, Spec};
 use crate::state::{self, LogKind, RunFiles};
@@ -700,8 +701,24 @@ impl Mirror<'_> {
         )
     }
 
+    /// Names the git dir and the work tree, which the clone's config could point elsewhere.
+    fn in_repo(&self) -> Vec<OsString> {
+        let repo = self.repo();
+        let pinned = |flag: &str, path: &Path| {
+            let mut argument = OsString::from(flag);
+            argument.push(path);
+            argument
+        };
+        vec![
+            "-C".into(),
+            repo.clone().into_os_string(),
+            pinned("--git-dir=", &repo.join(".git")),
+            pinned("--work-tree=", &repo),
+        ]
+    }
+
     fn git_in_repo(&self, args: &[&str]) -> Result<Vec<u8>, Failure> {
-        let mut argv: Vec<OsString> = vec!["-C".into(), self.repo().into_os_string()];
+        let mut argv = self.in_repo();
         argv.extend(args.iter().map(OsString::from));
         self.git(&argv)
     }
@@ -728,7 +745,7 @@ impl Mirror<'_> {
             Err(f) if f.code == ExitCode::Interrupted => return Err(f),
             Err(_) => {}
         }
-        let mut argv: Vec<OsString> = vec!["-C".into(), self.repo().into_os_string()];
+        let mut argv = self.in_repo();
         // Auto maintenance would rewrite files of the git dir that are attested.
         for arg in ["-c", "gc.auto=0", "-c", "maintenance.auto=false"] {
             argv.push(arg.into());
@@ -741,8 +758,38 @@ impl Mirror<'_> {
         self.git(&argv).map(|_| ())
     }
 
+    /// Refuses a git dir or a tracked folder that would carry the writes of a checkout elsewhere:
+    /// project code, an install step or a test, may have run in the mirror.
+    fn unlinked(&self) -> Result<(), Failure> {
+        let repo = self.repo();
+        let git_dir = repo.join(".git");
+        real_folder(&git_dir).map_err(attest_fail)?;
+        let inside = links::link_inside(&git_dir, &git_dir.join("objects")).map_err(attest_fail)?;
+        if let Some(link) = inside {
+            return Err(attest_fail(format!(
+                "{} is a link in the git dir",
+                link.display()
+            )));
+        }
+        let mut paths = String::new();
+        for listing in [
+            &["ls-files", "-z"][..],
+            &["ls-tree", "-r", "-z", "--name-only", self.request.base][..],
+        ] {
+            paths.push_str(&String::from_utf8_lossy(&self.git_in_repo(listing)?));
+        }
+        match links::linked_folder(&repo, paths.split_terminator('\0')) {
+            None => Ok(()),
+            Some(link) => Err(attest_fail(format!(
+                "{} is a link over a tracked folder",
+                link.display()
+            ))),
+        }
+    }
+
     /// Base plus lot: a forced checkout, then the frozen lot files.
     fn checkout(&self) -> Result<(), Failure> {
+        self.unlinked()?;
         self.git_in_repo(&["checkout", "-q", "-f", "--detach", self.request.base])?;
         let project = self.project();
         let (mut added, mut removed) = (Vec::new(), Vec::new());
