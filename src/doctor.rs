@@ -7,8 +7,8 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::config::{self, Config};
-use crate::contract::{ExitCode, TOOL_VERSION};
-use crate::mirror::Listed;
+use crate::contract::{ExitCode, Failure, TOOL_VERSION};
+use crate::mirror::ListResult;
 use crate::runner;
 use crate::state::{LogKind, RunFiles};
 use crate::user_config::{self, Scratch};
@@ -127,18 +127,24 @@ pub fn run(
     }
 }
 
-/// Adds a line for the mirrors no checkout can reach any more; it fails nothing.
-pub fn orphan_mirrors(report: &mut Report, mirrors: &[Listed]) {
-    let gone = mirrors
-        .iter()
-        .filter(|m| m.project_exists == Some(false))
-        .count();
-    if gone > 0 {
-        report.checks.push(warning(
-            "mirrors",
-            format!("{gone} of a project that is gone: see mirror list, then mirror drop --id"),
-        ));
-    }
+/// Warns about the mirrors no checkout can reach any more, or about records that cannot be
+/// listed; it fails nothing.
+pub fn mirror_records(report: &mut Report, listed: Result<ListResult, Failure>) {
+    let detail = match listed {
+        Ok(listed) => {
+            let gone = listed
+                .mirrors
+                .iter()
+                .filter(|m| m.project_exists == Some(false))
+                .count();
+            if gone == 0 {
+                return;
+            }
+            format!("{gone} of a project that is gone: see mirror list, then mirror drop --id")
+        }
+        Err(failure) => format!("cannot inspect records: {}", failure.reason),
+    };
+    report.checks.push(warning("mirrors", detail));
 }
 
 fn scratch_provider(user: &UserSource, probe: &dyn Probe, checks: &mut Vec<Check>) {

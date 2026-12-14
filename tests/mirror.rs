@@ -910,7 +910,6 @@ fn drop_mirror(bench: &Bench) -> DropRun {
     cli(bench, &bench.repo, &["mirror", "drop"])
 }
 
-/// A `dokimasia` command run from `cwd`, with its `--json` envelope.
 fn cli(bench: &Bench, cwd: &Path, args: &[&str]) -> DropRun {
     let run = bench.runs.fetch_add(1, Ordering::SeqCst);
     let json = bench.top.join(format!("cli-{run}.json"));
@@ -1153,7 +1152,6 @@ fn listed(ran: &DropRun) -> &Vec<serde_json::Value> {
     ran.envelope["result"]["mirrors"].as_array().unwrap()
 }
 
-/// The doctor line about mirrors, and the exit code.
 fn doctor_mirrors(bench: &Bench) -> (Option<String>, i32) {
     let ran = cli(bench, &bench.top, &["doctor"]);
     let line = ran.stdout.lines().find(|l| l.contains(" mirrors "));
@@ -1313,18 +1311,13 @@ fn drop_by_id_never_hands_a_folder_of_the_project_or_of_the_cwd_repository_to_th
         serde_json::from_slice(&fs::read(record_file(&bench)).unwrap()).unwrap();
     for (project, cwd) in [
         // Found through the recorded project, from outside it.
-        (Some(bench.repo.clone()), bench.top.clone()),
-        // A record without a project: the repository of the cwd.
-        (None, inside.clone()),
+        (bench.repo.clone(), bench.top.clone()),
+        // The recorded project is gone: the repository of the cwd.
+        (bench.top.join("gone"), inside.clone()),
     ] {
         let mut record = recorded.clone();
         record["path"] = serde_json::json!(inside);
-        match &project {
-            Some(root) => record["project"] = serde_json::json!(root),
-            None => {
-                record.as_object_mut().unwrap().remove("project");
-            }
-        }
+        record["project"] = serde_json::json!(project);
         fs::write(record_file(&bench), record.to_string()).unwrap();
 
         let ran = cli(&bench, &cwd, &args);
@@ -1334,6 +1327,70 @@ fn drop_by_id_never_hands_a_folder_of_the_project_or_of_the_cwd_repository_to_th
         assert_eq!(count(&trash), 0);
         assert!(inside.join("b.txt").is_file());
     }
+}
+
+#[test]
+fn drop_by_id_refuses_a_record_that_names_no_project() {
+    let mut bench = project("drop-id-unowned");
+    let trash = provider(&mut bench, "scratch-remove");
+    let top = built(&bench);
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(record_file(&bench)).unwrap()).unwrap();
+    record.as_object_mut().unwrap().remove("project");
+    fs::write(record_file(&bench), record.to_string()).unwrap();
+    let id = bench.project_id.clone();
+    project_gone(&bench);
+
+    let ran = cli(&bench, &bench.top, &["mirror", "drop", "--id", &id]);
+
+    assert_eq!(ran.code, 3, "{} {}", ran.stdout, ran.stderr);
+    for said in [top.to_str().unwrap(), "mirror drop", "by hand"] {
+        assert!(ran.stderr.contains(said), "{said}: {}", ran.stderr);
+    }
+    assert_eq!(count(&trash), 0);
+    assert!(top.join("repo").is_dir());
+    assert_eq!(
+        fs::read_to_string(record_file(&bench)).unwrap(),
+        record.to_string()
+    );
+}
+
+#[test]
+fn doctor_warns_when_the_mirror_records_cannot_be_listed() {
+    let bench = project("list-broken");
+    let (line, code) = doctor_mirrors(&bench);
+    assert_eq!(line, None);
+
+    fs::write(mirror::dir(&bench.home), "not a folder").unwrap();
+    let (line, code_broken) = doctor_mirrors(&bench);
+
+    let line = line.expect("a doctor line about the records");
+    assert!(line.starts_with("WARN mirrors "), "{line}");
+    assert!(line.contains("cannot inspect records: "), "{line}");
+    assert_eq!(code_broken, code, "the line changes no exit code");
+}
+
+#[test]
+fn list_caps_its_summary_and_keeps_every_record_in_json() {
+    let bench = project("list-many");
+    let folder = mirror::dir(&bench.home);
+    fs::create_dir_all(&folder).unwrap();
+    let ids: Vec<String> = (0..21).map(|i| format!("p-{i:08x}")).collect();
+    for id in &ids {
+        fs::write(folder.join(format!("{id}.json")), "{}").unwrap();
+    }
+
+    let ran = cli(&bench, &bench.top, &["mirror", "list"]);
+
+    assert_eq!(ran.code, 0, "{} {}", ran.stdout, ran.stderr);
+    let lines: Vec<&str> = ran.stdout.lines().collect();
+    assert_eq!(lines.len(), 20, "{lines:?}");
+    assert_eq!(lines[19], "... 2 more (see --json)");
+    let all: Vec<&str> = listed(&ran)
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(all, ids);
 }
 
 #[cfg(windows)]

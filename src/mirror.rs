@@ -102,15 +102,14 @@ pub struct ListResult {
 pub struct Listed {
     /// What `mirror drop --id` takes.
     pub id: String,
-    /// Absent when the record does not tell it.
+    /// Null when the record does not tell it.
     pub project: Option<String>,
-    /// Absent when the project is unknown or cannot be examined.
+    /// Null when the project is unknown or cannot be examined.
     pub project_exists: Option<bool>,
-    /// Absent when the record cannot be read.
+    /// Null when the record cannot be read.
     pub mirror: Option<RecordedMirror>,
 }
 
-/// The mirrors recorded under `home`, by id.
 pub fn list(home: &Path) -> Result<ListResult, Failure> {
     let folder = dir(home);
     let mut mirrors = Vec::new();

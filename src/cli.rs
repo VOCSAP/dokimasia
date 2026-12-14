@@ -342,10 +342,8 @@ fn execute(
                 &user,
                 &probe,
             );
-            if let Ok(home) = &home
-                && let Ok(recorded) = mirror::list(home)
-            {
-                doctor::orphan_mirrors(&mut report, &recorded.mirrors);
+            if let Ok(home) = &home {
+                doctor::mirror_records(&mut report, mirror::list(home));
             }
             let code = if cancel.is_cancelled() {
                 ExitCode::Interrupted
@@ -796,7 +794,6 @@ fn open_config(path: &Path) -> Result<Opened, Failure> {
     })
 }
 
-/// The mirror `mirror drop` releases.
 struct DropTarget {
     home: PathBuf,
     project: Project,
@@ -804,7 +801,8 @@ struct DropTarget {
     sources: Vec<PathBuf>,
 }
 
-/// Without `id`, the mirror of the project of `cwd`. With it, no project is opened: what is
+/// Without `id`, the mirror of the project of `cwd`. With it, no project is opened: a record
+/// naming no project is refused, since nothing then says which checkout to protect; what is
 /// protected is the recorded checkout, when it exists, and the repository of `cwd`.
 fn drop_target(
     cwd: &Path,
@@ -824,7 +822,19 @@ fn drop_target(
     let home = state::home()?;
     state::refuse_home_in_source(&home, &[cwd])?;
     mirror::check_recorded(&home, id)?;
-    let root = mirror::record(&home, id).and_then(|record| record.project);
+    // An unreadable record is left to `drop_recorded`, which refuses it.
+    let record = mirror::record(&home, id);
+    if let Some(unowned) = record.as_ref().filter(|r| r.project.is_none()) {
+        return Err(Failure::new(
+            ExitCode::Environment,
+            format!(
+                "mirror {}: its record names no project, left alone: run `mirror drop` from the \
+                 project, or remove the folder by hand",
+                unowned.path
+            ),
+        ));
+    }
+    let root = record.and_then(|r| r.project);
     let mut sources = state::protected_dirs(cwd);
     if let Some(root) = root.as_deref().map(Path::new).filter(|r| r.is_dir()) {
         state::refuse_home_in_source(&home, &[root])?;
