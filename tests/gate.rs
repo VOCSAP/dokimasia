@@ -7,7 +7,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use common::{probe_exe, scratch};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn git(repo: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -78,6 +78,10 @@ impl Bench {
     }
 
     fn run(&self, args: &[&str]) -> Ran {
+        self.run_env(args, &[])
+    }
+
+    fn run_env(&self, args: &[&str], env: &[(&str, &str)]) -> Ran {
         let json = self.home.join("envelope.json");
         fs::write(&json, "{\"stale\": true}").unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_dokimasia"))
@@ -86,6 +90,7 @@ impl Bench {
             .args(args)
             .current_dir(&self.repo)
             .env("DOKIMASIA_HOME", &self.home)
+            .envs(env.iter().copied())
             .output()
             .unwrap();
         Ran {
@@ -1185,4 +1190,454 @@ fn bad_requests_are_usage_errors_with_an_envelope() {
         assert_eq!(ran.code, 2, "{args:?}: {}", ran.envelope);
         assert_eq!(ran.envelope["verdict"], "error", "{args:?}");
     }
+}
+
+const GROUPED: &str = include_str!("fixtures/ci-replay/order-grouped.expected.json");
+const P2: &str = "tests/p2.test.ts";
+
+/// A result document with one red leaf holding `failures`, as `(file, name)`. A `pass` one
+/// has a green leaf and no failure.
+fn document(verdict: &str, complete: bool, failures: &[(Option<&str>, &str)]) -> String {
+    let status = if verdict == "pass" { "pass" } else { "fail" };
+    let failures: Vec<Value> = failures
+        .iter()
+        .map(|(file, name)| {
+            json!({ "step": "job/bin/0", "file": file, "name": name, "error_lines": ["error: x"] })
+        })
+        .collect();
+    let leaf = json!({ "id": "job/bin/0", "name": "bin 0", "status": status,
+        "logs": [], "substeps": [] });
+    json!({ "schema_version": 1, "verdict": verdict, "complete": complete,
+        "steps": [{ "id": "job", "name": "job", "status": status, "logs": [], "substeps": [leaf] }],
+        "failures": failures })
+    .to_string()
+}
+
+fn replay_step(exit: &str, doc: &str, more: &[&str]) -> String {
+    let mut args = vec!["replay", exit, doc, "--json", "{work}/result.json"];
+    args.extend(more);
+    step("replay", &args).replace(" }", ", report = \"ci-replay-json\" }")
+}
+
+fn replay_config(steps: &[String]) -> String {
+    format!(
+        "[mirror]\nstamp_files = ['deps.lock']\n\
+         [gate]\nrerun_argv = [{}, 'bun-like', '{{files}}']\nsteps = [{}]\n",
+        probe(),
+        steps.join(", ")
+    )
+}
+
+impl Bench {
+    /// A bench whose base also holds the result document `doc.json`, `deps.lock` and `files`.
+    fn replay(name: &str, config: &str, doc: &str, files: &[(&str, &str)]) -> Bench {
+        let bench = Bench::new(name, config);
+        bench.write("doc.json", doc);
+        bench.write("deps.lock", "one\n");
+        for (path, content) in files {
+            bench.write(path, content);
+        }
+        bench.commit();
+        bench
+    }
+
+    fn write(&self, path: &str, content: &str) {
+        let path = self.repo.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn commit(&self) {
+        git(&self.repo, &["add", "-A"]);
+        git(&self.repo, &["commit", "-q", "-m", "more"]);
+    }
+
+    /// Everything git sees in the source, ignored files included.
+    fn everything(&self) -> (String, Vec<u8>) {
+        let args = [
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignored",
+        ];
+        let status = git(&self.repo, &args);
+        let index = fs::read(self.repo.join(".git").join("index")).unwrap();
+        (status, index)
+    }
+}
+
+/// One replay step exiting 1 over one failure of `name`; `body` is the failing test file at
+/// the base.
+fn failing_p2(bench_name: &str, name: &str, body: &str) -> Bench {
+    Bench::replay(
+        bench_name,
+        &replay_config(&[replay_step("1", "doc.json", &[])]),
+        &document("fail", true, &[(Some(P2), name)]),
+        &[(P2, body)],
+    )
+}
+
+fn failure(ran: &Ran, at: usize) -> (String, String, String) {
+    let f = &ran.envelope["result"]["failures"][at];
+    let word = |key: &str| f[key].as_str().unwrap_or("-").to_string();
+    (word("isolated"), word("on_base"), word("class"))
+}
+
+fn expected(isolated: &str, on_base: &str, class: &str) -> (String, String, String) {
+    (isolated.into(), on_base.into(), class.into())
+}
+
+fn baseline(ran: &Ran) -> &Value {
+    &ran.envelope["result"]["baseline"]
+}
+
+fn reasons(ran: &Ran) -> String {
+    baseline(ran)["reasons"].to_string()
+}
+
+#[test]
+fn a_test_red_in_a_group_and_green_alone_is_unknown_and_never_compared() {
+    let steps = [
+        replay_step("1", "doc.json", &[]),
+        step("mark", &["write", "marker.txt", "kept"]),
+    ];
+    let bench = Bench::replay(
+        "alone",
+        &replay_config(&steps),
+        GROUPED,
+        &[(P2, "// pass expects a clean global\n")],
+    );
+    let ran = bench.run_env(&["gate", "--no-lot"], &[("CLAUDECODE", "1")]);
+    assert_eq!(ran.code, 1, "{}", ran.envelope);
+    let f = &ran.envelope["result"]["failures"][0];
+    assert_eq!(f["step"], "replay", "{}", ran.envelope);
+    assert_eq!(f["file"], P2);
+    assert_eq!(f["name"], "expects a clean global");
+    assert_eq!(f["error_lines"][1], "Received: 1");
+    assert_eq!(f["observation"], "passes-alone");
+    assert_eq!(
+        failure(&ran, 0),
+        expected("passes", "not-checked", "unknown")
+    );
+    assert_eq!(baseline(&ran)["unknown"], 1);
+    assert_eq!(baseline(&ran)["not_checked"], 0);
+    assert_eq!(baseline(&ran)["comparison_valid"], false);
+    let note = &ran.envelope["result"]["steps"][1]["note"];
+    assert_eq!(note, "3 substeps, 1 red");
+    // A switch to the base would have removed the untracked file.
+    assert!(work_dir(&ran).join("repo").join("marker.txt").is_file());
+}
+
+#[test]
+fn a_failure_that_the_base_does_not_have_is_a_regression() {
+    let bench = failing_p2("regression", "t", "// pass t\n");
+    bench.write(P2, "// fail t\n");
+    let before = bench.everything();
+    let ran = bench.run(&["gate", "--files", P2]);
+    assert_eq!(before, bench.everything(), "the source checkout changed");
+    assert_eq!(ran.code, 1, "{}", ran.envelope);
+    assert_eq!(failure(&ran, 0), expected("fails", "green", "regression"));
+    assert_eq!(baseline(&ran)["regressions"], 1);
+    assert_eq!(baseline(&ran)["comparison_valid"], true, "{}", ran.envelope);
+    let text = ran.stdout.join("\n");
+    assert!(
+        text.contains("failures 1 = 1 regression, 0 pre-existing, 0 unknown"),
+        "{text}"
+    );
+    assert!(text.contains(&format!("REGRESSION {P2} > t")), "{text}");
+    assert!(ran.stdout.len() <= 20, "{text}");
+}
+
+#[test]
+fn a_failure_red_on_the_base_too_is_pre_existing() {
+    let bench = failing_p2("preexisting", "t", "// fail t\n");
+    let ran = bench.run(&["gate", "--no-lot"]);
+    assert_eq!(ran.code, 1, "{}", ran.envelope);
+    assert_eq!(failure(&ran, 0), expected("fails", "red", "pre-existing"));
+    assert_eq!(baseline(&ran)["pre_existing"], 1);
+}
+
+#[test]
+fn a_test_the_base_does_not_have_is_unknown() {
+    let bench = failing_p2("absent-on-base", "t", "// pass other\n");
+    bench.write(P2, "// pass other\n// fail t\n");
+    let ran = bench.run(&["gate", "--files", P2]);
+    assert_eq!(
+        failure(&ran, 0),
+        expected("fails", "not-checked", "unknown")
+    );
+}
+
+#[test]
+fn a_lot_that_changes_dependencies_is_not_compared() {
+    let bench = failing_p2("deps", "t", "// pass t\n");
+    bench.write(P2, "// fail t\n");
+    bench.write("deps.lock", "two\n");
+    let ran = bench.run(&["gate", "--files", P2, "deps.lock"]);
+    assert_eq!(
+        failure(&ran, 0),
+        expected("fails", "not-checked", "unknown")
+    );
+    assert_eq!(baseline(&ran)["deps_from_lot"], true, "{}", ran.envelope);
+    assert_eq!(baseline(&ran)["comparison_valid"], false);
+    assert!(reasons(&ran).contains("deps.lock"), "{}", reasons(&ran));
+}
+
+#[test]
+fn a_changed_toolchain_pin_or_no_declared_stamp_file_blocks_the_comparison() {
+    let bench = failing_p2("pin", "t", "// fail t\n");
+    let config = replay_config(&[replay_step("1", "doc.json", &[])]);
+    bench.configure(&format!(
+        "toolchain = [{{ name = \"tool\", probe = [{}, 'env', 'TOOL_V'], equals_file = '.tool-version' }}]\n\
+         [env]\nset = {{ TOOL_V = \"3.0\" }}\n{config}",
+        probe()
+    ));
+    bench.write(".tool-version", "3.0\n");
+    let ran = bench.run(&["gate", "--files", ".tool-version"]);
+    assert_eq!(baseline(&ran)["deps_from_lot"], true, "{}", ran.envelope);
+    assert_eq!(
+        failure(&ran, 0),
+        expected("fails", "not-checked", "unknown")
+    );
+
+    bench.write(".tool-version", "2.0\n");
+    bench.configure(&config.replace("[mirror]\nstamp_files = ['deps.lock']\n", ""));
+    let ran = bench.run(&["gate", "--no-lot"]);
+    assert_eq!(
+        baseline(&ran)["comparison_valid"],
+        false,
+        "{}",
+        ran.envelope
+    );
+    assert!(reasons(&ran).contains("stamp_files"), "{}", reasons(&ran));
+    assert_eq!(
+        failure(&ran, 0),
+        expected("fails", "not-checked", "unknown")
+    );
+}
+
+#[test]
+fn a_failure_that_cannot_be_rerun_alone_is_listed_as_not_run() {
+    let not_run = expected("not-run", "not-checked", "unknown");
+    let none = failing_p2("none", "t", "// fail t\n");
+    let ran = none.run(&["gate", "--no-lot", "--baseline", "none"]);
+    assert_eq!(failure(&ran, 0), not_run, "{}", ran.envelope);
+    assert_eq!(baseline(&ran)["not_checked"], 1);
+
+    let docker = Bench::replay(
+        "docker",
+        &replay_config(&[replay_step("1", "doc.json", &["--docker"])]),
+        &document("fail", true, &[(Some(P2), "t")]),
+        &[(P2, "// pass t\n")],
+    );
+    let ran = docker.run(&["gate", "--no-lot"]);
+    assert_eq!(failure(&ran, 0), not_run, "{}", ran.envelope);
+
+    let failures = [
+        (None, "no file"),
+        (Some("tests/gone.test.ts"), "gone"),
+        (Some(P2), "twin"),
+        (Some(P2), "twin"),
+    ];
+    let odd = Bench::replay(
+        "odd",
+        &replay_config(&[replay_step("1", "doc.json", &[])]),
+        &document("fail", true, &failures),
+        &[(P2, "// pass twin\n")],
+    );
+    let ran = odd.run(&["gate", "--no-lot"]);
+    for at in 0..failures.len() {
+        assert_eq!(failure(&ran, at), not_run, "{}", ran.envelope);
+    }
+    assert_eq!(baseline(&ran)["unknown"], 4);
+    assert_eq!(baseline(&ran)["not_checked"], 4);
+
+    let bare = failing_p2("no-rerun-argv", "t", "// fail t\n");
+    let argv = format!("rerun_argv = [{}, 'bun-like', '{{files}}']\n", probe());
+    bare.configure(&replay_config(&[replay_step("1", "doc.json", &[])]).replace(&argv, ""));
+    let ran = bare.run(&["gate", "--no-lot"]);
+    assert_eq!(failure(&ran, 0), not_run, "{}", ran.envelope);
+    assert!(reasons(&ran).contains("rerun_argv"), "{}", reasons(&ran));
+}
+
+#[test]
+fn the_exit_code_and_the_document_decide_the_step() {
+    let one: &[(Option<&str>, &str)] = &[(Some(P2), "t")];
+    let red = document("fail", true, one);
+    let later = red.replace("\"schema_version\":1", "\"schema_version\":2");
+    let interrupted = document("interrupted", false, one);
+    let pass = document("pass", true, &[]);
+    let contradicts_0 = "producer exit 0 contradicts document verdict";
+    let contradicts_1 = "producer exit 1 contradicts document verdict";
+    // exit, document, step status, listed failures, what is said
+    let cases: [(&str, Option<String>, &str, usize, &str); 10] = [
+        ("0", Some(pass.clone()), "pass", 0, "1 substeps, 0 red"),
+        ("0", Some(red.clone()), "fail", 1, contradicts_0),
+        ("0", Some(interrupted.clone()), "fail", 1, contradicts_0),
+        ("0", None, "pass", 0, "result document"),
+        ("1", Some(pass), "fail", 0, contradicts_1),
+        ("1", None, "fail", 0, "result document"),
+        ("1", Some(later), "fail", 0, "schema_version 2"),
+        (
+            "1",
+            Some(document("fail", false, one)),
+            "fail",
+            1,
+            "incomplete",
+        ),
+        ("2", Some(red), "fail", 0, ""),
+        ("130", Some(interrupted), "fail", 1, "incomplete"),
+    ];
+    for (at, (exit, doc, status, listed, said)) in cases.into_iter().enumerate() {
+        let file = if doc.is_some() { "doc.json" } else { "-" };
+        let bench = Bench::replay(
+            &format!("case{at}"),
+            &replay_config(&[replay_step(exit, file, &[])]),
+            doc.as_deref().unwrap_or_default(),
+            &[(P2, "// fail t\n")],
+        );
+        let ran = bench.run(&["gate", "--no-lot"]);
+        let e = &ran.envelope;
+        assert_eq!(e["result"]["steps"][1]["status"], status, "case {at}: {e}");
+        assert_eq!(ran.code, i32::from(status == "fail"), "case {at}: {e}");
+        let failures = e["result"]["failures"].as_array().unwrap();
+        assert_eq!(failures.len(), listed, "case {at}: {e}");
+        for f in 0..listed {
+            let not_run = expected("not-run", "not-checked", "unknown");
+            assert_eq!(failure(&ran, f), not_run, "case {at}: {e}");
+        }
+        let heard = format!(
+            "{} {} {}",
+            e["result"]["steps"][1]["note"], e["warnings"], e["result"]["baseline"]["reasons"]
+        );
+        assert!(heard.contains(said), "case {at}: {heard}");
+    }
+}
+
+#[test]
+fn a_document_left_in_an_adopted_work_directory_is_never_read() {
+    let bench = Bench::replay(
+        "stale",
+        &replay_config(&[replay_step("1", "-", &[])]),
+        "",
+        &[(P2, "// fail t\n")],
+    );
+    let work = bench.home.parent().unwrap().join("adopted");
+    fs::create_dir_all(&work).unwrap();
+    let stale = document("fail", true, &[(Some(P2), "t")]);
+    fs::write(work.join("result.json"), stale).unwrap();
+    let ran = bench.run(&["gate", "--no-lot", "--work", work.to_str().unwrap()]);
+    assert_eq!(ran.code, 1, "{}", ran.envelope);
+    assert_eq!(ran.envelope["result"]["failures"], json!([]));
+    let warnings = ran.envelope["warnings"].to_string();
+    assert!(warnings.contains("already existed"), "{warnings}");
+}
+
+#[test]
+fn a_replay_step_the_gate_could_not_read_or_rerun_is_refused_before_the_run() {
+    let no_path = step("replay", &["exit", "0"]).replace(" }", ", report = \"ci-replay-json\" }");
+    let outside = replay_step("0", "-", &[]).replace("{work}/result.json", "result.json");
+    let no_placeholder = replay_config(&[replay_step("0", "-", &[])]).replace("'{files}'", "'all'");
+    let cases = [
+        (replay_config(&[no_path]), "--json"),
+        (replay_config(&[outside]), "{work}"),
+        (no_placeholder, "{files}"),
+    ];
+    for (at, (config, said)) in cases.iter().enumerate() {
+        let bench = Bench::new(&format!("refused{at}"), config);
+        let ran = bench.run(&["gate", "--no-lot"]);
+        assert_eq!(ran.code, 2, "{}", ran.envelope);
+        let reason = ran.envelope["reason"].as_str().unwrap();
+        assert!(reason.contains(said), "{reason}");
+        assert!(!bench.home.join("runs").exists());
+    }
+}
+
+#[test]
+fn the_logs_of_red_leaves_are_kept_with_the_run() {
+    let mut doc: Value = serde_json::from_str(&document("fail", true, &[])).unwrap();
+    doc["steps"][0]["substeps"][0]["logs"] =
+        json!(["{dir}/leaf.stderr.log", "{dir}/../outside.log"]);
+    let doc = doc.to_string();
+    let bench = Bench::replay(
+        "leaf-logs",
+        &replay_config(&[replay_step("1", "doc.json", &[])]),
+        &doc,
+        &[],
+    );
+    let work = bench.home.parent().unwrap().join("work");
+    fs::create_dir_all(&work).unwrap();
+    fs::write(
+        bench.home.parent().unwrap().join("outside.log"),
+        "private\n",
+    )
+    .unwrap();
+    let ran = bench.run(&["gate", "--no-lot", "--work", work.to_str().unwrap()]);
+    let kept: Vec<String> = ran.envelope["result"]["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| fs::read_to_string(l.as_str().unwrap()).unwrap())
+        .collect();
+    assert!(
+        kept.iter().any(|k| k == "reporter of the leaf\n"),
+        "{kept:?}"
+    );
+    assert_eq!(kept.len(), 2, "the step log and the leaf log: {kept:?}");
+}
+
+/// A regression whose steps, after the replay, leave the clone as `steps` made it, run over a
+/// source holding an untracked file. The source must come out unchanged.
+fn switch_after(name: &str, steps: impl FnOnce(&str) -> Vec<String>) -> Ran {
+    let bench = failing_p2(name, "t", "// pass t\n");
+    bench.write("held/tracked.txt", "committed\n");
+    bench.commit();
+    let source = canonical(&bench.repo).to_string_lossy().into_owned();
+    let source = source.strip_prefix(r"\\?\").unwrap_or(&source).to_string();
+    let mut all = vec![replay_step("1", "doc.json", &[])];
+    all.extend(steps(&source));
+    bench.configure(&replay_config(&all));
+    bench.write(P2, "// fail t\n");
+    bench.write("untracked.txt", "of the operator\n");
+    let before = bench.everything();
+    let ran = bench.run(&["gate", "--files", P2]);
+    assert_eq!(before, bench.everything(), "the source checkout changed");
+    let lot_file = fs::read_to_string(bench.repo.join(P2)).unwrap();
+    assert_eq!(lot_file, "// fail t\n");
+    ran
+}
+
+#[test]
+fn a_tracked_folder_turned_into_a_link_blocks_the_comparison() {
+    let outside = scratch("switch-outside");
+    fs::write(outside.join("tracked.txt"), "outside\n").unwrap();
+    let target = outside.to_string_lossy().into_owned();
+    let ran = switch_after("linked-folder", |_| {
+        vec![step("junction out", &["link", "held", &target])]
+    });
+    let kept = fs::read_to_string(outside.join("tracked.txt")).unwrap();
+    assert_eq!(kept, "outside\n", "{}", ran.envelope);
+    assert_eq!(
+        failure(&ran, 0),
+        expected("fails", "not-checked", "unknown")
+    );
+    assert!(reasons(&ran).contains("link"), "{}", reasons(&ran));
+}
+
+#[test]
+fn the_switch_to_the_base_follows_neither_a_new_link_nor_a_moved_worktree() {
+    let ran = switch_after("linked-source", |source| {
+        vec![
+            step("junction source", &["link", "to-source", source]),
+            format!(
+                "{{ name = \"worktree\", argv = [\"git\", \"config\", \"core.worktree\", '{source}'] }}"
+            ),
+        ]
+    });
+    assert_eq!(
+        failure(&ran, 0),
+        expected("fails", "green", "regression"),
+        "{}",
+        ran.envelope
+    );
 }

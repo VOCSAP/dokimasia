@@ -1,0 +1,440 @@
+//! What a red replay step is attributed to: each failing test rerun alone on the lot, then on
+//! the base when both sides run over the same dependencies.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use super::{
+    BaselineMode, Context, FailureClass, GateResult, Isolated, Observation, OnBase, Step,
+    StepStatus, TestFailure, substitute,
+};
+use crate::lot::{self, LotManifest};
+use crate::replay::{self, Seen, Verdict};
+use crate::runner::{self, Outcome, Output, Spec};
+use crate::selected_run::FILES;
+use crate::state::LogKind;
+use crate::{clone, temp};
+
+const RERUN_LIMIT: usize = 16 * 1024 * 1024;
+
+/// Under any of these `bun test` prints no line for a test that passes.
+const AGENT_MARKERS: [&str; 4] = ["AGENT", "REPL_ID", "CLAUDECODE", "FORCE_COLOR"];
+
+/// What one replay step leaves to attribute once every step has run.
+pub(super) struct Replayed {
+    step: String,
+    docker: bool,
+    /// The producer ended red by itself and collected everything it ran.
+    attributable: bool,
+    failures: Vec<replay::Failure>,
+}
+
+/// Reads the document a replay step published, decides the step, and keeps the logs of its
+/// red leaves. `existed` is a document that was there before the step.
+pub(super) fn read_step(
+    ctx: &Context,
+    step: &mut Step,
+    document: &Path,
+    existed: bool,
+    result: &mut GateResult,
+    warnings: &mut Vec<String>,
+    logs_only_in_work: &mut bool,
+) -> Option<Replayed> {
+    // Other codes publish nothing the gate may rely on.
+    let code = step.exit.filter(|c| matches!(c, 0 | 1 | 130))?;
+    let read = if existed {
+        Err("already existed before the step".to_string())
+    } else {
+        fs::read(document)
+            .map_err(|e| format!("cannot be read: {e}"))
+            .and_then(|bytes| replay::parse(&bytes).map_err(|e| format!("is refused: {e}")))
+    };
+    let document = match read {
+        Ok(document) => document,
+        Err(why) => {
+            warnings.push(format!(
+                "step {:?}: the result document {why}: no failure is attributed",
+                step.name
+            ));
+            return None;
+        }
+    };
+
+    let leaves = document.leaves();
+    let red = leaves.iter().filter(|l| l.status.is_red()).count();
+    let mut notes: Vec<String> = step.note.take().into_iter().collect();
+    notes.push(format!("{} substeps, {red} red", leaves.len()));
+    let contradicted = match code {
+        0 => document.verdict != Verdict::Pass,
+        1 => document.verdict == Verdict::Pass,
+        _ => false,
+    };
+    if contradicted {
+        notes.push(format!("producer exit {code} contradicts document verdict"));
+        step.status = StepStatus::Fail;
+    }
+    step.note = Some(notes.join("; "));
+
+    for leaf in leaves.iter().filter(|l| l.status.is_red()) {
+        for log in &leaf.logs {
+            keep_log(ctx, &step.name, &leaf.id, Path::new(log), result, warnings)
+                .unwrap_or_else(|| *logs_only_in_work = true);
+        }
+    }
+
+    Some(Replayed {
+        step: step.name.clone(),
+        docker: step.argv.iter().any(|a| a == "--docker"),
+        attributable: code == 1 && document.verdict == Verdict::Fail && document.complete,
+        failures: document.failures,
+    })
+}
+
+/// Copies a log of a red leaf under `runs/`. Only a file of the work directory is taken: the
+/// path comes from the document. `None` when the log stays only there.
+fn keep_log(
+    ctx: &Context,
+    step: &str,
+    leaf: &str,
+    log: &Path,
+    result: &mut GateResult,
+    warnings: &mut Vec<String>,
+) -> Option<()> {
+    let (Ok(found), Ok(work)) = (log.canonicalize(), ctx.work.canonicalize()) else {
+        return Some(());
+    };
+    if !found.starts_with(&work) || !found.is_file() {
+        return Some(());
+    }
+    let name = found.file_name()?.to_string_lossy().into_owned();
+    let kept = ctx
+        .files
+        .log(LogKind::Step, &format!("{step}/{leaf}/{name}"));
+    match fs::copy(&found, &kept) {
+        Ok(_) => {
+            result.logs.push(kept.to_string_lossy().into_owned());
+            Some(())
+        }
+        Err(e) => {
+            warnings.push(format!(
+                "log of {leaf:?} not copied to {} ({e}); it stays in the kept work directory",
+                kept.display()
+            ));
+            None
+        }
+    }
+}
+
+/// Fills `result.failures` and `result.baseline`. Never changes the verdict of the gate.
+pub(super) fn attribute(
+    ctx: &Context,
+    manifest: Option<&LotManifest>,
+    replays: Vec<Replayed>,
+    deadline: Option<Instant>,
+    result: &mut GateResult,
+) {
+    let mut reasons = BTreeSet::new();
+    let rerun_argv = ctx
+        .gated
+        .config
+        .gate
+        .as_ref()
+        .map_or(&[][..], |g| &g.rerun_argv);
+    let mut alone: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+
+    for replayed in replays {
+        if replayed.failures.is_empty() {
+            continue;
+        }
+        let blocked = if result.baseline.mode == BaselineMode::None {
+            Some("baseline none: no rerun".to_string())
+        } else if !replayed.attributable {
+            Some(format!(
+                "step {:?}: red or incomplete beyond its own failures, none is rerun",
+                replayed.step
+            ))
+        } else if replayed.docker {
+            Some(format!(
+                "step {:?}: run with --docker, a host rerun is another environment",
+                replayed.step
+            ))
+        } else if rerun_argv.is_empty() {
+            Some("no gate.rerun_argv: failures are not rerun".to_string())
+        } else {
+            None
+        };
+        for failure in &replayed.failures {
+            // Two tests of one file under one name cannot be told apart in a rerun.
+            let homonyms = replayed
+                .failures
+                .iter()
+                .filter(|f| f.file == failure.file && f.name == failure.name)
+                .count();
+            if let Some(file) = &failure.file
+                && blocked.is_none()
+                && homonyms == 1
+                && in_clone(ctx, file)
+            {
+                alone
+                    .entry(file.clone())
+                    .or_default()
+                    .push(result.failures.len());
+            }
+            result.failures.push(TestFailure {
+                step: replayed.step.clone(),
+                file: failure.file.clone(),
+                name: failure.name.clone(),
+                error_lines: failure.error_lines.clone(),
+                isolated: Isolated::NotRun,
+                on_base: OnBase::NotChecked,
+                observation: None,
+                class: FailureClass::Unknown,
+            });
+        }
+        reasons.extend(blocked);
+    }
+
+    let mut reproduced: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (file, failures) in alone {
+        let reporter = match rerun(ctx, rerun_argv, &file, deadline) {
+            Ok(reporter) => reporter,
+            Err(why) => {
+                reasons.insert(why);
+                continue;
+            }
+        };
+        for at in failures {
+            let failure = &mut result.failures[at];
+            match replay::seen(&reporter, &failure.name) {
+                Seen::Passed => {
+                    failure.isolated = Isolated::Passes;
+                    failure.observation = Some(Observation::PassesAlone);
+                }
+                Seen::Failed => {
+                    failure.isolated = Isolated::Fails;
+                    reproduced.entry(file.clone()).or_default().push(at);
+                }
+                Seen::Unread => {}
+            }
+        }
+    }
+
+    let unequal = unequal_dependencies(ctx, manifest, result);
+    let mut compared = false;
+    if !reproduced.is_empty() {
+        match unequal.map_or_else(|| switch_to_base(ctx, &result.base), Err) {
+            Err(why) => {
+                reasons.insert(why);
+            }
+            Ok(()) => {
+                for (file, failures) in reproduced {
+                    // A test file the base does not have has nothing to compare with.
+                    if !in_clone(ctx, &file) {
+                        continue;
+                    }
+                    let reporter = match rerun(ctx, rerun_argv, &file, deadline) {
+                        Ok(reporter) => reporter,
+                        Err(why) => {
+                            reasons.insert(why);
+                            continue;
+                        }
+                    };
+                    compared = true;
+                    for at in failures {
+                        let failure = &mut result.failures[at];
+                        (failure.on_base, failure.class) =
+                            match replay::seen(&reporter, &failure.name) {
+                                Seen::Failed => (OnBase::Red, FailureClass::PreExisting),
+                                Seen::Passed => (OnBase::Green, FailureClass::Regression),
+                                Seen::Unread => continue,
+                            };
+                    }
+                }
+            }
+        }
+    }
+
+    if result.failures.is_empty() && reasons.is_empty() {
+        return;
+    }
+    if !compared && reasons.is_empty() {
+        reasons.insert("no failure could be compared with the base".to_string());
+    }
+    let count = |class| {
+        let of_class = result.failures.iter().filter(|f| f.class == class);
+        of_class.count() as u32
+    };
+    result.baseline.regressions = count(FailureClass::Regression);
+    result.baseline.pre_existing = count(FailureClass::PreExisting);
+    result.baseline.unknown = count(FailureClass::Unknown);
+    let not_run = result
+        .failures
+        .iter()
+        .filter(|f| f.isolated == Isolated::NotRun);
+    result.baseline.not_checked = not_run.count() as u32;
+    result.baseline.comparison_valid = compared;
+    result.baseline.reasons = reasons.into_iter().collect();
+}
+
+fn in_clone(ctx: &Context, file: &str) -> bool {
+    lot::confined_path(&ctx.clone_project(), file)
+        .is_ok_and(|path| path.is_some_and(|p| p.is_file()))
+}
+
+/// Why the base would not run over the dependencies of the lot. The installs are not redone
+/// there, so a lot that changes what defines them cannot be compared.
+fn unequal_dependencies(
+    ctx: &Context,
+    manifest: Option<&LotManifest>,
+    result: &mut GateResult,
+) -> Option<String> {
+    let config = ctx.gated.config;
+    let stamps = config.mirror.as_ref().map_or(&[][..], |m| &m.stamp_files);
+    let pins = config
+        .toolchain
+        .iter()
+        .filter_map(|t| t.equals_file.as_ref());
+    let defining: Vec<&String> = stamps.iter().chain(pins).collect();
+    let changed = manifest
+        .iter()
+        .flat_map(|m| &m.files)
+        .find(|f| defining.iter().any(|d| **d == f.path));
+    result.baseline.deps_from_lot = changed.is_some();
+    match changed {
+        Some(file) => Some(format!(
+            "the lot changes {}: the base dependencies differ",
+            file.path
+        )),
+        None if stamps.is_empty() => {
+            Some("no mirror.stamp_files: dependency equivalence unknown".to_string())
+        }
+        None => None,
+    }
+}
+
+/// Puts the clone back on the base. Both folders are named to git, and checked to be plain
+/// folders: a step may have pointed the worktree or the git dir at the source.
+fn switch_to_base(ctx: &Context, base: &str) -> Result<(), String> {
+    let repo = ctx.repo();
+    let git_dir = repo.join(".git");
+    for dir in [&repo, &git_dir] {
+        let plain = fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !temp::is_link(&m));
+        if !plain {
+            return Err(format!(
+                "{} is no longer a plain folder: not compared",
+                dir.display()
+            ));
+        }
+    }
+    if let Some(link) = linked_folder(ctx, &repo, base)? {
+        return Err(format!(
+            "{} is a link a step put over a tracked folder: not compared",
+            link.display()
+        ));
+    }
+    let joined = |flag: &str, path: &Path| {
+        let mut argument = OsString::from(flag);
+        argument.push(path);
+        argument
+    };
+    let fixed: Vec<OsString> = vec![
+        "-c".into(),
+        joined("core.hooksPath=", &ctx.work.join("no-hooks")),
+        "-c".into(),
+        "core.fsmonitor=false".into(),
+        "-C".into(),
+        repo.clone().into_os_string(),
+        joined("--git-dir=", &git_dir),
+        joined("--work-tree=", &repo),
+    ];
+    for command in [
+        &["checkout", "-q", "-f", "--detach", base][..],
+        &["clean", "-q", "-ffd"][..],
+    ] {
+        let mut argv = fixed.clone();
+        argv.extend(command.iter().map(OsString::from));
+        clone::git(
+            ctx.work,
+            &ctx.tmp(),
+            &argv,
+            super::CAPTURE_LIMIT,
+            ctx.cancel,
+        )
+        .map_err(|f| format!("cannot put the clone on the base: {}", f.reason))?;
+    }
+    Ok(())
+}
+
+/// A link standing where the index or the base has a folder. A checkout writes and removes
+/// through it, a Windows junction included.
+fn linked_folder(ctx: &Context, repo: &Path, base: &str) -> Result<Option<PathBuf>, String> {
+    let mut folders = BTreeSet::new();
+    for listing in [
+        &["ls-files", "-z"][..],
+        &["ls-tree", "-r", "-z", "--name-only", base][..],
+    ] {
+        let mut argv: Vec<OsString> = vec!["-C".into(), repo.into()];
+        argv.extend(listing.iter().map(OsString::from));
+        let listed = clone::git(ctx.work, &ctx.tmp(), &argv, RERUN_LIMIT, ctx.cancel)
+            .map_err(|f| format!("cannot list the clone: {}", f.reason))?;
+        for path in String::from_utf8_lossy(&listed).split_terminator('\0') {
+            let above = Path::new(path).ancestors().skip(1);
+            folders.extend(above.map(Path::to_path_buf));
+        }
+    }
+    Ok(folders
+        .into_iter()
+        .map(|folder| repo.join(folder))
+        .find(|folder| fs::symlink_metadata(folder).is_ok_and(|m| temp::is_link(&m))))
+}
+
+/// The reporter lines of `file` run alone, or why there are none to read.
+fn rerun(
+    ctx: &Context,
+    rerun_argv: &[String],
+    file: &str,
+    deadline: Option<Instant>,
+) -> Result<String, String> {
+    const SPENT: &str = "gate timeout_min reached: reruns stopped";
+    let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+    if remaining.is_some_and(|r| r.is_zero()) {
+        return Err(SPENT.to_string());
+    }
+    if ctx.cancel.is_cancelled() {
+        return Err("interrupted: reruns stopped".to_string());
+    }
+    let work = ctx.work.to_string_lossy();
+    let argv = rerun_argv.iter().map(|a| {
+        // A bare path is a name filter to some runners.
+        if a == FILES {
+            OsString::from(format!("./{file}"))
+        } else {
+            OsString::from(substitute(a, &work))
+        }
+    });
+    let cwd = ctx.clone_project();
+    ctx.confine(&cwd)?;
+    let mut env = ctx.child_env();
+    env.purge_exact
+        .extend(AGENT_MARKERS.iter().map(|m| m.to_string()));
+    let spec = Spec {
+        argv: argv.collect(),
+        cwd,
+        env,
+        timeout: remaining,
+        output: Output::Capture { limit: RERUN_LIMIT },
+    };
+    let run = runner::run(&spec, ctx.cancel);
+    match run.outcome {
+        Outcome::Exited { .. } if run.capture_truncated => {
+            Err(format!("rerun of {file}: output truncated"))
+        }
+        Outcome::Exited { .. } => Ok(String::from_utf8_lossy(&run.stderr).into_owned()),
+        Outcome::TimedOut => Err(SPENT.to_string()),
+        Outcome::Interrupted => Err("interrupted: reruns stopped".to_string()),
+        Outcome::SpawnFailed { reason } => Err(format!("rerun of {file}: {reason}")),
+    }
+}

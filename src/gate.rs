@@ -8,23 +8,27 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::clone::{self, git_path, plain_relative};
-use crate::config::{self, Config, md5_hex};
+use crate::config::{self, Config, Report, md5_hex};
 use crate::contract::{
     self, Cleanup, CleanupStatus, Envelope, ExitCode, Failure, Project, SUMMARY_LINES, TOOL_VERSION,
 };
 use crate::git_source::Source;
 use crate::lot::{self, FileState, LotManifest};
 use crate::runner::{self, Cancel, EnvPolicy, Outcome, Output, Spec};
+use crate::selected_run::FILES;
 use crate::state::{self, LogKind, RunFiles, RunState};
 use crate::temp::{self, WorkDir};
 use crate::{cli, doctor, lock, user_config};
 
 pub use crate::clone::{LotRequest, LotSource, ToolchainCheck};
 
+mod attribution;
+
 pub const KIND: &str = "gate";
 
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(60);
 const CAPTURE_LIMIT: usize = 64 * 1024;
+const FAILURES_SHOWN: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
@@ -173,6 +177,8 @@ struct Planned {
     argv: Vec<String>,
     cwd: String,
     env: BTreeMap<String, String>,
+    /// Where a replay step publishes its result document, before `{work}` is substituted.
+    document: Option<String>,
 }
 
 fn usage(reason: impl Into<String>) -> Failure {
@@ -198,15 +204,34 @@ fn plan(config: &Config) -> Result<Vec<Planned>, Failure> {
             argv: i.argv.clone(),
             cwd: i.cwd.clone(),
             env: BTreeMap::new(),
+            document: None,
         });
-    let steps = config.gate.iter().flat_map(|g| &g.steps).map(|s| Planned {
-        name: s.name.clone(),
-        kind: StepKind::Gate,
-        argv: s.argv.clone(),
-        cwd: s.cwd.clone(),
-        env: s.env.clone(),
-    });
-    let planned: Vec<Planned> = installs.chain(steps).collect();
+    let mut planned: Vec<Planned> = installs.collect();
+    if let Some(gate) = &config.gate {
+        for s in &gate.steps {
+            let document = match s.report {
+                Report::CiReplayJson => Some(document_path(s)?),
+                Report::ExitCode | Report::BunLog => None,
+            };
+            planned.push(Planned {
+                name: s.name.clone(),
+                kind: StepKind::Gate,
+                argv: s.argv.clone(),
+                cwd: s.cwd.clone(),
+                env: s.env.clone(),
+                document,
+            });
+        }
+        let rerun = &gate.rerun_argv;
+        if planned.iter().any(|p| p.document.is_some())
+            && !rerun.is_empty()
+            && !rerun.iter().skip(1).any(|a| a == FILES)
+        {
+            return Err(usage(format!(
+                "gate.rerun_argv: needs a program and a {FILES} argument"
+            )));
+        }
+    }
     for p in &planned {
         if !plain_relative(&p.cwd) {
             return Err(usage(format!(
@@ -216,6 +241,33 @@ fn plan(config: &Config) -> Result<Vec<Planned>, Failure> {
         }
     }
     Ok(planned)
+}
+
+/// The path after `--json`, which must be a new one of this run: under `{work}`.
+fn document_path(step: &config::Step) -> Result<String, Failure> {
+    let path = step
+        .argv
+        .iter()
+        .position(|a| a == "--json")
+        .and_then(|at| step.argv.get(at + 1))
+        .ok_or_else(|| {
+            usage(format!(
+                "step {:?}: report = \"ci-replay-json\" needs --json <path> in its argv",
+                step.name
+            ))
+        })?;
+    let under_work = path
+        .strip_prefix("{work}")
+        .and_then(|rest| rest.strip_prefix(['/', '\\']))
+        .is_some_and(plain_relative);
+    if under_work {
+        Ok(path.clone())
+    } else {
+        Err(usage(format!(
+            "step {:?}: the --json path {path:?} must be under {{work}}",
+            step.name
+        )))
+    }
 }
 
 fn carry_names(config: &Config) -> Result<Vec<String>, Failure> {
@@ -580,6 +632,10 @@ fn execute(
     if ran.complete {
         harvest(ctx, warnings);
     }
+    // A step that left the clone leaves nothing safe to run in it.
+    if ran.code != ExitCode::Integrity {
+        attribution::attribute(ctx, manifest, ran.replays, ran.deadline, result);
+    }
     Ok((ran.code, ran.logs_only_in_work))
 }
 
@@ -758,6 +814,9 @@ struct StepsRun {
     complete: bool,
     /// A log of a step that did not pass could not be copied under `runs/`.
     logs_only_in_work: bool,
+    replays: Vec<attribution::Replayed>,
+    /// End of the `timeout_min` budget, which the reruns share.
+    deadline: Option<Instant>,
 }
 
 fn run_steps(
@@ -771,6 +830,7 @@ fn run_steps(
     let mut stopped: Option<&'static str> = None;
     let (mut interrupted, mut spawn_failed, mut escaped) = (false, false, false);
     let mut logs_only_in_work = false;
+    let mut replays = Vec::new();
     for p in planned {
         let argv: Vec<String> = p.argv.iter().map(|a| substitute(a, &work)).collect();
         let cwd = ctx.clone_project().join(&p.cwd);
@@ -823,6 +883,14 @@ fn run_steps(
             timeout: remaining,
             output: Output::Log(log.clone()),
         };
+        let document = p
+            .document
+            .as_ref()
+            .map(|d| PathBuf::from(substitute(d, &work)));
+        // Left there by an earlier run of an adopted work directory, it says nothing of this one.
+        let existed = document
+            .as_ref()
+            .is_some_and(|d| fs::symlink_metadata(d).is_ok());
         let run = runner::run(&spec, ctx.cancel);
         step.duration_s = run.duration.as_secs_f64();
         match run.outcome {
@@ -854,6 +922,17 @@ fn run_steps(
         if run.log_truncated {
             step.note
                 .get_or_insert_with(|| format!("log truncated at {} bytes", runner::LOG_LIMIT));
+        }
+        if let Some(document) = &document {
+            replays.extend(attribution::read_step(
+                ctx,
+                &mut step,
+                document,
+                existed,
+                result,
+                warnings,
+                &mut logs_only_in_work,
+            ));
         }
         if step.status != StepStatus::Pass {
             if p.kind == StepKind::Install && stopped.is_none() {
@@ -896,6 +975,8 @@ fn run_steps(
         code,
         complete: stopped.is_none(),
         logs_only_in_work,
+        replays,
+        deadline,
     }
 }
 
@@ -988,6 +1069,7 @@ fn summary(e: &Envelope<GateResult>, files: &RunFiles) -> Vec<String> {
         }
         lines.push(text);
     }
+    lines.extend(failure_lines(r));
     if let Some(reason) = &e.reason {
         lines.push(format!("error  {reason}"));
     }
@@ -1004,6 +1086,52 @@ fn summary(e: &Envelope<GateResult>, files: &RunFiles) -> Vec<String> {
     ));
     lines.push(format!("verdict  {}", files.verdict().display()));
     contract::single_lines(lines)
+}
+
+/// The counts, then the failures themselves, regressions first.
+fn failure_lines(r: &GateResult) -> Vec<String> {
+    if r.failures.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![format!(
+        "failures {} = {} regression, {} pre-existing, {} unknown",
+        r.failures.len(),
+        r.baseline.regressions,
+        r.baseline.pre_existing,
+        r.baseline.unknown
+    )];
+    let mut ordered: Vec<&TestFailure> = r.failures.iter().collect();
+    ordered.sort_by_key(|f| match f.class {
+        FailureClass::Regression => 0,
+        FailureClass::Unknown => 1,
+        FailureClass::PreExisting => 2,
+    });
+    for f in ordered.iter().take(FAILURES_SHOWN) {
+        let (class, said) = match (f.class, f.observation) {
+            (FailureClass::Regression, _) => (
+                "REGRESSION",
+                f.error_lines.first().cloned().unwrap_or_default(),
+            ),
+            (FailureClass::PreExisting, _) => ("PRE-EXISTING", "(red on base too)".to_string()),
+            (FailureClass::Unknown, Some(Observation::PassesAlone)) => {
+                ("UNKNOWN", "(passes alone; cause unproven)".to_string())
+            }
+            (FailureClass::Unknown, None) => ("UNKNOWN", String::new()),
+        };
+        let file = f.file.as_deref().unwrap_or("?");
+        lines.push(
+            format!(" {class} {file} > {}  {said}", f.name)
+                .trim_end()
+                .to_string(),
+        );
+    }
+    if ordered.len() > FAILURES_SHOWN {
+        lines.push(format!(
+            " ... {} more in the verdict",
+            ordered.len() - FAILURES_SHOWN
+        ));
+    }
+    lines
 }
 
 /// The marker line is already printed; the summary takes the remaining lines of the 20.
@@ -1173,6 +1301,7 @@ mod tests {
             argv,
             cwd: ".".to_string(),
             env: BTreeMap::new(),
+            document: None,
         }
     }
 
@@ -1284,6 +1413,136 @@ mod tests {
         let statuses: Vec<StepStatus> = result.steps.iter().map(|s| s.status).collect();
         assert_eq!(statuses, [StepStatus::Timeout, StepStatus::Skipped]);
         assert_eq!(result.logs.len(), 1, "{:?}", result.logs);
+    }
+
+    #[test]
+    fn reruns_past_the_budget_are_not_run_and_leave_the_verdict_alone() {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let top = std::env::temp_dir().join(format!(
+            "dokimasia-unit-{}-{nanos:x}-rerun",
+            std::process::id()
+        ));
+        let (root, work, runs) = (top.join("source"), top.join("work"), top.join("runs"));
+        let repo = work.join("repo");
+        for dir in [&root, &repo, &work.join("logs"), &work.join("tmp"), &runs] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&root)
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let failure = |file: &str| {
+            format!(r#"{{"step":"leaf","file":"{file}","name":"t","error_lines":[]}}"#)
+        };
+        let document = format!(
+            r#"{{"schema_version":1,"verdict":"fail","complete":true,"steps":[{{"id":"leaf","name":"leaf","status":"fail","logs":[],"substeps":[]}}],"failures":[{},{}]}}"#,
+            failure("a.test.ts"),
+            failure("b.test.ts")
+        );
+        fs::write(repo.join("doc.json"), document).unwrap();
+        fs::write(repo.join("a.test.ts"), "// hang\n").unwrap();
+        fs::write(repo.join("b.test.ts"), "// hang\n").unwrap();
+        let probe = probe_exe().to_string_lossy().into_owned();
+        let config = crate::config::parse(
+            format!("schema = 1\n[gate]\nrerun_argv = ['{probe}', 'bun-like', '{{files}}']\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        let project = Project {
+            root: root.to_string_lossy().into_owned(),
+            id: "rerun".to_string(),
+            config_md5: String::new(),
+        };
+        let gated = Gated {
+            root: &root,
+            config: &config,
+            project: &project,
+        };
+        let source = Source::open(&root).unwrap();
+        let files = RunFiles::new(&runs, "20261210T000000-gate-0000");
+        let env = EnvPolicy {
+            inherit: true,
+            ..Default::default()
+        };
+        let cancel = Cancel::new();
+        let ctx = Context {
+            gated: &gated,
+            source: &source,
+            source_top: &root,
+            prefix: Path::new(""),
+            home: &top,
+            files: &files,
+            work: &work,
+            env: &env,
+            cancel: &cancel,
+            carry: &[],
+            budget: Some(Duration::from_secs(5)),
+        };
+        let argv = [&probe, "replay", "1", "doc.json", "--json", "{work}/r.json"];
+        let mut step = planned("replay", argv.map(String::from).to_vec());
+        step.document = Some("{work}/r.json".to_string());
+        let mut result = GateResult {
+            base: String::new(),
+            checkout_head: String::new(),
+            lot: LotInfo {
+                source: LotSource::None,
+                name: None,
+                files: 0,
+                added: Vec::new(),
+                removed: Vec::new(),
+            },
+            toolchain: Vec::new(),
+            steps: Vec::new(),
+            failures: Vec::new(),
+            baseline: Baseline {
+                mode: BaselineMode::RerunFailing,
+                regressions: 0,
+                pre_existing: 0,
+                unknown: 0,
+                not_checked: 0,
+                deps_from_lot: false,
+                comparison_valid: false,
+                reasons: Vec::new(),
+            },
+            isolation: Isolation {
+                work_dir: String::new(),
+                source_git_optional_locks: false,
+                children_cwd_in_source: 0,
+            },
+            logs: Vec::new(),
+        };
+
+        let started = Instant::now();
+        let ran = run_steps(&ctx, &[step], &mut result, &mut Vec::new());
+        attribution::attribute(&ctx, None, ran.replays, ran.deadline, &mut result);
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "a rerun outlived the budget"
+        );
+        assert_eq!(ran.code, ExitCode::Red);
+        assert_eq!(result.steps[0].status, StepStatus::Fail);
+        let attributed: Vec<_> = result
+            .failures
+            .iter()
+            .map(|f| (f.isolated, f.class))
+            .collect();
+        assert_eq!(
+            attributed,
+            [(Isolated::NotRun, FailureClass::Unknown); 2],
+            "{:?}",
+            result.baseline.reasons
+        );
+        assert_eq!(result.baseline.not_checked, 2);
+        assert!(
+            result.baseline.reasons[0].contains("timeout_min"),
+            "{:?}",
+            result.baseline.reasons
+        );
     }
 
     #[test]

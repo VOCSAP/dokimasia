@@ -245,8 +245,12 @@ fn fake_test(files: &[String]) {
 }
 
 /// A stand-in for `bun test`: `// pass`, `// fail <name>`, `// temp` and `// hang` lines of the
-/// given files are what their tests do.
+/// given files are what their tests do. A named pass prints its line, unless the environment is
+/// one under which bun hides it.
 fn bun_like(files: &[String]) {
+    let quiet = ["CLAUDECODE", "AGENT", "REPL_ID"]
+        .iter()
+        .any(|key| env::var_os(key).is_some());
     let (mut pass, mut fail) = (0u32, 0u32);
     for file in files {
         eprintln!("\n{}:", file.trim_start_matches("./"));
@@ -255,7 +259,12 @@ fn bun_like(files: &[String]) {
                 continue;
             };
             match line.split_once(' ').unwrap_or((line, "")) {
-                ("pass", _) => pass += 1,
+                ("pass", name) => {
+                    pass += 1;
+                    if !name.is_empty() && !quiet {
+                        eprintln!("(pass) {name} [1.00ms]");
+                    }
+                }
                 ("fail", name) => {
                     fail += 1;
                     eprintln!("error: {name} broke\n(fail) {name} [1.00ms]");
@@ -393,6 +402,40 @@ fn main() {
             fs::create_dir_all(&dir).expect("scratch dir");
             println!("{}", dir.display());
             println!("created by the test provider");
+        }
+        // A replay step: publishes `rest[1]` at the path after `--json` and exits `rest[0]`.
+        // `{dir}` in the document is the folder of that path; `-` publishes nothing.
+        "replay" => {
+            let dest = PathBuf::from(&rest[3]);
+            if rest[1] != "-" {
+                let dir = dest.parent().expect("parent");
+                let template = fs::read_to_string(&rest[1]).expect("document template");
+                if template.contains("{dir}/leaf.stderr.log") {
+                    fs::write(dir.join("leaf.stderr.log"), "reporter of the leaf\n").expect("log");
+                }
+                let dir = dir.to_string_lossy().replace('\\', "/");
+                fs::write(&dest, template.replace("{dir}", &dir)).expect("document");
+            }
+            std::process::exit(rest[0].parse().expect("exit code"));
+        }
+        // Puts a link to `rest[1]` at `rest[0]`, setting aside what was there.
+        "link" => {
+            let link = Path::new(&rest[0]);
+            if link.exists() {
+                fs::rename(link, format!("{}.aside", rest[0])).expect("set aside");
+            }
+            #[cfg(windows)]
+            {
+                let made = std::process::Command::new("cmd")
+                    .args(["/c", "mklink", "/J"])
+                    .arg(link)
+                    .arg(&rest[1])
+                    .output()
+                    .expect("mklink");
+                assert!(made.status.success(), "mklink {}", link.display());
+            }
+            #[cfg(not(windows))]
+            std::os::unix::fs::symlink(&rest[1], link).expect("symlink");
         }
         "both-streams" => {
             println!("from stdout");

@@ -20,7 +20,7 @@ const DEFAULT_TIMEOUT_S: u32 = 600;
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(60);
 const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 /// The argument of `run_argv` standing for the selected files.
-const FILES: &str = "{files}";
+pub(crate) const FILES: &str = "{files}";
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct RunReport {
