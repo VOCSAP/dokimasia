@@ -124,13 +124,25 @@ pub fn git(
     limit: usize,
     cancel: &Cancel,
 ) -> Result<Vec<u8>, Failure> {
+    git_within(work, tmp, args, limit, None, cancel)
+}
+
+/// `git`, stopped at `left` when that comes before the git timeout.
+pub fn git_within(
+    work: &Path,
+    tmp: &Path,
+    args: &[OsString],
+    limit: usize,
+    left: Option<Duration>,
+    cancel: &Cancel,
+) -> Result<Vec<u8>, Failure> {
     let mut argv = vec![OsString::from("git")];
     argv.extend(args.iter().cloned());
     let spec = Spec {
         argv,
         cwd: work.to_path_buf(),
         env: git_env(tmp),
-        timeout: Some(GIT_TIMEOUT),
+        timeout: Some(left.map_or(GIT_TIMEOUT, |left| left.min(GIT_TIMEOUT))),
         output: Output::Capture { limit },
     };
     let run = runner::run(&spec, cancel);
@@ -262,4 +274,22 @@ pub fn probe_line(output: &str) -> String {
         .find(|line| !line.trim().is_empty())
         .map(|line| line.trim().chars().take(PROBE_LINE_LIMIT).collect())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn a_git_past_the_time_left_is_stopped() {
+        let work = std::env::temp_dir();
+        let args = ["-c", "alias.wait=!sleep 20", "wait"].map(OsString::from);
+        let left = Some(Duration::from_millis(500));
+        let started = Instant::now();
+        let failed = git_within(&work, &work, &args, 1024, left, &Cancel::new()).unwrap_err();
+        assert!(failed.reason.contains("timed out"), "{}", failed.reason);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
 }

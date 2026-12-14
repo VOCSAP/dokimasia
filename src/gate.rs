@@ -1463,10 +1463,29 @@ mod tests {
         fs::write(repo.join("doc.json"), document).unwrap();
         fs::write(repo.join("a.test.ts"), "// hang\n").unwrap();
         fs::write(repo.join("b.test.ts"), "// hang\n").unwrap();
+        fs::write(repo.join("note.txt"), "base\n").unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "base"]);
+        // A switch to the base would write `base` back.
+        fs::write(repo.join("note.txt"), "lot\n").unwrap();
         let probe = probe_exe().to_string_lossy().into_owned();
         let config = crate::config::parse(
-            format!("schema = 1\n[gate]\nrerun_argv = ['{probe}', 'bun-like', '{{files}}']\n")
-                .as_bytes(),
+            format!(
+                "schema = 1\n[mirror]\nstamp_files = ['deps.lock']\n\
+                 [gate]\nrerun_argv = ['{probe}', 'bun-like', '{{files}}']\n"
+            )
+            .as_bytes(),
         )
         .unwrap();
         let project = Project {
@@ -1503,8 +1522,10 @@ mod tests {
         let argv = [&probe, "replay", "1", "doc.json", "--json", "{work}/r.json"];
         let mut step = planned("replay", argv.map(String::from).to_vec());
         step.document = Some("{work}/r.json".to_string());
+        let mut checked = planned("check", vec![probe.clone(), "exit".into(), "1".into()]);
+        checked.rerun_on_base = true;
         let mut result = GateResult {
-            base: String::new(),
+            base: git(&["rev-parse", "HEAD"]),
             checkout_head: String::new(),
             lot: LotInfo {
                 source: LotSource::None,
@@ -1535,7 +1556,7 @@ mod tests {
         };
 
         let started = Instant::now();
-        let ran = run_steps(&ctx, &[step], &mut result, &mut Vec::new());
+        let ran = run_steps(&ctx, &[step, checked], &mut result, &mut Vec::new());
         let code = ran.code;
         attribution::attribute(&ctx, None, ran, &mut result);
         assert!(
@@ -1556,11 +1577,13 @@ mod tests {
             result.baseline.reasons
         );
         assert_eq!(result.baseline.not_checked, 2);
+        assert_eq!(result.baseline.reasons.len(), 1);
         assert!(
             result.baseline.reasons[0].contains("timeout_min"),
             "{:?}",
             result.baseline.reasons
         );
+        assert_eq!(fs::read_to_string(repo.join("note.txt")).unwrap(), "lot\n");
     }
 
     #[test]

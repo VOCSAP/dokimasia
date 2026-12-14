@@ -276,7 +276,7 @@ pub(super) fn attribute(
     let unequal = unequal_dependencies(ctx, manifest, result);
     let mut compared = false;
     if !reproduced.is_empty() || !red_on_lot.is_empty() {
-        match unequal.map_or_else(|| switch_to_base(ctx, &result.base), Err) {
+        match unequal.map_or_else(|| switch_to_base(ctx, &result.base, deadline), Err) {
             Err(why) => {
                 reasons.insert(why);
             }
@@ -381,7 +381,7 @@ fn unequal_dependencies(
 
 /// Puts the clone back on the base. Both folders are named to git, and checked to be plain
 /// folders: a step may have pointed the worktree or the git dir at the source.
-fn switch_to_base(ctx: &Context, base: &str) -> Result<(), String> {
+fn switch_to_base(ctx: &Context, base: &str, deadline: Option<Instant>) -> Result<(), String> {
     let repo = ctx.repo();
     let git_dir = repo.join(".git");
     for dir in [&repo, &git_dir] {
@@ -393,7 +393,7 @@ fn switch_to_base(ctx: &Context, base: &str) -> Result<(), String> {
             ));
         }
     }
-    if let Some(link) = linked_folder(ctx, &repo, base)? {
+    if let Some(link) = linked_folder(ctx, &repo, base, deadline)? {
         return Err(format!(
             "{} is a link a step put over a tracked folder: not compared",
             link.display()
@@ -420,21 +420,32 @@ fn switch_to_base(ctx: &Context, base: &str) -> Result<(), String> {
     ] {
         let mut argv = fixed.clone();
         argv.extend(command.iter().map(OsString::from));
-        clone::git(
-            ctx.work,
-            &ctx.tmp(),
-            &argv,
-            super::CAPTURE_LIMIT,
-            ctx.cancel,
-        )
-        .map_err(|f| format!("cannot put the clone on the base: {}", f.reason))?;
+        let doing = "put the clone on the base";
+        git_before(ctx, deadline, &argv, super::CAPTURE_LIMIT, doing)?;
     }
     Ok(())
 }
 
+fn git_before(
+    ctx: &Context,
+    deadline: Option<Instant>,
+    argv: &[OsString],
+    limit: usize,
+    doing: &str,
+) -> Result<Vec<u8>, String> {
+    let left = budget(ctx, deadline)?;
+    clone::git_within(ctx.work, &ctx.tmp(), argv, limit, left, ctx.cancel)
+        .map_err(|f| format!("cannot {doing}: {}", f.reason))
+}
+
 /// A link standing where the index or the base has a folder. A checkout writes and removes
 /// through it, a Windows junction included.
-fn linked_folder(ctx: &Context, repo: &Path, base: &str) -> Result<Option<PathBuf>, String> {
+fn linked_folder(
+    ctx: &Context,
+    repo: &Path,
+    base: &str,
+    deadline: Option<Instant>,
+) -> Result<Option<PathBuf>, String> {
     let mut folders = BTreeSet::new();
     for listing in [
         &["ls-files", "-z"][..],
@@ -442,8 +453,7 @@ fn linked_folder(ctx: &Context, repo: &Path, base: &str) -> Result<Option<PathBu
     ] {
         let mut argv: Vec<OsString> = vec!["-C".into(), repo.into()];
         argv.extend(listing.iter().map(OsString::from));
-        let listed = clone::git(ctx.work, &ctx.tmp(), &argv, RERUN_LIMIT, ctx.cancel)
-            .map_err(|f| format!("cannot list the clone: {}", f.reason))?;
+        let listed = git_before(ctx, deadline, &argv, RERUN_LIMIT, "list the clone")?;
         for path in String::from_utf8_lossy(&listed).split_terminator('\0') {
             let above = Path::new(path).ancestors().skip(1);
             folders.extend(above.map(Path::to_path_buf));
@@ -594,6 +604,18 @@ mod tests {
             carry: &[],
             budget: None,
             log_room: Cell::new(LOG_TOTAL_LIMIT),
+        });
+    }
+
+    #[test]
+    fn no_git_starts_once_the_budget_is_spent() {
+        let top = folder("spent-budget");
+        with_context(&top, |ctx| {
+            // Without its work directory, a git that starts fails for that and not for the budget.
+            fs::rename(ctx.work, top.join("moved")).unwrap();
+            let spent = Some(Instant::now());
+            let listed = git_before(ctx, spent, &["--version".into()], 64, "list the clone");
+            assert_eq!(listed, Err(SPENT.to_string()));
         });
     }
 
