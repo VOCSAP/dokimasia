@@ -57,6 +57,16 @@ impl EnvPolicy {
         env
     }
 
+    /// Makes `keys` neither inherited nor set.
+    pub(crate) fn unset(&mut self, keys: &[&str]) {
+        self.set.retain(|(set, _)| {
+            let set = set.to_string_lossy();
+            !keys.iter().any(|key| key_eq(&set, key))
+        });
+        self.purge_exact
+            .extend(keys.iter().map(|key| key.to_string()));
+    }
+
     fn purged(&self, key: &OsStr) -> bool {
         let key = key.to_string_lossy();
         self.purge_prefixes.iter().any(|prefix| {
@@ -658,6 +668,18 @@ mod tests {
             .iter()
             .map(|(k, v)| (OsString::from(k), OsString::from(v)))
             .collect()
+    }
+
+    #[test]
+    fn unset_keys_are_neither_inherited_nor_set() {
+        let mut policy = EnvPolicy {
+            inherit: true,
+            set: vec![("Marker".into(), "1".into())],
+            ..EnvPolicy::default()
+        };
+        policy.unset(&[if cfg!(windows) { "MARKER" } else { "Marker" }]);
+        let parent = [("Marker".into(), "2".into()), ("Kept".into(), "3".into())];
+        assert_eq!(policy.resolve(parent), [("Kept".into(), "3".into())]);
     }
 
     #[test]

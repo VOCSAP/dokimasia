@@ -445,6 +445,7 @@ fn rerun_step(ctx: &Context, mut spec: Spec, deadline: Option<Instant>) -> Resul
     spec.timeout = budget(ctx, deadline)?;
     // The log of the run on the lot is at the path the spec names.
     spec.output = Output::Discard;
+    spec.env.unset(&AGENT_MARKERS);
     ctx.confine(&spec.cwd)?;
     match runner::run(&spec, ctx.cancel).outcome {
         Outcome::Exited { code } => Ok(code != 0),
@@ -473,8 +474,7 @@ fn rerun(
     let cwd = ctx.clone_project();
     ctx.confine(&cwd)?;
     let mut env = ctx.child_env();
-    env.purge_exact
-        .extend(AGENT_MARKERS.iter().map(|m| m.to_string()));
+    env.unset(&AGENT_MARKERS);
     let spec = Spec {
         argv: argv.collect(),
         cwd,

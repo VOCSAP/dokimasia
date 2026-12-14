@@ -1665,6 +1665,44 @@ fn a_red_step_is_not_rerun_on_a_base_it_cannot_be_compared_with() {
     assert!(reasons(&ran).contains("deps.lock"), "{}", reasons(&ran));
 }
 
+#[test]
+fn no_rerun_runs_under_an_agent_marker_inherited_or_configured() {
+    // Exits 1 under the marker: a step rerun that still sees it is red on the base too.
+    let check = step("check", &["env-or-fail", "CLAUDECODE"])
+        .replace(" }", ", rerun_on_base = true }");
+    let with_step_env = check.replace(" }", ", env = { CLAUDECODE = '1' } }");
+    let config = |check: &str| {
+        replay_config(&[replay_step("1", "doc.json", &[]), check.to_string()])
+    };
+    let cases = [
+        ("inherited", config(&check), Some(("CLAUDECODE", "1"))),
+        (
+            "project",
+            format!("[env]\nset = {{ CLAUDECODE = \"1\" }}\n{}", config(&check)),
+            None,
+        ),
+        ("step", config(&with_step_env), None),
+    ];
+    for (name, config, inherited) in cases {
+        let bench = Bench::replay(
+            &format!("marker-{name}"),
+            &config,
+            &document("fail", true, &[(Some(P2), "t")]),
+            &[(P2, "// pass t\n")],
+        );
+        bench.write(P2, "// fail t\n");
+        let ran = bench.run_env(&["gate", "--files", P2], inherited.as_slice());
+        assert_eq!(statuses(&ran)[2].1, "fail", "{name}: {}", ran.envelope);
+        assert_eq!(
+            failure(&ran, 0),
+            expected("fails", "green", "regression"),
+            "{name}: {}",
+            ran.envelope
+        );
+        assert!(!note(&ran, 2).contains("base"), "{name}: {}", ran.envelope);
+    }
+}
+
 /// A regression whose steps, after the replay, leave the clone as `steps` made it, run over a
 /// source holding an untracked file. The source must come out unchanged.
 fn switch_after(name: &str, steps: impl FnOnce(&str) -> Vec<String>) -> Ran {
