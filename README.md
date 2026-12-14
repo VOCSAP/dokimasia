@@ -28,7 +28,7 @@ Each failing test is rerun alone with `rerun_argv`, at the project root, then, w
 
 How a rerun test ended is read from its own `(pass)` or `(fail)` line, never from the exit code, so two tests of one file under one name, and a name holding a line break, stay `unknown`. The class never changes the exit code of the gate, and the reruns share `timeout_min` with the steps.
 
-The installs are not redone on the base. Nothing is compared when the lot changes a `mirror.stamp_files` entry or a toolchain `equals_file`, or when no stamp file is declared. `baseline.reasons` says why.
+The installs are not redone on the base. Nothing is compared when the lot changes a `mirror.stamp_files` entry or a toolchain `equals_file`, or when no stamp file is declared. Nothing is compared either when a step left a link inside the git dir of the clone or over a tracked folder. `baseline.reasons` says why.
 
 `rerun_on_base = true` on a step read by its exit code runs that step again on the base when it is red, and notes `red on base too`. It is not counted among the failures.
 

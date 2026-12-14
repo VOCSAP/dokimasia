@@ -393,6 +393,12 @@ fn switch_to_base(ctx: &Context, base: &str, deadline: Option<Instant>) -> Resul
             ));
         }
     }
+    if let Some(link) = link_inside(&git_dir)? {
+        return Err(format!(
+            "{} is a link a step put in the git dir: not compared",
+            link.display()
+        ));
+    }
     if let Some(link) = linked_folder(ctx, &repo, base, deadline)? {
         return Err(format!(
             "{} is a link a step put over a tracked folder: not compared",
@@ -436,6 +442,24 @@ fn git_before(
     let left = budget(ctx, deadline)?;
     clone::git_within(ctx.work, &ctx.tmp(), argv, limit, left, ctx.cancel)
         .map_err(|f| format!("cannot {doing}: {}", f.reason))
+}
+
+/// The first link under `folder`. Git appends to a reflog in place, so through a link there.
+fn link_inside(folder: &Path) -> Result<Option<PathBuf>, String> {
+    let unread = |e: io::Error| format!("cannot list {}: {e}", folder.display());
+    for entry in fs::read_dir(folder).map_err(unread)? {
+        let path = entry.map_err(unread)?.path();
+        let meta = fs::symlink_metadata(&path).map_err(unread)?;
+        if temp::is_link(&meta) {
+            return Ok(Some(path));
+        }
+        if meta.is_dir()
+            && let Some(link) = link_inside(&path)?
+        {
+            return Ok(Some(link));
+        }
+    }
+    Ok(None)
 }
 
 /// A link standing where the index or the base has a folder. A checkout writes and removes

@@ -1783,6 +1783,48 @@ fn a_tracked_folder_turned_into_a_link_blocks_the_comparison() {
     assert!(reasons(&ran).contains("link"), "{}", reasons(&ran));
 }
 
+/// Runs the switch with `link`, in the clone, pointing at an untracked file of the source.
+fn switch_over_a_file_link(name: &str, link: &str) -> Ran {
+    // With HEAD moved, the switch back writes its reflog.
+    let commit = "{ name = \"commit\", argv = ['git', '-c', 'user.name=t', '-c', \
+                  'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'step'] }";
+    let mut marker = PathBuf::new();
+    let ran = switch_after(name, |source| {
+        marker = Path::new(source).join("untracked.txt");
+        let link = step("link a file", &["link", link, marker.to_str().unwrap()]);
+        vec![commit.to_string(), link]
+    });
+    let kept = fs::read_to_string(&marker).unwrap();
+    assert_eq!(kept, "of the operator\n", "{}", ran.envelope);
+    ran
+}
+
+#[test]
+fn a_tracked_file_turned_into_a_link_is_not_written_through() {
+    let ran = switch_over_a_file_link("linked-file", "held/tracked.txt");
+    assert_eq!(
+        failure(&ran, 0),
+        expected("fails", "green", "regression"),
+        "{}",
+        ran.envelope
+    );
+    let replaced = work_dir(&ran).join("repo").join("held").join("tracked.txt");
+    assert!(!fs::symlink_metadata(replaced).unwrap().is_symlink());
+}
+
+#[test]
+fn a_link_inside_the_git_dir_of_the_clone_blocks_the_comparison() {
+    // Git appends to a reflog in place.
+    let ran = switch_over_a_file_link("linked-reflog", ".git/logs/HEAD");
+    assert_eq!(
+        failure(&ran, 0),
+        expected("fails", "not-checked", "unknown"),
+        "{}",
+        ran.envelope
+    );
+    assert!(reasons(&ran).contains("link"), "{}", reasons(&ran));
+}
+
 #[test]
 fn the_switch_to_the_base_follows_neither_a_new_link_nor_a_moved_worktree() {
     let ran = switch_after("linked-source", |source| {
