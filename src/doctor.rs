@@ -16,6 +16,8 @@ use crate::user_config::{self, Scratch};
 pub struct Check {
     pub name: String,
     pub ok: bool,
+    /// Fails nothing, yet is not a clean result.
+    pub warn: bool,
     pub detail: String,
 }
 
@@ -42,12 +44,12 @@ impl Report {
         self.checks
             .iter()
             .map(|c| {
-                format!(
-                    "{} {:<22} {}",
-                    if c.ok { "ok  " } else { "FAIL" },
-                    c.name,
-                    c.detail
-                )
+                let state = match (c.ok, c.warn) {
+                    (false, _) => "FAIL",
+                    (true, true) => "WARN",
+                    (true, false) => "ok  ",
+                };
+                format!("{state} {:<22} {}", c.name, c.detail)
             })
             .collect()
     }
@@ -105,7 +107,7 @@ pub fn run(
                 Err(f) => check("version", false, f.reason),
             });
             if !p.config.has_gate_step() {
-                checks.push(check("gate", true, config::NO_GATE_STEP));
+                checks.push(warning("gate", config::NO_GATE_STEP));
             }
             for t in &p.config.toolchain {
                 checks.push(toolchain(p.root, t, probe));
@@ -163,7 +165,15 @@ fn check(name: &str, ok: bool, detail: impl Into<String>) -> Check {
     Check {
         name: name.to_string(),
         ok,
+        warn: false,
         detail: detail.into(),
+    }
+}
+
+fn warning(name: &str, detail: impl Into<String>) -> Check {
+    Check {
+        warn: true,
+        ..check(name, true, detail)
     }
 }
 
@@ -462,6 +472,27 @@ mod tests {
             &fake(&[], vec![]),
         );
         assert!(!by_name(&r, "scratch provider").ok);
+    }
+
+    #[test]
+    fn a_config_without_a_gate_step_warns_and_fails_nothing() {
+        let gate_lines = |extra: &str| {
+            let c = config(extra);
+            let project = Project {
+                root: Path::new("/path/to/project"),
+                config: &c,
+            };
+            let r = run(Ok(Some(&project)), &absent(), &fake(&[], vec![]));
+            assert_eq!(r.exit_code(), ExitCode::Green, "{extra:?}");
+            let mut lines = r.summary();
+            lines.retain(|l| l.contains("[gate].steps"));
+            lines
+        };
+        let warned = gate_lines("");
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(warned[0].starts_with("WARN gate "), "{warned:?}");
+        let step = "[gate]\nsteps = [{ name = \"s\", argv = [\"t\"] }]";
+        assert_eq!(gate_lines(step), Vec::<String>::new());
     }
 
     #[test]

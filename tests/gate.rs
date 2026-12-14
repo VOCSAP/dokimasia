@@ -1165,24 +1165,29 @@ fn a_config_without_a_gate_step_is_refused_before_any_run_and_doctor_says_so() {
         assert_eq!(ran.code, 2, "{config:?}: {}", ran.envelope);
         let reason = ran.envelope["reason"].as_str().unwrap();
         assert!(reason.contains("[gate].steps"), "{config:?}: {reason}");
-        for made in ["runs", "work"] {
+        for made in ["runs", "work", "gate.lock", "gate.lock.json"] {
             assert!(!bench.home.join(made).exists(), "{config:?}: {made}");
         }
 
         let doctor = bench.run(&["doctor"]);
         assert!(
-            doctor.stdout.iter().any(|l| l.contains("[gate].steps")),
+            doctor
+                .stdout
+                .iter()
+                .any(|l| l.starts_with("WARN gate ") && l.contains("[gate].steps")),
             "{config:?}: {:?}",
             doctor.stdout
         );
+        assert_eq!(gate_check(&doctor).unwrap()["warn"], true, "{config:?}");
     }
     bench.configure(&one_step());
     let doctor = bench.run(&["doctor"]);
-    assert!(
-        !doctor.stdout.iter().any(|l| l.contains("[gate].steps")),
-        "{:?}",
-        doctor.stdout
-    );
+    assert_eq!(gate_check(&doctor), None);
+}
+
+fn gate_check(doctor: &Ran) -> Option<&Value> {
+    let checks = doctor.envelope["result"]["checks"].as_array().unwrap();
+    checks.iter().find(|c| c["name"] == "gate")
 }
 
 #[test]
