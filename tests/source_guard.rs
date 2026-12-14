@@ -15,7 +15,7 @@ const CONFIG: &str = "schema = 1\n\
     [ci]\nprovider = \"github\"\nworkflows = ['build']\n";
 
 /// Every command that writes under the state home.
-const COMMANDS: [&[&str]; 7] = [
+const COMMANDS: [&[&str]; 8] = [
     &["doctor"],
     &["lot", "freeze", "one", "a.txt"],
     &["lot", "check", "one"],
@@ -23,6 +23,7 @@ const COMMANDS: [&[&str]; 7] = [
     &["mutate", "--mutant", "a.txt:alpha=>beta", "--test", "t"],
     &["affected", "a.txt"],
     &["ci", "status"],
+    &["mirror", "drop"],
 ];
 
 fn git(repo: &Path, args: &[&str]) -> String {

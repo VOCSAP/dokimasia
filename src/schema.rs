@@ -8,6 +8,7 @@ use crate::contract::{Envelope, ExitCode, Failure, schema_id};
 use crate::doctor::Report;
 use crate::gate::GateResult;
 use crate::lot::{LotCheckResult, LotManifest};
+use crate::mirror::DropResult;
 use crate::mutate::MutateResult;
 use crate::user_config::UserConfig;
 
@@ -21,6 +22,7 @@ pub const TARGETS: &[&str] = &[
     "doctor",
     "gate",
     "mutate",
+    "mirror-drop",
     "affected",
     "ci",
 ];
@@ -38,6 +40,7 @@ pub fn schema_for(target: &str) -> Result<Value, Failure> {
         "gate" => envelope::<GateResult>(target),
         "ci" => envelope::<CiResult>(target),
         "mutate" => envelope::<MutateResult>(target),
+        "mirror-drop" => envelope::<DropResult>(target),
         "affected" => envelope::<AffectedResult>(target),
         other => {
             return Err(Failure::new(

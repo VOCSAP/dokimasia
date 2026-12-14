@@ -7,12 +7,14 @@ use clap::{CommandFactory, Parser, Subcommand};
 use serde::Serialize;
 
 use crate::config::{self, Config};
-use crate::contract::{self, Cleanup, Envelope, ExitCode, Failure, Project, TOOL_VERSION, Verdict};
+use crate::contract::{
+    self, Cleanup, CleanupStatus, Envelope, ExitCode, Failure, Project, TOOL_VERSION, Verdict,
+};
 use crate::git_source::Source;
 use crate::runner::Cancel;
 use crate::{
-    affected, battery, ci, doctor, gate, hook, lot, mutate, schema, selected_run, state,
-    user_config,
+    affected, battery, ci, doctor, gate, hook, lock, lot, mirror, mutate, schema, selected_run,
+    state, user_config,
 };
 
 #[derive(Debug, Parser)]
@@ -35,6 +37,9 @@ pub enum Command {
     Gate(GateArgs),
     /// Run a mutant battery on the project's persistent mirror.
     Mutate(MutateArgs),
+    /// Manage the project's persistent mirror.
+    #[command(subcommand)]
+    Mirror(MirrorCommand),
     /// List the tests reached by changed files.
     Affected(AffectedArgs),
     /// Print the JSON Schema of a command result or of the config file.
@@ -49,6 +54,12 @@ pub enum Command {
         #[arg(long)]
         agent: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MirrorCommand {
+    /// Hand the mirror to the scratch provider and forget it.
+    Drop,
 }
 
 #[derive(Debug, Subcommand)]
@@ -168,6 +179,8 @@ pub enum CiCommand {
     },
 }
 
+const MIRROR_DROP_KIND: &str = "mirror-drop";
+
 /// Milliseconds between two polls of `ci status --wait`, replacing the default.
 const CI_POLL_ENV: &str = "DOKIMASIA_CI_POLL_MS";
 const CI_POLL: Duration = Duration::from_secs(30);
@@ -187,6 +200,7 @@ Usage
   dokimasia gate status <run_id>                      state or final summary of a run
   dokimasia mutate (--mutants <f.json> | --mutant '<file>:<anchor>=><new>') --test <./t>...
                    [--sep <s>] [--wait <s>] [--base <sha>] [--manifest <lot> | --files <f>...]
+  dokimasia mirror drop                               hand the mutate mirror to the provider
   dokimasia affected <file>... [--from-lot <lot>] [--symbol <s>]... [--wide] [--run]
   dokimasia doctor                                    toolchain, CLI version, gh
   dokimasia ci status [--sha <rev>] [--wait [--timeout <min>]]  CI runs of HEAD via gh
@@ -198,7 +212,7 @@ Exit codes
   0  green: lot identical, all checks passed
   1  red: failing test or step, surviving mutant
   2  usage or invalid config; unknown lot
-  3  environment: toolchain, requires/pin, gh
+  3  environment: toolchain, requires/pin, gh; mirror left on disk
   4  integrity: lot drift, non-conforming restore
   5  busy: lock held, CI still running; affected --run on a gate verdict
   6  nothing to read: no CI run
@@ -207,9 +221,8 @@ Exit codes
 Files
   config     dokimasia.toml, searched from the cwd upward
   user       $DOKIMASIA_HOME/config.toml: machine-local [scratch] create/remove
-  state      $DOKIMASIA_HOME, else the local data dir; flat files only
-  lots       lots/<project-id>.<name>.json
-  results    lot and doctor write their envelope only where --json points;
+  state      $DOKIMASIA_HOME, else the local data dir; lots/<project-id>.<name>.json
+  results    lot, doctor, mirror drop write their envelope only where --json points;
              a failed command still writes it, with verdict error and reason
   runs       gate, mutate write runs/<run_id>.verdict.json, .summary.txt, .done;
              ci status, affected write runs/<run_id>.verdict.json; its path ends the output
@@ -378,6 +391,44 @@ fn execute(
                 cli.json.as_deref(),
                 started,
                 cancel,
+            )
+        }
+        Command::Mirror(MirrorCommand::Drop) => {
+            let opened = open_project(&cwd, project)?;
+            let home = state::home()?;
+            state::refuse_home_in_source(&home, &[&cwd, &opened.root])?;
+            let provider = user_config::load(&home)?
+                .and_then(|loaded| loaded.config.scratch)
+                .and_then(|scratch| scratch.provider());
+            let _lock = lock::acquire(
+                &mirror::dir(&home),
+                &opened.project.id,
+                "mirror",
+                None,
+                cancel,
+            )?;
+            let dropped =
+                mirror::drop_recorded(&home, &opened.project.id, &opened.root, provider.as_ref())?;
+            let code = match dropped.cleanup.status {
+                _ if cancel.is_cancelled() => ExitCode::Interrupted,
+                CleanupStatus::Left => ExitCode::Environment,
+                _ => ExitCode::Green,
+            };
+            finish(
+                cli.json.as_deref(),
+                MIRROR_DROP_KIND,
+                run_id.to_string(),
+                Some(opened.project),
+                started,
+                Outcome {
+                    lines: mirror::drop_summary(&dropped),
+                    code,
+                    warnings: vec![],
+                    reason: dropped.cleanup.reason.clone(),
+                    cleanup: dropped.cleanup,
+                    result: dropped.result,
+                },
+                None,
             )
         }
         Command::Affected(args) => {
@@ -844,6 +895,7 @@ fn kind(command: &Command) -> &'static str {
         Command::Lot(LotCommand::Check { .. }) => "lot-check",
         Command::Gate(_) => gate::KIND,
         Command::Mutate(_) => mutate::KIND,
+        Command::Mirror(MirrorCommand::Drop) => MIRROR_DROP_KIND,
         Command::Affected(_) => affected::KIND,
         Command::Schema { .. } => "schema",
         Command::Doctor => "doctor",

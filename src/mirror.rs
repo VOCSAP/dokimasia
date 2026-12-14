@@ -11,12 +11,13 @@ use std::path::{Component, Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::attest::{self, Links, Manifest};
 use crate::clone::{self, ToolchainCheck};
 use crate::config::{self, Config, md5_hex};
-use crate::contract::{self, CleanupStatus, ExitCode, Failure};
+use crate::contract::{self, Cleanup, CleanupStatus, ExitCode, Failure};
 use crate::git_source::Source;
 use crate::lot::{self, FileState, LotManifest};
 use crate::runner::{self, Cancel, EnvPolicy, Outcome, Output, Spec};
@@ -36,7 +37,7 @@ pub fn dir(home: &Path) -> PathBuf {
     home.join("mirrors")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     /// Restored and attested at the end of its last run: the only reusable state.
@@ -66,6 +67,122 @@ fn manifest_path(home: &Path, project_id: &str) -> PathBuf {
 pub fn record(home: &Path, project_id: &str) -> Option<Record> {
     let bytes = fs::read(record_path(home, project_id)).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+/// Result of `mirror drop`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DropResult {
+    /// The mirror recorded when the command started.
+    pub mirror: Option<RecordedMirror>,
+    pub record_erased: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RecordedMirror {
+    pub path: String,
+    pub status: Status,
+    pub stamp: String,
+}
+
+pub struct Dropped {
+    pub result: DropResult,
+    /// What became of the folder.
+    pub cleanup: Cleanup,
+}
+
+/// Hands the recorded mirror to the provider and forgets it; the caller holds the mirror
+/// lock. The record stays as long as the folder does, so that its path is not lost.
+pub fn drop_recorded(
+    home: &Path,
+    project_id: &str,
+    source_root: &Path,
+    provider: Option<&ScratchProvider>,
+) -> Result<Dropped, Failure> {
+    let path = record_path(home, project_id);
+    let bytes = match fs::read(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(Dropped {
+                result: DropResult {
+                    mirror: None,
+                    record_erased: false,
+                },
+                cleanup: Cleanup::none(),
+            });
+        }
+        read => read.map_err(|e| environment(&path, e))?,
+    };
+    let record: Record = serde_json::from_slice(&bytes)
+        .map_err(|e| refused(format!("{}: unreadable mirror record: {e}", path.display())))?;
+    let top = PathBuf::from(&record.path);
+    let cleanup = match fs::symlink_metadata(&top) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Cleanup::none(),
+        Err(e) => return Err(environment(&top, e)),
+        Ok(_) => {
+            mirror_folders(&top).map_err(refused)?;
+            if state::inside_source(&top, source_root) {
+                return Err(refused(format!(
+                    "mirror {} is inside the source: left alone",
+                    top.display()
+                )));
+            }
+            if provider.is_some() {
+                // A removal that stops halfway must not leave a mirror a battery would reuse.
+                let dirty = Record {
+                    status: Status::Dirty,
+                    ..record.clone()
+                };
+                contract::write_json_atomic(&path, &dirty).map_err(|e| environment(&path, e))?;
+            }
+            temp::remove(provider, &top, PROVIDER_TIMEOUT)
+        }
+    };
+    let record_erased = cleanup.status != CleanupStatus::Left;
+    if record_erased {
+        for file in [path, manifest_path(home, project_id)] {
+            match fs::remove_file(&file) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    return Err(environment(&file, e));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(Dropped {
+        result: DropResult {
+            mirror: Some(RecordedMirror {
+                path: record.path,
+                status: record.status,
+                stamp: record.stamp,
+            }),
+            record_erased,
+        },
+        cleanup,
+    })
+}
+
+pub fn drop_summary(dropped: &Dropped) -> Vec<String> {
+    let Some(mirror) = &dropped.result.mirror else {
+        return vec!["mirror drop: no mirror recorded for this project".to_string()];
+    };
+    let was = match mirror.status {
+        Status::Clean => "clean",
+        Status::Dirty => "dirty",
+        Status::Poisoned => "poisoned",
+    };
+    let path = &mirror.path;
+    let cleanup = &dropped.cleanup;
+    let mut lines = vec![match cleanup.status {
+        CleanupStatus::Removed => format!("mirror drop: removed {path} (was {was})"),
+        CleanupStatus::Left => format!(
+            "mirror drop: left {path} (was {was}), record kept: {}",
+            cleanup.reason.as_deref().unwrap_or_default()
+        ),
+        _ => format!("mirror drop: {path} is already gone, record erased (was {was})"),
+    }];
+    if let Some(command) = &cleanup.operator_command {
+        lines.push(format!("remove by hand: {command}"));
+    }
+    lines
 }
 
 /// Refuses a `[mirror]` section whose paths could leave the project or reach the git dir.
