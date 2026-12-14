@@ -764,6 +764,12 @@ impl Mirror<'_> {
         let repo = self.repo();
         let git_dir = repo.join(".git");
         real_folder(&git_dir).map_err(attest_fail)?;
+        if let Some(file) = links::common_dir_file(&git_dir) {
+            return Err(attest_fail(format!(
+                "{} sends git to another repository",
+                file.display()
+            )));
+        }
         let inside = links::link_inside(&git_dir, &git_dir.join("objects")).map_err(attest_fail)?;
         if let Some(link) = inside {
             return Err(attest_fail(format!(

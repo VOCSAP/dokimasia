@@ -1,4 +1,4 @@
-//! Links that would carry a write out of the folder it is meant for.
+//! Links and redirections that would carry a write out of the folder it is meant for.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -6,6 +6,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::temp;
+
+/// The file of `git_dir` naming another repository, where git would then write its objects,
+/// `--git-dir` or not. A clone has none.
+pub(crate) fn common_dir_file(git_dir: &Path) -> Option<PathBuf> {
+    let file = git_dir.join("commondir");
+    fs::symlink_metadata(&file).is_ok().then_some(file)
+}
 
 /// The first link under `folder`, a second name of a file included. Git appends to a reflog in
 /// place, so through either. Under `objects`, hard links are how a local clone shares the objects

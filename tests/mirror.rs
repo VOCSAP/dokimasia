@@ -547,6 +547,48 @@ fn what_an_install_leaves_never_leads_the_next_checkout_outside() {
     }
 }
 
+/// Git writes the objects of a lot's new file into the repository `.git/commondir` names.
+#[test]
+fn a_restore_writes_nothing_into_a_repository_a_commondir_file_names() {
+    let bench = Bench::new("commondir");
+    let base = bench.head();
+    fs::write(bench.repo.join("new.txt"), "new\n").unwrap();
+    let manifest = lot::build(
+        &bench.repo,
+        &base,
+        "lot",
+        &[PathBuf::from("new.txt")],
+        &Default::default(),
+        format!("{:?}", SystemTime::now()),
+    )
+    .unwrap();
+    let overlay = Overlay::freeze(&bench.repo, Some(&manifest)).unwrap();
+    let witness = bench.top.join("witness");
+    git(
+        &bench.repo,
+        &[
+            "clone",
+            "-q",
+            "--no-hardlinks",
+            ".",
+            witness.to_str().unwrap(),
+        ],
+    );
+    let objects = || git(&witness, &["count-objects", "-v"]);
+    bench
+        .with(&base, &overlay, |m, _, _| {
+            let before = objects();
+            let common = witness.join(".git").to_string_lossy().replace('\\', "/");
+            fs::write(m.repo().join(".git").join("commondir"), common).unwrap();
+            let restored = m.restore();
+            assert_eq!(objects(), before, "written into another repository");
+            let failure = restored.expect_err("restored with a common directory elsewhere");
+            assert_eq!(failure.code, ExitCode::Integrity, "{failure}");
+            assert!(failure.reason.contains("another repository"), "{failure}");
+        })
+        .unwrap();
+}
+
 #[test]
 fn a_mirror_is_verified_only_once_its_record_says_clean() {
     let bench = Bench::new("record-write");

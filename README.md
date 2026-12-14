@@ -28,7 +28,7 @@ Each failing test is rerun alone with `rerun_argv`, at the project root, then, w
 
 How a rerun test ended is read from its own `(pass)` or `(fail)` line, never from the exit code, so two tests of one file under one name, and a name holding a line break, stay `unknown`. The class never changes the exit code of the gate, and the reruns share `timeout_min` with the steps.
 
-The installs are not redone on the base. Nothing is compared when the lot changes a `mirror.stamp_files` entry or a toolchain `equals_file`, or when no stamp file is declared. Nothing is compared either when a step left a link over a tracked folder, or a link inside the git dir of the clone, a hard link outside `objects` included. `baseline.reasons` says why.
+The installs are not redone on the base. Nothing is compared when the lot changes a `mirror.stamp_files` entry or a toolchain `equals_file`, or when no stamp file is declared. Nothing is compared either when a step left a link over a tracked folder, or a link inside the git dir of the clone, a hard link outside `objects` included, or a `commondir` file there. `baseline.reasons` says why.
 
 `rerun_on_base = true` on a step read by its exit code runs that step again on the base when it is red, and notes `red on base too`. It is not counted among the failures.
 
@@ -69,6 +69,8 @@ weak_kill_patterns = ["Cannot find module", "Export named .* not found", "Syntax
 Test results are read from the `bun test` summary; no other runner is supported. `bun` reports a parse error as `error: Unexpected ...` rather than `SyntaxError`: the last pattern catches every source that fails to load.
 
 The mirror is a clone kept between batteries. Its `reuse_dirs` are reused only while their content is unchanged; anything else a test run leaves behind is moved out before the next one. A mirror left by an interrupted or failed battery is handed to the scratch provider and built again. Without a provider it stays on disk and is reported.
+
+A battery fails with exit 4, and the next one builds a new mirror, rather than write through what the tests or an install left there: a link over a tracked folder or over the mutated file, a link inside the git dir of the mirror (a hook installed as a symbolic link included), a hard link there outside `objects`, or a `commondir` file there.
 
 `dokimasia mirror drop` frees the disk space of the project's mirror: it hands the recorded mirror to the scratch provider and forgets it. It exits 5 while a battery holds the mirror. When the folder cannot be removed it exits 3 and keeps the record, so the path is not lost. Without a provider it prints the folder to remove yourself; when the provider fails it also prints the remove command, and no later battery reuses that mirror. Once the folder is gone, run `mirror drop` again to erase the record. Only the mirror recorded now is concerned: mirrors reported left by earlier batteries, and those of other worktrees, are not.
 

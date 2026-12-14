@@ -393,6 +393,12 @@ fn switch_to_base(ctx: &Context, base: &str, deadline: Option<Instant>) -> Resul
             ));
         }
     }
+    if let Some(file) = links::common_dir_file(&git_dir) {
+        return Err(format!(
+            "{} sends git to another repository: not compared",
+            file.display()
+        ));
+    }
     if let Some(link) = links::link_inside(&git_dir, &git_dir.join("objects"))? {
         return Err(format!(
             "{} is a link a step put in the git dir: not compared",

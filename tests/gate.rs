@@ -1882,6 +1882,32 @@ fn a_link_inside_the_git_dir_of_the_clone_blocks_the_comparison() {
 }
 
 #[test]
+fn a_commondir_file_in_the_git_dir_of_the_clone_blocks_the_comparison() {
+    let witness = scratch("switch-commondir").join("witness");
+    let dir = witness.to_string_lossy().replace('\\', "/");
+    let mut objects = String::new();
+    let ran = switch_after("commondir", |source| {
+        let clone = ["clone", "-q", "--no-hardlinks", ".", &dir];
+        git(Path::new(source), &clone);
+        objects = git(&witness, &["count-objects", "-v"]);
+        let common = format!("{dir}/.git");
+        vec![step("redirect", &["write", ".git/commondir", &common])]
+    });
+    assert_eq!(git(&witness, &["count-objects", "-v"]), objects);
+    assert_eq!(
+        failure(&ran, 0),
+        expected("fails", "not-checked", "unknown"),
+        "{}",
+        ran.envelope
+    );
+    assert!(
+        reasons(&ran).contains("another repository"),
+        "{}",
+        reasons(&ran)
+    );
+}
+
+#[test]
 fn the_switch_to_the_base_follows_neither_a_new_link_nor_a_moved_worktree() {
     let ran = switch_after("linked-source", |source| {
         vec![
