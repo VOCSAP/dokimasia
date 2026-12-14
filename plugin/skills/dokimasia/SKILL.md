@@ -38,7 +38,7 @@ The gate runs the configured steps in a disposable clone, never in your checkout
    One mutant inline: `dokimasia mutate --mutant 'src/parser.ts:limit = 10=>limit = 11' --test ./tests/parser.test.ts` (`--sep <s>` when the code contains `=>`).
 3. Mutants apply to HEAD on the persistent mirror. To mutate uncommitted code, add `--files <file>...` or `--manifest <lot>`. Each `--test` must match `[mutate].test_arg_pattern`.
 4. Read the table `id  status  applied  line`. `killed` is the only proof the test catches the change; `killed-weak` means the code stopped loading; `SURVIVED` means the test misses it; `error` means the mutant could not be judged. Exit 0 all killed, 1 a survivor or a weak kill, 4 an error.
-5. When no more batteries are planned, `dokimasia mirror drop` frees the mirror's disk space. Exit 3 means the folder is still there and its record kept: remove it as printed, then run `mirror drop` again.
+5. When no more batteries are planned, `dokimasia mirror drop` frees the mirror's disk space. Exit 3 means the folder is still there and its record kept: remove it as printed, then run `mirror drop` again. For a mirror whose project is gone, `dokimasia mirror list` shows its id and `dokimasia mirror drop --id <id>` releases it from any folder.
 
 ## 5. Affected tests: a fast pre-check
 
