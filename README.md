@@ -32,6 +32,8 @@ The installs are not redone on the base. Nothing is compared when the lot change
 
 `rerun_on_base = true` on a step read by its exit code runs that step again on the base when it is red, and notes `red on base too`. It is not counted among the failures.
 
+`comparison_valid` is true only when at least one test rerun on the base printed a result line for its failure. A step rerun alone leaves it false.
+
 Limits:
 
 - Ignored files built from the lot, such as build outputs, stay in the clone when it returns to the base: a comparison can run over them, and this is not detected.

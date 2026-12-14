@@ -1355,6 +1355,7 @@ fn a_failure_red_on_the_base_too_is_pre_existing() {
     assert_eq!(ran.code, 1, "{}", ran.envelope);
     assert_eq!(failure(&ran, 0), expected("fails", "red", "pre-existing"));
     assert_eq!(baseline(&ran)["pre_existing"], 1);
+    assert_eq!(baseline(&ran)["comparison_valid"], true, "{}", ran.envelope);
 }
 
 #[test]
@@ -1365,6 +1366,12 @@ fn a_test_the_base_does_not_have_is_unknown() {
     assert_eq!(
         failure(&ran, 0),
         expected("fails", "not-checked", "unknown")
+    );
+    assert_eq!(
+        baseline(&ran)["comparison_valid"],
+        false,
+        "{}",
+        ran.envelope
     );
 }
 
@@ -1624,7 +1631,8 @@ fn a_red_exit_code_step_says_when_the_base_is_red_too() {
         "{}",
         ran.envelope
     );
-    assert_eq!(baseline(&ran)["comparison_valid"], true);
+    // A step rerun says nothing about a test.
+    assert_eq!(baseline(&ran)["comparison_valid"], false);
     assert_eq!(ran.envelope["result"]["failures"], json!([]));
     assert_eq!(baseline(&ran)["pre_existing"], 0);
     let text = ran.stdout.join("\n");
@@ -1635,7 +1643,12 @@ fn a_red_exit_code_step_says_when_the_base_is_red_too() {
     let ran = green.run(&["gate", "--files", P2]);
     assert_eq!(ran.code, 1, "{}", ran.envelope);
     assert!(!note(&ran, 1).contains("base"), "{}", ran.envelope);
-    assert_eq!(baseline(&ran)["comparison_valid"], true, "{}", ran.envelope);
+    assert_eq!(
+        baseline(&ran)["comparison_valid"],
+        false,
+        "{}",
+        ran.envelope
+    );
 }
 
 #[test]

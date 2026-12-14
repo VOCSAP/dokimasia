@@ -257,7 +257,6 @@ pub(super) fn attribute(
                             continue;
                         }
                     };
-                    compared = true;
                     for at in failures {
                         let failure = &mut result.failures[at];
                         (failure.on_base, failure.class) =
@@ -266,12 +265,12 @@ pub(super) fn attribute(
                                 Seen::Passed => (OnBase::Green, FailureClass::Regression),
                                 Seen::Unread => continue,
                             };
+                        compared = true;
                     }
                 }
                 for (at, spec) in red_on_lot {
                     match rerun_step(ctx, spec, deadline) {
                         Ok(red) => {
-                            compared = true;
                             if red {
                                 note_red_on_base(&mut result.steps[at]);
                             }
