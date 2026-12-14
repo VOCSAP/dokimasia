@@ -96,6 +96,14 @@ fn hold(mib: usize, cpu_ms: u64, child: &[String]) {
     std::hint::black_box(&held);
 }
 
+fn grow(mib: usize, chunk_mib: usize) {
+    let mut held = Vec::new();
+    while held.len() * chunk_mib < mib {
+        held.push(commit(chunk_mib));
+    }
+    std::hint::black_box(&held);
+}
+
 /// Left untouched on purpose: committed memory counts whether or not it is resident.
 fn commit(mib: usize) -> Vec<u8> {
     std::hint::black_box(vec![0u8; mib << 20])
@@ -339,6 +347,11 @@ fn fake_test(files: &[String]) {
                                 fs::write(path, "hanging\n").expect("flag");
                                 sleep(Duration::from_secs(60));
                             }
+                        }
+                        "grow" => {
+                            let (mib, chunk) = argument.split_once(' ').expect("MiB and chunk MiB");
+                            eprintln!("\n 1 pass\n 0 fail\nRan 1 tests across 1 files. [1.0s]");
+                            grow(mib.parse().expect("MiB"), chunk.parse().expect("chunk MiB"));
                         }
                         other => panic!("unknown action {other}"),
                     }

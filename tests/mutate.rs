@@ -122,6 +122,10 @@ impl Bench {
         );
     }
 
+    fn user_config(&self, text: &str) {
+        fs::write(self.home.join("config.toml"), text).unwrap();
+    }
+
     fn runner(&self, test_argv: &str, extra: &str) {
         let text = config(test_argv, extra, &self.top.join("installs"));
         self.write("dokimasia.toml", &text);
@@ -544,6 +548,32 @@ fn a_test_past_its_timeout_is_an_error_and_the_battery_goes_on() {
     let ran = bench.mutate(&[mutant("slow", "'x'", "'SLOW'"), killing("m02")]);
     assert_eq!(ran.code, 4, "{}", ran.envelope);
     assert_eq!(ran.verdicts(), ["error:timeout", "killed"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_mutant_that_reaches_its_memory_cap_is_killed() {
+    let bench = Bench::new("memory-cap", ASSERTS);
+    bench.write(
+        "tests/a.test.ts",
+        &format!("{ASSERTS}when src/a.ts MEMORY grow 256 4\n"),
+    );
+    bench.commit("memory probe");
+    bench.user_config("[mutate]\nmemory_cap_mib = 96\n");
+    let ran = bench.mutate(&[mutant("memory", "'x'", "'MEMORY'")]);
+    assert_eq!(ran.code, 0, "{}", ran.envelope);
+    assert_eq!(ran.verdicts(), ["killed:memory-cap"]);
+    assert!(
+        ran.envelope["result"]["baseline"]["peak_memory_bytes"]
+            .as_u64()
+            .is_some_and(|peak| peak > 0),
+        "{}",
+        ran.envelope
+    );
+    assert_eq!(
+        ran.envelope["result"]["baseline"]["mutant_memory_cap_bytes"],
+        96 * 1024 * 1024
+    );
 }
 
 #[test]

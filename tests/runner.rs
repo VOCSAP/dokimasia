@@ -342,6 +342,19 @@ fn runner_inside_a_job_confines_its_own_tree() {
 #[cfg(windows)]
 const MIB: u64 = 1 << 20;
 
+#[cfg(windows)]
+#[test]
+fn a_command_past_its_job_memory_limit_is_stopped() {
+    let dir = scratch("memory-limit");
+    let spec = probe_spec(&["hold", "128", "1000"], &dir, None);
+    let result = dokimasia::runner::run_with_memory_limit(&spec, &Cancel::new(), 96 * MIB);
+    assert_ne!(result.outcome, Outcome::Exited { code: 0 });
+    assert!(result.memory_limit_hit);
+    let resources = result.resources.expect("job resources");
+    assert!(resources.peak_memory_bytes >= 96 * MIB, "{resources:?}");
+    assert!(result.duration < BOUNDED, "{:?}", result.duration);
+}
+
 /// What the few processes of a tree cost on top of what they commit on purpose.
 #[cfg(windows)]
 const OVERHEAD: u64 = 64 * MIB;

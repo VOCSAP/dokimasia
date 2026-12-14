@@ -143,6 +143,10 @@ pub struct Run {
     pub duration: Duration,
     pub log_truncated: bool,
     pub pid: Option<u32>,
+    /// Cost of this command's process tree, including descendants that already exited.
+    pub resources: Result<ResourceSnapshot, String>,
+    /// The observed peak reached the hard job memory limit.
+    pub memory_limit_hit: bool,
     /// Filled by `Output::Capture` only.
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
@@ -360,12 +364,24 @@ fn pump(mut source: impl Read + Send + 'static, sink: Arc<Mutex<Sink>>) -> JoinH
 /// a kill-on-close Job Object: every process the caller creates afterwards, outside this
 /// function too, inherits that job and dies with the caller.
 pub fn run(spec: &Spec, cancel: &Cancel) -> Run {
+    run_with_limit(spec, cancel, None)
+}
+
+/// Runs `spec` with a hard aggregate committed-memory limit for its process tree.
+#[cfg(windows)]
+pub fn run_with_memory_limit(spec: &Spec, cancel: &Cancel, bytes: u64) -> Run {
+    run_with_limit(spec, cancel, Some(bytes))
+}
+
+fn run_with_limit(spec: &Spec, cancel: &Cancel, memory_limit: Option<u64>) -> Run {
     let started = Instant::now();
     let failed = |reason: String| Run {
         outcome: Outcome::SpawnFailed { reason },
         duration: started.elapsed(),
         log_truncated: false,
         pid: None,
+        resources: Err("command was not started".to_string()),
+        memory_limit_hit: false,
         stdout: Vec::new(),
         stderr: Vec::new(),
         capture_truncated: false,
@@ -423,7 +439,7 @@ pub fn run(spec: &Spec, cancel: &Cancel) -> Run {
         command.stdout(Stdio::null()).stderr(Stdio::null());
     }
 
-    let mut confined = match confine::spawn(&mut command) {
+    let mut confined = match confine::spawn(&mut command, memory_limit) {
         Ok(confined) => confined,
         Err(reason) => return failed(reason),
     };
@@ -464,6 +480,12 @@ pub fn run(spec: &Spec, cancel: &Cancel) -> Run {
         thread::sleep(POLL);
     };
     let _ = confined.child.wait();
+    let resources = confined.resources();
+    let memory_limit_hit = memory_limit.is_some_and(|limit| {
+        resources
+            .as_ref()
+            .is_ok_and(|snapshot| snapshot.peak_memory_bytes >= limit)
+    });
     confined.close();
     for reader in readers {
         let _ = reader.join();
@@ -476,6 +498,8 @@ pub fn run(spec: &Spec, cancel: &Cancel) -> Run {
         duration: started.elapsed(),
         log_truncated: is_log && (out_truncated || err_truncated),
         pid: Some(pid),
+        resources,
+        memory_limit_hit,
         stdout,
         stderr,
         capture_truncated: !is_log && (out_truncated || err_truncated),
@@ -500,9 +524,10 @@ mod confine {
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOBOBJECTINFOCLASS, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_JOB_MEMORY,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOBOBJECTINFOCLASS,
+        JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
         QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::{
@@ -539,6 +564,13 @@ mod confine {
             }
         }
 
+        pub fn resources(&self) -> Result<ResourceSnapshot, String> {
+            self.job
+                .as_ref()
+                .ok_or_else(|| "command job is closed".to_string())
+                .and_then(job_usage)
+        }
+
         /// Closing the only job handle kills every process still in the job.
         pub fn close(&mut self) {
             self.job.take();
@@ -552,7 +584,7 @@ mod confine {
 
     /// Null security attributes: the job handle is never inherited by a child.
     /// No `BREAKAWAY_OK`: a descendant cannot leave the job.
-    fn create_job() -> Result<OwnedHandle, String> {
+    fn create_job(memory_limit: Option<u64>) -> Result<OwnedHandle, String> {
         // SAFETY: null name and attributes.
         let job = unsafe { CreateJobObjectW(null(), null()) };
         if job.is_null() {
@@ -562,6 +594,11 @@ mod confine {
         // SAFETY: an all-zero JOBOBJECT_EXTENDED_LIMIT_INFORMATION is a valid value with no limit set.
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if let Some(bytes) = memory_limit {
+            info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+            info.JobMemoryLimit = usize::try_from(bytes)
+                .map_err(|_| format!("job memory limit {bytes} does not fit this platform"))?;
+        }
         // SAFETY: `info` is the structure the information class names, with its exact size.
         let set = unsafe {
             SetInformationJobObject(
@@ -619,7 +656,7 @@ mod confine {
     fn confine_own_process() -> Result<(), String> {
         OWN_JOB
             .get_or_init(|| {
-                let job = create_job()?;
+                let job = create_job(None)?;
                 // SAFETY: the job handle is valid and the pseudo handle names this process.
                 if unsafe { AssignProcessToJobObject(job.0, GetCurrentProcess()) } == 0 {
                     return Err(os_error("AssignProcessToJobObject on this process"));
@@ -651,13 +688,7 @@ mod confine {
         Ok(info)
     }
 
-    /// The job of this process also accounts for the jobs nested in it, one per command.
-    pub fn own_usage() -> Result<ResourceSnapshot, String> {
-        let job = match OWN_JOB.get() {
-            Some(Ok(job)) => job,
-            Some(Err(reason)) => return Err(reason.clone()),
-            None => return Err("no command has been run yet".to_string()),
-        };
+    fn job_usage(job: &OwnedHandle) -> Result<ResourceSnapshot, String> {
         // SAFETY: each structure is the one its information class names.
         let (limits, accounting) = unsafe {
             (
@@ -679,6 +710,16 @@ mod confine {
         })
     }
 
+    /// The job of this process also accounts for the jobs nested in it, one per command.
+    pub fn own_usage() -> Result<ResourceSnapshot, String> {
+        let job = match OWN_JOB.get() {
+            Some(Ok(job)) => job,
+            Some(Err(reason)) => return Err(reason.clone()),
+            None => return Err("no command has been run yet".to_string()),
+        };
+        job_usage(job)
+    }
+
     /// Test injection point, between the spawn of a child and its job assignment.
     #[cfg(test)]
     pub static AFTER_SPAWN: OnceLock<fn(u32)> = OnceLock::new();
@@ -686,9 +727,9 @@ mod confine {
     /// The child is created suspended and joins the job before its first instruction, so
     /// nothing it starts can escape. Stable `Command` exposes no job attribute list, and
     /// building the command line by hand would lose its batch-file argument escaping.
-    pub fn spawn(command: &mut Command) -> Result<Confined, String> {
+    pub fn spawn(command: &mut Command, memory_limit: Option<u64>) -> Result<Confined, String> {
         confine_own_process()?;
-        let job = create_job()?;
+        let job = create_job(memory_limit)?;
         command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
         let mut child = command.spawn().map_err(|e| format!("spawn failed: {e}"))?;
         #[cfg(test)]
@@ -735,6 +776,10 @@ mod confine {
             self.kill_group();
         }
 
+        pub fn resources(&self) -> Result<ResourceSnapshot, String> {
+            Err("resources are not measured on this platform".to_string())
+        }
+
         /// After a normal exit the leader is already reaped, since std offers no wait that
         /// leaves it a zombie. The group id stays reserved while a member lives; once the
         /// group is empty the id may be reused, and this kill could then reach a newer group.
@@ -753,7 +798,7 @@ mod confine {
     }
 
     /// The child leads a new process group; killing the group reaches its descendants.
-    pub fn spawn(command: &mut Command) -> Result<Confined, String> {
+    pub fn spawn(command: &mut Command, _memory_limit: Option<u64>) -> Result<Confined, String> {
         command.process_group(0);
         let child = command.spawn().map_err(|e| format!("spawn failed: {e}"))?;
         Ok(Confined {

@@ -20,7 +20,7 @@ use crate::mirror::{self, Mirror, Overlay};
 use crate::runner::{self, Cancel, EnvPolicy, Outcome, Output, Spec};
 use crate::state::{self, RunFiles, RunState};
 use crate::temp::{self, WorkDir};
-use crate::{cli, doctor, gate, links, lock, lot, user_config};
+use crate::{cli, doctor, gate, links, lock, lot, resources, user_config};
 
 pub const KIND: &str = "mutate";
 
@@ -28,6 +28,21 @@ const DEFAULT_TIMEOUT_S: u32 = 300;
 /// Per stream. A run that prints more is an error: its summary, at the end, would be lost.
 const TEST_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(60);
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+
+fn memory_cap_bytes(baseline_peak: u64, physical_memory: u64, configured_mib: Option<u64>) -> u64 {
+    if let Some(mib) = configured_mib {
+        return baseline_peak.max(mib.saturating_mul(MIB));
+    }
+    let headroom = baseline_peak
+        .saturating_mul(4)
+        .max(baseline_peak.saturating_add(2 * GIB));
+    headroom
+        .min(physical_memory / 2)
+        .max(GIB)
+        .max(baseline_peak)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -62,6 +77,10 @@ pub struct Baseline {
     pub fail: u32,
     pub files: u32,
     pub duration_s: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_memory_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mutant_memory_cap_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
@@ -169,6 +188,7 @@ fn load_battery(
 /// What the battery runs, checked before the lock is taken.
 struct Plan<'a> {
     settings: &'a Mutate,
+    memory_cap_mib: Option<u64>,
     weak: Vec<Regex>,
     specs: Vec<MutantSpec>,
     tests: Vec<String>,
@@ -195,8 +215,16 @@ pub fn run(
         .iter()
         .flat_map(|m| m.reuse_dirs.iter().cloned())
         .collect();
+    let home = state::home()?;
+    state::refuse_home_in_source(&home, &[cwd, target.root])?;
+    let user = user_config::load(&home)?;
+    let memory_cap_mib = user
+        .as_ref()
+        .and_then(|loaded| loaded.config.mutate.as_ref())
+        .and_then(|mutate| mutate.memory_cap_mib);
     let plan = Plan {
         settings,
+        memory_cap_mib,
         weak: settings
             .weak_kill_patterns
             .iter()
@@ -206,10 +234,9 @@ pub fn run(
         specs: load_battery(cwd, &request, &reuse_dirs)?,
         tests: request.tests.clone(),
     };
-    let home = state::home()?;
-    state::refuse_home_in_source(&home, &[cwd, target.root])?;
-    let provider = user_config::load(&home)?
-        .and_then(|loaded| loaded.config.scratch)
+    let provider = user
+        .as_ref()
+        .and_then(|loaded| loaded.config.scratch.as_ref())
         .and_then(|scratch| scratch.provider());
     let source = Source::open(target.root)?;
     let source_top = temp::resolved(source.root());
@@ -372,11 +399,18 @@ struct Tests<'a> {
     work: &'a Path,
     timeout: Duration,
     cancel: &'a Cancel,
+    memory_limit: Option<u64>,
     runs: u32,
 }
 
+struct TestExecution {
+    execution: Execution,
+    resources: Result<resources::ResourceSnapshot, String>,
+    memory_limit_hit: bool,
+}
+
 impl Tests<'_> {
-    fn execute(&mut self, project: &Path) -> Result<Execution, Failure> {
+    fn execute(&mut self, project: &Path) -> Result<TestExecution, Failure> {
         self.runs += 1;
         let tmp = self.work.join("tmp").join(self.runs.to_string());
         fs::create_dir_all(&tmp).map_err(|e| environment(format!("{}: {e}", tmp.display())))?;
@@ -391,6 +425,12 @@ impl Tests<'_> {
                 limit: TEST_OUTPUT_LIMIT,
             },
         };
+        #[cfg(windows)]
+        let run = self.memory_limit.map_or_else(
+            || runner::run(&spec, self.cancel),
+            |limit| runner::run_with_memory_limit(&spec, self.cancel, limit),
+        );
+        #[cfg(not(windows))]
         let run = runner::run(&spec, self.cancel);
         if run.outcome == Outcome::Interrupted || self.cancel.is_cancelled() {
             return Err(interrupted());
@@ -398,10 +438,14 @@ impl Tests<'_> {
         let mut output = String::from_utf8_lossy(&run.stdout).into_owned();
         output.push('\n');
         output.push_str(&String::from_utf8_lossy(&run.stderr));
-        Ok(Execution {
-            outcome: run.outcome,
-            truncated: run.capture_truncated,
-            output,
+        Ok(TestExecution {
+            execution: Execution {
+                outcome: run.outcome,
+                truncated: run.capture_truncated,
+                output,
+            },
+            resources: run.resources,
+            memory_limit_hit: run.memory_limit_hit,
         })
     }
 }
@@ -420,6 +464,9 @@ fn session(
     warnings.append(&mut report.warnings);
     warnings.extend(report.logs.iter().map(|log| format!("install log: {log}")));
     let mut mirror = prepared?;
+    #[cfg(not(windows))]
+    warnings
+        .push("mutant memory cap unavailable on this platform; mutants are uncapped".to_string());
     let mut tests = Tests {
         argv: plan
             .settings
@@ -434,6 +481,7 @@ fn session(
             plan.settings.timeout_s.unwrap_or(DEFAULT_TIMEOUT_S),
         )),
         cancel: request.cancel,
+        memory_limit: None,
         runs: 0,
     };
     let outcome = battery_runs(&mut mirror, &mut tests, plan, result);
@@ -458,7 +506,7 @@ fn battery_runs(
     let started = Instant::now();
     let execution = tests.execute(&mirror.project())?;
     let duration_s = started.elapsed().as_secs_f64();
-    let judged = battery::judge_baseline(&execution);
+    let judged = battery::judge_baseline(&execution.execution);
     restore_or_poison(mirror)?;
     let summary = match judged {
         Ok(summary) => summary,
@@ -467,12 +515,30 @@ fn battery_runs(
             return Err(failure);
         }
     };
+    #[cfg(windows)]
+    let (peak_memory_bytes, mutant_memory_cap_bytes) = {
+        let peak = execution
+            .resources
+            .as_ref()
+            .map_err(|reason| environment(format!("baseline resources: {reason}")))?
+            .peak_memory_bytes;
+        let physical = resources::physical_memory_bytes()
+            .map_err(|reason| environment(format!("physical memory: {reason}")))?;
+        let cap = memory_cap_bytes(peak, physical, plan.memory_cap_mib);
+        tests.memory_limit = Some(cap);
+        (Some(peak), Some(cap))
+    };
+    #[cfg(not(windows))]
+    let (peak_memory_bytes, mutant_memory_cap_bytes) = (None, None);
+
     result.baseline = Some(Baseline {
         exit: 0,
         pass: summary.pass,
         fail: summary.fail,
         files: summary.files,
         duration_s,
+        peak_memory_bytes,
+        mutant_memory_cap_bytes,
     });
 
     for (n, spec) in plan.specs.iter().enumerate() {
@@ -612,7 +678,19 @@ fn mutant(
             format!("ATTEST-FAIL: {}: not restored", spec.file),
         ))
     };
-    let mut line = judged(spec, found.len(), battery::judge(&execution, &plan.weak));
+    let mut verdict = battery::judge(&execution.execution, &plan.weak);
+    if execution.memory_limit_hit {
+        let cap = tests.memory_limit.unwrap_or_default();
+        let peak = execution
+            .resources
+            .as_ref()
+            .map_or(0, |resources| resources.peak_memory_bytes);
+        verdict.status = Status::Killed;
+        verdict.error = Some(MutantError::MemoryCap);
+        verdict.decisive_line =
+            format!("memory cap {cap} bytes reached (observed peak {peak} bytes)");
+    }
+    let mut line = judged(spec, found.len(), verdict);
     line.applied = applied;
     line.restored_md5_ok = restored;
     line.duration_s = started.elapsed().as_secs_f64();
@@ -681,13 +759,22 @@ fn summary(e: &Envelope<MutateResult>, files: &RunFiles, lot: &str) -> Vec<Strin
     }
     let mut lines = vec![head];
     if let Some(b) = &r.baseline {
-        lines.push(format!(
+        let mut line = format!(
             "baseline  {}  {} pass {} fail  {:.1}s",
             r.tests.join(" "),
             b.pass,
             b.fail,
             b.duration_s
-        ));
+        );
+        match (b.peak_memory_bytes, b.mutant_memory_cap_bytes) {
+            (Some(peak), Some(cap)) => line.push_str(&format!(
+                "  memory peak {} MiB, mutant cap {} MiB",
+                peak / MIB,
+                cap / MIB
+            )),
+            _ => line.push_str("  mutant memory uncapped on this platform"),
+        }
+        lines.push(line);
     }
     if let Some(reason) = &e.reason {
         lines.push(format!("error  {reason}"));
@@ -775,6 +862,18 @@ mod tests {
             lines.iter().all(|l| !l.chars().any(char::is_control)),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn mutant_memory_cap_uses_baseline_headroom_and_host_bounds() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        assert_eq!(memory_cap_bytes(512 * MIB, 64 * GIB, None), 5 * GIB / 2);
+        assert_eq!(memory_cap_bytes(16 * GIB, 64 * GIB, None), 32 * GIB);
+        assert_eq!(memory_cap_bytes(40 * GIB, 64 * GIB, None), 40 * GIB);
+        assert_eq!(memory_cap_bytes(0, 3 * GIB / 2, None), GIB);
+        assert_eq!(memory_cap_bytes(40 * MIB, 64 * GIB, Some(96)), 96 * MIB);
+        assert_eq!(memory_cap_bytes(40 * MIB, 64 * GIB, Some(32)), 40 * MIB);
     }
 
     #[test]

@@ -18,6 +18,16 @@ pub const FILE_NAME: &str = "config.toml";
 pub struct UserConfig {
     /// Commands that create and remove disposable directories on this machine.
     pub scratch: Option<Scratch>,
+    /// Machine-local limits for mutation runs.
+    pub mutate: Option<Mutate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Mutate {
+    /// Explicit mutant command cap in MiB. The baseline is never capped.
+    #[schemars(range(min = 1))]
+    pub memory_cap_mib: Option<u64>,
 }
 
 /// Both or neither. `create` prints the absolute path of a new empty directory on stdout;
@@ -81,6 +91,13 @@ pub fn parse(bytes: &[u8]) -> Result<UserConfig, Failure> {
     let config: UserConfig = toml::from_str(text).map_err(|e| usage(e.to_string().trim_end()))?;
     if let Some(s) = &config.scratch {
         validate_scratch(s)?;
+    }
+    if config
+        .mutate
+        .as_ref()
+        .is_some_and(|mutate| mutate.memory_cap_mib == Some(0))
+    {
+        return Err(usage("mutate.memory_cap_mib must be greater than zero"));
     }
     Ok(config)
 }
@@ -150,6 +167,14 @@ mod tests {
     #[test]
     fn unknown_key_is_refused() {
         assert!(reason("[gate]\ntimeout_min = 3").contains("unknown field"));
+    }
+
+    #[test]
+    fn zero_mutant_memory_cap_is_refused() {
+        assert_eq!(
+            reason("[mutate]\nmemory_cap_mib = 0"),
+            "mutate.memory_cap_mib must be greater than zero"
+        );
     }
 
     #[test]

@@ -68,6 +68,15 @@ timeout_s = 300
 weak_kill_patterns = ["Cannot find module", "Export named .* not found", "SyntaxError", "Unhandled error between tests"]
 ```
 
+A machine-local override belongs in `<DOKIMASIA_HOME>/config.toml`, not in the tested repository:
+
+```toml
+[mutate]
+memory_cap_mib = 4096
+```
+
+On Windows, each mutant test command has a hard Job Object limit on the committed memory of its whole process tree. By default the limit is the larger of four times the baseline peak and the baseline peak plus 2 GiB, capped at half of physical RAM with a 1 GiB minimum, then raised if the uncapped baseline itself was higher. The machine-local `memory_cap_mib` replaces that default, but is also raised when necessary so it can never be below the baseline peak. A mutant whose observed job peak reaches the enforced limit is `killed` with `error: "memory-cap"` in JSON. Other exits retain their ordinary reason; the JSON still records the baseline peak and enforced mutant cap. Platforms without Windows Job Objects leave mutants uncapped and say so in the summary and warnings.
+
 Test results are read from the `bun test` summary; no other runner is supported. `bun` reports a parse error as `error: Unexpected ...` rather than `SyntaxError`: the last pattern catches every source that fails to load.
 
 The mirror is a clone kept between batteries. Its `reuse_dirs` are reused only while their content is unchanged; anything else a test run leaves behind is moved out before the next one. A mirror left by an interrupted or failed battery is handed to the scratch provider and built again. Without a provider it stays on disk and is reported.

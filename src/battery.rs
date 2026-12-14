@@ -255,6 +255,7 @@ pub enum MutantError {
     AnchorAmbiguous,
     NoTestsRan,
     Timeout,
+    MemoryCap,
     RestoreMismatch,
     OutputTruncated,
     /// Skipped: the mirror cannot be trusted.
