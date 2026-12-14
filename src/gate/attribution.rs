@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -49,8 +50,7 @@ pub(super) fn read_step(
     let read = if existed {
         Err("already existed before the step".to_string())
     } else {
-        fs::read(document)
-            .map_err(|e| format!("cannot be read: {e}"))
+        document_bytes(document, ctx.work)
             .and_then(|bytes| replay::parse(&bytes).map_err(|e| format!("is refused: {e}")))
     };
     let document = match read {
@@ -92,6 +92,19 @@ pub(super) fn read_step(
         attributable: code == 1 && document.verdict == Verdict::Fail && document.complete,
         failures: document.failures,
     })
+}
+
+/// The bytes of the document a step left. The step may have made the path, or a folder of it,
+/// a link to have the gate read elsewhere.
+fn document_bytes(document: &Path, work: &Path) -> Result<Vec<u8>, String> {
+    let unread = |e: io::Error| format!("cannot be read: {e}");
+    let meta = fs::symlink_metadata(document).map_err(unread)?;
+    let found = document.canonicalize().map_err(unread)?;
+    let work = work.canonicalize().map_err(unread)?;
+    if !meta.is_file() || temp::is_link(&meta) || !found.starts_with(work) {
+        return Err("is refused: not a regular file of the work directory".to_string());
+    }
+    fs::read(found).map_err(unread)
 }
 
 /// Copies a log of a red leaf under `runs/`. Only a file of the work directory is taken: the

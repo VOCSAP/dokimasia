@@ -1579,6 +1579,48 @@ fn a_replay_step_the_gate_could_not_read_or_rerun_is_refused_before_the_run() {
 }
 
 #[test]
+fn a_document_reached_through_a_link_attributes_nothing() {
+    let outside = scratch("document-outside")
+        .to_string_lossy()
+        .into_owned();
+    let cases = [
+        (
+            "link-out",
+            replay_step("1", "doc.json", &["file", &outside]),
+        ),
+        (
+            "link-within",
+            replay_step("1", "doc.json", &["file", "{work}/held"]),
+        ),
+        (
+            "folder-out",
+            replay_step("1", "doc.json", &["folder", &outside])
+                .replace("{work}/result.json", "{work}/out/result.json"),
+        ),
+    ];
+    for (name, step) in cases {
+        let bench = Bench::replay(
+            name,
+            &replay_config(&[step]),
+            &document("fail", true, &[(Some(P2), "t")]),
+            &[(P2, "// fail t\n")],
+        );
+        let ran = bench.run(&["gate", "--no-lot"]);
+        assert_eq!(
+            ran.envelope["result"]["steps"][1]["exit"], 1,
+            "{name}: {}",
+            ran.envelope
+        );
+        assert_eq!(ran.envelope["result"]["failures"], json!([]), "{name}");
+        let warnings = ran.envelope["warnings"].to_string();
+        assert!(
+            warnings.contains("not a regular file of the work directory"),
+            "{name}: {warnings}"
+        );
+    }
+}
+
+#[test]
 fn the_logs_of_red_leaves_are_kept_with_the_run() {
     let mut doc: Value = serde_json::from_str(&document("fail", true, &[])).unwrap();
     doc["steps"][0]["substeps"][0]["logs"] =

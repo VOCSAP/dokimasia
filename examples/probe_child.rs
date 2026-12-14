@@ -283,6 +283,27 @@ fn bun_like(files: &[String]) {
     std::process::exit(i32::from(fail > 0));
 }
 
+/// A file link to a file, a junction to a folder.
+fn link_to(link: &Path, target: &Path) {
+    #[cfg(windows)]
+    {
+        if target.is_file() {
+            std::os::windows::fs::symlink_file(target, link).expect("file link");
+            return;
+        }
+        // mklink reads a forward slash as a switch.
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link.components().collect::<PathBuf>())
+            .arg(target.components().collect::<PathBuf>())
+            .output()
+            .expect("mklink");
+        assert!(made.status.success(), "mklink {}", link.display());
+    }
+    #[cfg(not(windows))]
+    std::os::unix::fs::symlink(target, link).expect("symlink");
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let exe = env::current_exe().expect("exe");
@@ -404,17 +425,31 @@ fn main() {
             println!("created by the test provider");
         }
         // A replay step: publishes `rest[1]` at the path after `--json` and exits `rest[0]`.
-        // `{dir}` in the document is the folder of that path; `-` publishes nothing.
+        // `{dir}` in the document is the folder of that path; `-` publishes nothing. `file <dir>`
+        // publishes into `dir` behind a link at the path, `folder <dir>` links its folder there.
         "replay" => {
             let dest = PathBuf::from(&rest[3]);
             if rest[1] != "-" {
                 let dir = dest.parent().expect("parent");
+                let through = rest.get(4).map(String::as_str);
+                let published = if through == Some("file") {
+                    fs::create_dir_all(&rest[5]).expect("publication folder");
+                    Path::new(&rest[5]).join("published.json")
+                } else {
+                    dest.clone()
+                };
+                if through == Some("folder") {
+                    link_to(dir, Path::new(&rest[5]));
+                }
                 let template = fs::read_to_string(&rest[1]).expect("document template");
                 if template.contains("{dir}/leaf.stderr.log") {
                     fs::write(dir.join("leaf.stderr.log"), "reporter of the leaf\n").expect("log");
                 }
-                let dir = dir.to_string_lossy().replace('\\', "/");
-                fs::write(&dest, template.replace("{dir}", &dir)).expect("document");
+                let folder = dir.to_string_lossy().replace('\\', "/");
+                fs::write(&published, template.replace("{dir}", &folder)).expect("document");
+                if through == Some("file") {
+                    link_to(&dest, &published);
+                }
             }
             std::process::exit(rest[0].parse().expect("exit code"));
         }
@@ -424,18 +459,7 @@ fn main() {
             if link.exists() {
                 fs::rename(link, format!("{}.aside", rest[0])).expect("set aside");
             }
-            #[cfg(windows)]
-            {
-                let made = std::process::Command::new("cmd")
-                    .args(["/c", "mklink", "/J"])
-                    .arg(link)
-                    .arg(&rest[1])
-                    .output()
-                    .expect("mklink");
-                assert!(made.status.success(), "mklink {}", link.display());
-            }
-            #[cfg(not(windows))]
-            std::os::unix::fs::symlink(&rest[1], link).expect("symlink");
+            link_to(link, Path::new(&rest[1]));
         }
         "both-streams" => {
             println!("from stdout");
