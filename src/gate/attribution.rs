@@ -422,7 +422,6 @@ fn linked_folder(ctx: &Context, repo: &Path, base: &str) -> Result<Option<PathBu
 const SPENT: &str = "gate timeout_min reached: reruns stopped";
 const INTERRUPTED: &str = "interrupted: reruns stopped";
 
-/// What is left of the budget for one more rerun.
 fn budget(ctx: &Context, deadline: Option<Instant>) -> Result<Option<Duration>, String> {
     let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
     if remaining.is_some_and(|r| r.is_zero()) {
@@ -442,7 +441,6 @@ fn note_red_on_base(step: &mut Step) {
     step.note = Some(note);
 }
 
-/// Whether the command of a step, run again in the clone now on the base, is red.
 fn rerun_step(ctx: &Context, mut spec: Spec, deadline: Option<Instant>) -> Result<bool, String> {
     spec.timeout = budget(ctx, deadline)?;
     // The log of the run on the lot is at the path the spec names.
@@ -456,7 +454,6 @@ fn rerun_step(ctx: &Context, mut spec: Spec, deadline: Option<Instant>) -> Resul
     }
 }
 
-/// The reporter lines of `file` run alone, or why there are none to read.
 fn rerun(
     ctx: &Context,
     rerun_argv: &[String],
