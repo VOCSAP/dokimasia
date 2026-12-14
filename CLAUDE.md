@@ -10,7 +10,7 @@ de code : gate isolé dans un clone jetable, batterie de mutants sur miroir,
 sélection des tests touchés par un changement, lecture de la CI.
 
 Le code est un paquet Rust unique (bibliothèque et binaire) qui fournit les
-commandes `lot`, `gate`, `mutate`, `affected`, `ci`, `doctor` et `schema`, avec
+commandes `lot`, `gate`, `mutate`, `mirror`, `affected`, `ci`, `doctor` et `schema`, avec
 le plugin Claude Code sous `plugin/`. Le plugin n'est empaqueté que pour Windows
 x64 (`scripts/package-plugin.sh`).
 
