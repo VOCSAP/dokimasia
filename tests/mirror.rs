@@ -589,6 +589,36 @@ fn a_restore_writes_nothing_into_a_repository_a_commondir_file_names() {
         .unwrap();
 }
 
+/// A reused mirror fetches the base before any checkout.
+#[test]
+fn a_reused_mirror_with_a_commondir_file_is_replaced_before_git_writes() {
+    let bench = Bench::new("commondir-reused");
+    bench.cycle(&bench.head());
+    let witness = bench.top.join("witness");
+    git(
+        &bench.repo,
+        &[
+            "clone",
+            "-q",
+            "--no-hardlinks",
+            ".",
+            witness.to_str().unwrap(),
+        ],
+    );
+    let objects = || git(&witness, &["count-objects", "-v"]);
+    let before = objects();
+    // A base the witness does not have.
+    let base = bench.commit("a.txt", "second\n");
+    let top = PathBuf::from(mirror::record(&bench.home, PROJECT).unwrap().path);
+    let common = witness.join(".git").to_string_lossy().replace('\\', "/");
+    fs::write(top.join("repo").join(".git").join("commondir"), common).unwrap();
+
+    let reused = bench.with(&base, &Overlay::default(), |m, _, _| m.reused());
+
+    assert_eq!(objects(), before, "written into another repository");
+    assert!(!reused.unwrap());
+}
+
 #[test]
 fn a_mirror_is_verified_only_once_its_record_says_clean() {
     let bench = Bench::new("record-write");

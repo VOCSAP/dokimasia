@@ -477,6 +477,12 @@ fn attested(request: &Request, top: &Path, record: &Record) -> Result<Manifest, 
             return Err(format!("{} is not a folder", path.display()));
         }
     }
+    if let Some(file) = links::common_dir_file(&repo.join(".git")) {
+        return Err(format!(
+            "{} sends git to another repository",
+            file.display()
+        ));
+    }
     let stored: Manifest = fs::read(manifest_path(request.home, request.project_id))
         .map_err(|e| format!("manifest: {e}"))
         .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| format!("manifest: {e}")))?;
