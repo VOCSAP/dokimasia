@@ -193,6 +193,7 @@ pub(super) fn attribute(
         .as_ref()
         .map_or(&[][..], |g| &g.rerun_argv);
     let mut alone: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let read_a_document = !replays.is_empty();
 
     for replayed in replays {
         if replayed.failures.is_empty() {
@@ -324,8 +325,11 @@ pub(super) fn attribute(
         }
     }
 
-    // Nothing was red enough to be compared: the reason already there stands.
+    // Nothing was red enough to be compared.
     if result.failures.is_empty() && reasons.is_empty() && !compared {
+        if read_a_document {
+            result.baseline.reasons = vec!["no failure to compare".to_string()];
+        }
         return;
     }
     if !compared && reasons.is_empty() {

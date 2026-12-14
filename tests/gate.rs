@@ -1530,6 +1530,35 @@ fn reasons(ran: &Ran) -> String {
 }
 
 #[test]
+fn a_run_without_failures_blames_exit_codes_only_when_no_step_published_a_document() {
+    let bench = Bench::replay(
+        "green-document",
+        &replay_config(&[replay_step("0", "doc.json", &[])]),
+        &document("pass", true, &[]),
+        &[],
+    );
+    let read = bench.run(&["gate", "--no-lot"]);
+    assert_eq!(read.code, 0, "{}", read.envelope);
+    assert_eq!(
+        read.envelope["result"]["steps"][1]["note"],
+        "1 substeps, 0 red"
+    );
+    assert_eq!(baseline(&read)["comparison_valid"], false);
+    assert_eq!(baseline(&read)["reasons"], json!(["no failure to compare"]));
+
+    bench.configure(&format!(
+        "[gate]\nsteps = [{}]\n",
+        step("plain", &["exit", "0"])
+    ));
+    let unread = bench.run(&["gate", "--no-lot"]);
+    assert_eq!(unread.code, 0, "{}", unread.envelope);
+    assert_eq!(
+        baseline(&unread)["reasons"],
+        json!(["step verdicts come from exit codes: no failure to compare"])
+    );
+}
+
+#[test]
 fn a_test_red_in_a_group_and_green_alone_is_unknown_and_never_compared() {
     let steps = [
         replay_step("1", "doc.json", &[]),
