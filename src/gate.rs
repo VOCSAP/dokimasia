@@ -179,6 +179,7 @@ struct Planned {
     env: BTreeMap<String, String>,
     /// Where a replay step publishes its result document, before `{work}` is substituted.
     document: Option<String>,
+    rerun_on_base: bool,
 }
 
 fn usage(reason: impl Into<String>) -> Failure {
@@ -205,6 +206,7 @@ fn plan(config: &Config) -> Result<Vec<Planned>, Failure> {
             cwd: i.cwd.clone(),
             env: BTreeMap::new(),
             document: None,
+            rerun_on_base: false,
         });
     let mut planned: Vec<Planned> = installs.collect();
     if let Some(gate) = &config.gate {
@@ -219,6 +221,8 @@ fn plan(config: &Config) -> Result<Vec<Planned>, Failure> {
                 argv: s.argv.clone(),
                 cwd: s.cwd.clone(),
                 env: s.env.clone(),
+                // Rerunning a replay step would find its document already published.
+                rerun_on_base: s.rerun_on_base && document.is_none(),
                 document,
             });
         }
@@ -632,11 +636,12 @@ fn execute(
     if ran.complete {
         harvest(ctx, warnings);
     }
+    let (code, logs_only_in_work) = (ran.code, ran.logs_only_in_work);
     // A step that left the clone leaves nothing safe to run in it.
-    if ran.code != ExitCode::Integrity {
-        attribution::attribute(ctx, manifest, ran.replays, ran.deadline, result);
+    if code != ExitCode::Integrity {
+        attribution::attribute(ctx, manifest, ran, result);
     }
-    Ok((ran.code, ran.logs_only_in_work))
+    Ok((code, logs_only_in_work))
 }
 
 /// Clone, overlay of the lot with every copy checked, `git add`/`git rm` in the clone, carry.
@@ -815,6 +820,8 @@ struct StepsRun {
     /// A log of a step that did not pass could not be copied under `runs/`.
     logs_only_in_work: bool,
     replays: Vec<attribution::Replayed>,
+    /// Red steps that ask to be rerun on the base: their index in `result.steps` and command.
+    red_on_lot: Vec<(usize, Spec)>,
     /// End of the `timeout_min` budget, which the reruns share.
     deadline: Option<Instant>,
 }
@@ -831,6 +838,7 @@ fn run_steps(
     let (mut interrupted, mut spawn_failed, mut escaped) = (false, false, false);
     let mut logs_only_in_work = false;
     let mut replays = Vec::new();
+    let mut red_on_lot = Vec::new();
     for p in planned {
         let argv: Vec<String> = p.argv.iter().map(|a| substitute(a, &work)).collect();
         let cwd = ctx.clone_project().join(&p.cwd);
@@ -954,6 +962,10 @@ fn run_steps(
                 }
             }
         }
+        // Only a step that ended red by itself can be red on the base for the same reason.
+        if p.rerun_on_base && step.exit.is_some_and(|code| code != 0) {
+            red_on_lot.push((result.steps.len(), spec));
+        }
         result.steps.push(step);
     }
     let failed = result
@@ -976,6 +988,7 @@ fn run_steps(
         complete: stopped.is_none(),
         logs_only_in_work,
         replays,
+        red_on_lot,
         deadline,
     }
 }
@@ -1302,6 +1315,7 @@ mod tests {
             cwd: ".".to_string(),
             env: BTreeMap::new(),
             document: None,
+            rerun_on_base: false,
         }
     }
 
@@ -1519,12 +1533,13 @@ mod tests {
 
         let started = Instant::now();
         let ran = run_steps(&ctx, &[step], &mut result, &mut Vec::new());
-        attribution::attribute(&ctx, None, ran.replays, ran.deadline, &mut result);
+        let code = ran.code;
+        attribution::attribute(&ctx, None, ran, &mut result);
         assert!(
             started.elapsed() < Duration::from_secs(30),
             "a rerun outlived the budget"
         );
-        assert_eq!(ran.code, ExitCode::Red);
+        assert_eq!(code, ExitCode::Red);
         assert_eq!(result.steps[0].status, StepStatus::Fail);
         let attributed: Vec<_> = result
             .failures

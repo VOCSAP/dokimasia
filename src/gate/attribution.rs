@@ -5,11 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::{
     BaselineMode, Context, FailureClass, GateResult, Isolated, Observation, OnBase, Step,
-    StepStatus, TestFailure, substitute,
+    StepStatus, StepsRun, TestFailure, substitute,
 };
 use crate::lot::{self, LotManifest};
 use crate::replay::{self, Seen, Verdict};
@@ -128,14 +128,23 @@ fn keep_log(
     }
 }
 
-/// Fills `result.failures` and `result.baseline`. Never changes the verdict of the gate.
+/// Fills `result.failures` and `result.baseline`, and notes the steps red on the base too.
+/// Never changes the verdict of the gate.
 pub(super) fn attribute(
     ctx: &Context,
     manifest: Option<&LotManifest>,
-    replays: Vec<Replayed>,
-    deadline: Option<Instant>,
+    ran: StepsRun,
     result: &mut GateResult,
 ) {
+    let StepsRun {
+        replays,
+        mut red_on_lot,
+        deadline,
+        ..
+    } = ran;
+    if result.baseline.mode == BaselineMode::None {
+        red_on_lot.clear();
+    }
     let mut reasons = BTreeSet::new();
     let rerun_argv = ctx
         .gated
@@ -224,7 +233,7 @@ pub(super) fn attribute(
 
     let unequal = unequal_dependencies(ctx, manifest, result);
     let mut compared = false;
-    if !reproduced.is_empty() {
+    if !reproduced.is_empty() || !red_on_lot.is_empty() {
         match unequal.map_or_else(|| switch_to_base(ctx, &result.base), Err) {
             Err(why) => {
                 reasons.insert(why);
@@ -253,11 +262,25 @@ pub(super) fn attribute(
                             };
                     }
                 }
+                for (at, spec) in red_on_lot {
+                    match rerun_step(ctx, spec, deadline) {
+                        Ok(red) => {
+                            compared = true;
+                            if red {
+                                note_red_on_base(&mut result.steps[at]);
+                            }
+                        }
+                        Err(why) => {
+                            reasons.insert(why);
+                        }
+                    }
+                }
             }
         }
     }
 
-    if result.failures.is_empty() && reasons.is_empty() {
+    // Nothing was red enough to be compared: the reason already there stands.
+    if result.failures.is_empty() && reasons.is_empty() && !compared {
         return;
     }
     if !compared && reasons.is_empty() {
@@ -391,6 +414,43 @@ fn linked_folder(ctx: &Context, repo: &Path, base: &str) -> Result<Option<PathBu
         .find(|folder| fs::symlink_metadata(folder).is_ok_and(|m| temp::is_link(&m))))
 }
 
+const SPENT: &str = "gate timeout_min reached: reruns stopped";
+const INTERRUPTED: &str = "interrupted: reruns stopped";
+
+/// What is left of the budget for one more rerun.
+fn budget(ctx: &Context, deadline: Option<Instant>) -> Result<Option<Duration>, String> {
+    let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+    if remaining.is_some_and(|r| r.is_zero()) {
+        return Err(SPENT.to_string());
+    }
+    if ctx.cancel.is_cancelled() {
+        return Err(INTERRUPTED.to_string());
+    }
+    Ok(remaining)
+}
+
+fn note_red_on_base(step: &mut Step) {
+    let note = match step.note.take() {
+        Some(note) => format!("{note}; red on base too"),
+        None => "red on base too".to_string(),
+    };
+    step.note = Some(note);
+}
+
+/// Whether the command of a step, run again in the clone now on the base, is red.
+fn rerun_step(ctx: &Context, mut spec: Spec, deadline: Option<Instant>) -> Result<bool, String> {
+    spec.timeout = budget(ctx, deadline)?;
+    // The log of the run on the lot is at the path the spec names.
+    spec.output = Output::Discard;
+    ctx.confine(&spec.cwd)?;
+    match runner::run(&spec, ctx.cancel).outcome {
+        Outcome::Exited { code } => Ok(code != 0),
+        Outcome::TimedOut => Err(SPENT.to_string()),
+        Outcome::Interrupted => Err(INTERRUPTED.to_string()),
+        Outcome::SpawnFailed { reason } => Err(format!("rerun on the base: {reason}")),
+    }
+}
+
 /// The reporter lines of `file` run alone, or why there are none to read.
 fn rerun(
     ctx: &Context,
@@ -398,14 +458,7 @@ fn rerun(
     file: &str,
     deadline: Option<Instant>,
 ) -> Result<String, String> {
-    const SPENT: &str = "gate timeout_min reached: reruns stopped";
-    let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-    if remaining.is_some_and(|r| r.is_zero()) {
-        return Err(SPENT.to_string());
-    }
-    if ctx.cancel.is_cancelled() {
-        return Err("interrupted: reruns stopped".to_string());
-    }
+    let remaining = budget(ctx, deadline)?;
     let work = ctx.work.to_string_lossy();
     let argv = rerun_argv.iter().map(|a| {
         // A bare path is a name filter to some runners.
@@ -434,7 +487,7 @@ fn rerun(
         }
         Outcome::Exited { .. } => Ok(String::from_utf8_lossy(&run.stderr).into_owned()),
         Outcome::TimedOut => Err(SPENT.to_string()),
-        Outcome::Interrupted => Err("interrupted: reruns stopped".to_string()),
+        Outcome::Interrupted => Err(INTERRUPTED.to_string()),
         Outcome::SpawnFailed { reason } => Err(format!("rerun of {file}: {reason}")),
     }
 }

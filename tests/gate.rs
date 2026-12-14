@@ -1586,6 +1586,54 @@ fn the_logs_of_red_leaves_are_kept_with_the_run() {
     assert_eq!(kept.len(), 2, "the step log and the leaf log: {kept:?}");
 }
 
+/// An exit-code step running the test file, rerun on the base when red.
+fn checked_step() -> String {
+    step("check", &["bun-like", P2]).replace(" }", ", rerun_on_base = true }")
+}
+
+fn note(ran: &Ran, step: usize) -> String {
+    ran.envelope["result"]["steps"][step]["note"].to_string()
+}
+
+#[test]
+fn a_red_exit_code_step_says_when_the_base_is_red_too() {
+    let config = replay_config(&[checked_step()]);
+    let red = Bench::replay("base-red", &config, "", &[(P2, "// fail t\n")]);
+    let ran = red.run(&["gate", "--no-lot"]);
+    assert_eq!(ran.code, 1, "{}", ran.envelope);
+    assert!(
+        note(&ran, 1).contains("red on base too"),
+        "{}",
+        ran.envelope
+    );
+    assert_eq!(baseline(&ran)["comparison_valid"], true);
+    assert_eq!(ran.envelope["result"]["failures"], json!([]));
+    assert_eq!(baseline(&ran)["pre_existing"], 0);
+    let text = ran.stdout.join("\n");
+    assert!(text.contains("red on base too"), "{text}");
+
+    let green = Bench::replay("base-green", &config, "", &[(P2, "// pass t\n")]);
+    green.write(P2, "// fail t\n");
+    let ran = green.run(&["gate", "--files", P2]);
+    assert_eq!(ran.code, 1, "{}", ran.envelope);
+    assert!(!note(&ran, 1).contains("base"), "{}", ran.envelope);
+    assert_eq!(baseline(&ran)["comparison_valid"], true, "{}", ran.envelope);
+}
+
+#[test]
+fn a_red_step_is_not_rerun_on_a_base_it_cannot_be_compared_with() {
+    let config = replay_config(&[checked_step()]);
+    let bench = Bench::replay("base-deps", &config, "", &[(P2, "// fail t\n")]);
+    let ran = bench.run(&["gate", "--no-lot", "--baseline", "none"]);
+    assert!(!note(&ran, 1).contains("base"), "{}", ran.envelope);
+    assert_eq!(baseline(&ran)["comparison_valid"], false);
+
+    bench.write("deps.lock", "two\n");
+    let ran = bench.run(&["gate", "--files", "deps.lock"]);
+    assert!(!note(&ran, 1).contains("base"), "{}", ran.envelope);
+    assert!(reasons(&ran).contains("deps.lock"), "{}", reasons(&ran));
+}
+
 /// A regression whose steps, after the replay, leave the clone as `steps` made it, run over a
 /// source holding an untracked file. The source must come out unchanged.
 fn switch_after(name: &str, steps: impl FnOnce(&str) -> Vec<String>) -> Ran {
