@@ -18,7 +18,7 @@ steps = [
 ]
 ```
 
-With `report = "ci-replay-json"`, the path after `--json` must be under `{work}`, and the command must write there a result document with `schema_version: 1`: `verdict` (`pass`, `fail`, `interrupted`), `complete`, a tree of `steps` (`id`, `name`, `status`, `logs`, `substeps`) and `failures` (`step`, `file`, `name`, `error_lines`). The command exits 0 exactly when the verdict is `pass`. An exit code that contradicts the document makes the step fail and says so. A document that is missing or refused leaves the step to its exit code, with a warning. A link, a path that resolves outside `{work}`, and a document over 8 MiB are refused.
+With `report = "ci-replay-json"`, the path after `--json` must be under `{work}`, and the command must write there a result document with `schema_version: 1`: `verdict` (`pass`, `fail`, `interrupted`), `complete`, a tree of `steps` (`id`, `name`, `status`, `logs`, `substeps`) and `failures` (`step`, `file`, `name`, `error_lines`). The command exits 0 exactly when the verdict is `pass`. An exit code that contradicts the document makes the step fail and says so. A document that is missing or refused leaves the step to its exit code, with a warning. A link, a path that resolves outside `{work}`, and a document over 8 MiB are refused. The logs of red leaves are copied under `runs/` up to 32 MiB per file and 128 MiB per run; a log past that stays in the work directory, which is then kept.
 
 Each failing test is rerun alone with `rerun_argv`, at the project root, then, when it fails there too, on the base in the same clone:
 

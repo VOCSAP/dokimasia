@@ -22,6 +22,8 @@ use crate::{clone, temp};
 
 const RERUN_LIMIT: usize = 16 * 1024 * 1024;
 const DOCUMENT_LIMIT: u64 = 8 * 1024 * 1024;
+const LOG_FILE_LIMIT: u64 = 32 * 1024 * 1024;
+pub(super) const LOG_TOTAL_LIMIT: u64 = 128 * 1024 * 1024;
 
 /// Under any of these `bun test` prints no line for a test that passes.
 const AGENT_MARKERS: [&str; 4] = ["AGENT", "REPL_ID", "CLAUDECODE", "FORCE_COLOR"];
@@ -82,7 +84,8 @@ pub(super) fn read_step(
 
     for leaf in leaves.iter().filter(|l| l.status.is_red()) {
         for log in &leaf.logs {
-            keep_log(ctx, &step.name, &leaf.id, Path::new(log), result, warnings)
+            let log = Path::new(log);
+            keep_log(ctx, &step.name, &leaf.id, log, &mut result.logs, warnings)
                 .unwrap_or_else(|| *logs_only_in_work = true);
         }
     }
@@ -122,14 +125,25 @@ fn keep_log(
     step: &str,
     leaf: &str,
     log: &Path,
-    result: &mut GateResult,
+    logs: &mut Vec<String>,
     warnings: &mut Vec<String>,
 ) -> Option<()> {
     let (Ok(found), Ok(work)) = (log.canonicalize(), ctx.work.canonicalize()) else {
         return Some(());
     };
-    if !found.starts_with(&work) || !found.is_file() {
+    let Ok(meta) = found.metadata() else {
         return Some(());
+    };
+    if !found.starts_with(&work) || !meta.is_file() {
+        return Some(());
+    }
+    if meta.len() > LOG_FILE_LIMIT.min(ctx.log_room.get()) {
+        warnings.push(format!(
+            "log of {leaf:?} not copied: {} is {} bytes, over the copy limit; it stays in the kept work directory",
+            found.display(),
+            meta.len()
+        ));
+        return None;
     }
     let name = found.file_name()?.to_string_lossy().into_owned();
     let kept = ctx
@@ -137,7 +151,8 @@ fn keep_log(
         .log(LogKind::Step, &format!("{step}/{leaf}/{name}"));
     match fs::copy(&found, &kept) {
         Ok(_) => {
-            result.logs.push(kept.to_string_lossy().into_owned());
+            ctx.log_room.set(ctx.log_room.get() - meta.len());
+            logs.push(kept.to_string_lossy().into_owned());
             Some(())
         }
         Err(e) => {
@@ -517,7 +532,11 @@ fn rerun(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
+    use super::super::{Gated, Project, RunFiles, Source};
     use super::*;
+    use crate::runner::{Cancel, EnvPolicy};
 
     fn folder(name: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -530,6 +549,80 @@ mod tests {
         ));
         fs::create_dir_all(&folder).unwrap();
         folder
+    }
+
+    /// A context whose work directory is `top/work`, over a source repository `top/source`.
+    fn with_context(top: &Path, test: impl FnOnce(&Context)) {
+        let (root, work, runs) = (top.join("source"), top.join("work"), top.join("runs"));
+        for dir in [&root, &work, &runs] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&root)
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let config = crate::config::parse(b"schema = 1\n").unwrap();
+        let project = Project {
+            root: root.to_string_lossy().into_owned(),
+            id: "unit".to_string(),
+            config_md5: String::new(),
+        };
+        let gated = Gated {
+            root: &root,
+            config: &config,
+            project: &project,
+        };
+        let source = Source::open(&root).unwrap();
+        let files = RunFiles::new(&runs, "20261210T000000-gate-0000");
+        let env = EnvPolicy {
+            inherit: true,
+            ..Default::default()
+        };
+        let cancel = Cancel::new();
+        test(&Context {
+            gated: &gated,
+            source: &source,
+            source_top: &root,
+            prefix: Path::new(""),
+            home: top,
+            files: &files,
+            work: &work,
+            env: &env,
+            cancel: &cancel,
+            carry: &[],
+            budget: None,
+            log_room: Cell::new(LOG_TOTAL_LIMIT),
+        });
+    }
+
+    #[test]
+    fn leaf_logs_are_copied_within_the_limit_of_one_file_and_of_the_run() {
+        let top = folder("log-limit");
+        with_context(&top, |ctx| {
+            let sized = |name: &str, length: u64| {
+                let path = ctx.work.join(name);
+                fs::File::create(&path).unwrap().set_len(length).unwrap();
+                path
+            };
+            let (mut logs, mut warnings) = (Vec::new(), Vec::new());
+            let mut keep = |log: &Path, warnings: &mut Vec<String>| {
+                keep_log(ctx, "replay", "leaf", log, &mut logs, warnings)
+            };
+            let full = sized("full.log", LOG_FILE_LIMIT);
+            assert_eq!(keep(&full, &mut warnings), Some(()), "{warnings:?}");
+            let over = sized("over.log", LOG_FILE_LIMIT + 1);
+            assert_eq!(keep(&over, &mut warnings), None);
+            assert!(warnings[0].contains("over.log"), "{warnings:?}");
+
+            ctx.log_room.set(10);
+            assert_eq!(keep(&sized("six.log", 6), &mut warnings), Some(()));
+            assert_eq!(keep(&sized("next.log", 6), &mut warnings), None);
+            assert!(warnings[1].contains("next.log"), "{warnings:?}");
+            assert_eq!(keep(&sized("four.log", 4), &mut warnings), Some(()));
+            assert_eq!(logs.len(), 3, "{logs:?}");
+        });
     }
 
     #[test]

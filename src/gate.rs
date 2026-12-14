@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
@@ -483,6 +484,7 @@ pub fn run(
                     .as_ref()
                     .and_then(|g| g.timeout_min)
                     .map(|m| Duration::from_secs(u64::from(m) * 60)),
+                log_room: Cell::new(attribution::LOG_TOTAL_LIMIT),
             };
             let outcome = refuse_metacharacters(work.path()).and_then(|()| {
                 execute(
@@ -559,6 +561,8 @@ struct Context<'a> {
     carry: &'a [String],
     /// Time left to the installs and steps together, from `gate.timeout_min`.
     budget: Option<Duration>,
+    /// Bytes of red leaf logs that may still be copied under `runs/`.
+    log_room: Cell<u64>,
 }
 
 impl Context<'_> {
@@ -1372,6 +1376,7 @@ mod tests {
             cancel: &cancel,
             carry: &[],
             budget: Some(Duration::from_secs(1)),
+            log_room: Cell::new(0),
         };
         let probe = probe_exe().to_string_lossy().into_owned();
         let pidfile = top.join("pids").to_string_lossy().into_owned();
@@ -1493,6 +1498,7 @@ mod tests {
             cancel: &cancel,
             carry: &[],
             budget: Some(Duration::from_secs(5)),
+            log_room: Cell::new(0),
         };
         let argv = [&probe, "replay", "1", "doc.json", "--json", "{work}/r.json"];
         let mut step = planned("replay", argv.map(String::from).to_vec());
