@@ -48,12 +48,13 @@ pub struct RedTest {
     pub leaf: Option<String>,
     /// Project-relative with `/`, `None` when the run does not prove it.
     pub file: Option<String>,
-    /// Exact, unless longer than [`NAME_BYTES`] or written on several lines: not `unique` then.
+    /// Exact, unless longer than [`NAME_BYTES`], or read from a reporter that wrote it on
+    /// several lines.
     pub name: String,
     /// From 1, among the red tests of this step under the same leaf, file and name.
     pub occurrence: u32,
-    /// The name is whole and no other test the run shows bears this leaf, file and name: it can
-    /// be rerun by name.
+    /// The name is whole, on one line, and no other test the run shows bears this leaf, file
+    /// and name: it can be rerun by name.
     pub unique: bool,
     pub timed_out: bool,
     pub duration_ms: Option<u64>,
@@ -88,6 +89,10 @@ pub enum Gap {
     /// A leaf that was cut before its end.
     CutLeaf {
         leaf: String,
+    },
+    /// A red that no red leaf accounts for: of the node `node`, or of the verdict.
+    UnexplainedRed {
+        node: Option<String>,
     },
     /// A red leaf that names no test.
     UnnamedRed {
@@ -141,9 +146,9 @@ pub fn from_bun_run(
         let identity = (&entry.file, entry.name.as_str());
         let occurrence = occurrences.entry(identity).or_default();
         *occurrence += 1;
-        let (name, whole) = capped(&entry.name, &mut gaps);
+        let (name, matchable) = capped(&entry.name, &mut gaps);
         // A name that goes on to the next line leaves no duration on its first one.
-        let unique = whole && entry.duration_ms.is_some() && borne[&identity] == 1;
+        let unique = matchable && entry.duration_ms.is_some() && borne[&identity] == 1;
         // The note first: it is the error of a test that timed out, and the bounds keep it.
         let error = entry.timed_out.iter().chain(&entry.error);
         let (error_lines, error_truncated) = bounded(error, entry.error_cut);
@@ -201,6 +206,13 @@ pub fn from_document(
             });
         }
     }
+    let before = gaps.len();
+    if !red_below(&document.steps, &mut gaps)
+        && document.verdict == Verdict::Fail
+        && gaps.len() == before
+    {
+        gaps.push(Gap::UnexplainedRed { node: None });
+    }
     let mut red: Vec<&replay::Failure> = document.failures.iter().collect();
     cap(&mut red, &mut gaps);
 
@@ -216,7 +228,7 @@ pub fn from_document(
         let unique = borne[&identity] == 1;
         let occurrence = occurrences.entry(identity).or_insert(0u32);
         *occurrence += 1;
-        let (name, whole) = capped(&failure.name, &mut gaps);
+        let (name, matchable) = capped(&failure.name, &mut gaps);
         let (error_lines, error_truncated) = bounded(&failure.error_lines, false);
         let logs = leaf_logs.get(&failure.step).into_iter().flatten();
         tests.push(RedTest {
@@ -225,7 +237,7 @@ pub fn from_document(
             file: failure.file.clone(),
             name,
             occurrence: *occurrence,
-            unique: unique && whole,
+            unique: unique && matchable,
             timed_out: false,
             duration_ms: None,
             error_lines,
@@ -240,6 +252,25 @@ pub fn from_document(
         });
     }
     Collection { tests, gaps }
+}
+
+/// Whether a leaf among `nodes` or below them is red; a red node with none below is a gap.
+fn red_below(nodes: &[replay::Node], gaps: &mut Vec<Gap>) -> bool {
+    let mut any = false;
+    for node in nodes {
+        any |= if node.substeps.is_empty() {
+            node.status.is_red()
+        } else {
+            let below = red_below(&node.substeps, gaps);
+            if node.status.is_red() && !below {
+                gaps.push(Gap::UnexplainedRed {
+                    node: Some(node.id.clone()),
+                });
+            }
+            below
+        };
+    }
+    any
 }
 
 /// What a `bun test` run leaves unsaid about its failures.
@@ -293,14 +324,15 @@ fn cap<T>(red: &mut Vec<T>, gaps: &mut Vec<Gap>) {
     }
 }
 
-/// The name, and whether it is whole.
+/// The name, and whether a rerun can match it: whole and on one line.
 fn capped(name: &str, gaps: &mut Vec<Gap>) -> (String, bool) {
     let end = name.floor_char_boundary(NAME_BYTES);
     let whole = end == name.len();
     if !whole {
         add(gaps, Gap::NameTooLong);
     }
-    (name[..end].to_string(), whole)
+    let matchable = whole && !name.contains(['\n', '\r']);
+    (name[..end].to_string(), matchable)
 }
 
 /// The first lines of an error within both bounds, and whether anything was left out.

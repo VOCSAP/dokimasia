@@ -446,6 +446,81 @@ fn a_red_leaf_that_names_no_test_is_a_gap() {
     );
 }
 
+/// Every node green and no failure, under the verdict and the nodes the document had.
+fn all_green(document: &mut Value) {
+    fn pass(nodes: &mut Value) {
+        for node in nodes.as_array_mut().unwrap() {
+            node["status"] = json!("pass");
+            pass(&mut node["substeps"]);
+        }
+    }
+    pass(&mut document["steps"]);
+    document["failures"] = json!([]);
+}
+
+#[test]
+fn a_red_verdict_without_a_red_leaf_is_never_a_complete_collection() {
+    let green = document(all_green);
+    let empty = document(|d| {
+        all_green(d);
+        d["steps"] = json!([]);
+    });
+
+    for document in [green, empty] {
+        let collection = from_document(&document);
+        assert_eq!(collection.tests, []);
+        assert_eq!(collection.gaps, [Gap::UnexplainedRed { node: None }]);
+        assert!(!collection.is_complete());
+    }
+}
+
+#[test]
+fn a_red_node_over_green_leaves_is_a_gap() {
+    let collection = from_document(&document(|d| {
+        all_green(d);
+        d["steps"][0]["status"] = json!("fail");
+        d["steps"][0]["substeps"][1]["status"] = json!("fail");
+    }));
+
+    let node = |id: &str| Gap::UnexplainedRed {
+        node: Some(id.to_string()),
+    };
+    assert_eq!(
+        collection.gaps,
+        [node("native/build/step/0"), node("native/build")]
+    );
+}
+
+#[test]
+fn a_named_failure_elsewhere_does_not_account_for_a_red_node() {
+    let collection = from_document(&document(|d| {
+        d["steps"][0]["substeps"][2]["status"] = json!("fail");
+        d["steps"][0]["substeps"][2]["substeps"] = json!([
+            { "id": "extra", "name": "extra", "status": "pass", "logs": [], "substeps": [] }
+        ]);
+    }));
+
+    assert_eq!(collection.tests.len(), 1);
+    assert_eq!(
+        collection.gaps,
+        [Gap::UnexplainedRed {
+            node: Some("native/build/tracked-files".to_string())
+        }]
+    );
+}
+
+#[test]
+fn a_replay_name_holding_a_line_break_is_kept_exact_and_not_called_unique() {
+    for name in ["two\nlines", "two\rlines"] {
+        let test = from_document(&document(|d| d["failures"][0]["name"] = json!(name)))
+            .tests
+            .remove(0);
+
+        assert_eq!(test.name, name);
+        assert!(!test.unique, "{name:?}");
+    }
+}
+
 #[test]
 fn a_leaf_cut_before_its_end_is_a_gap() {
     let collection = from_document(&document(|d| {
