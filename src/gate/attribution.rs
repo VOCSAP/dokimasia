@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,7 @@ use crate::state::LogKind;
 use crate::{clone, temp};
 
 const RERUN_LIMIT: usize = 16 * 1024 * 1024;
+const DOCUMENT_LIMIT: u64 = 8 * 1024 * 1024;
 
 /// Under any of these `bun test` prints no line for a test that passes.
 const AGENT_MARKERS: [&str; 4] = ["AGENT", "REPL_ID", "CLAUDECODE", "FORCE_COLOR"];
@@ -104,7 +105,14 @@ fn document_bytes(document: &Path, work: &Path) -> Result<Vec<u8>, String> {
     if !meta.is_file() || temp::is_link(&meta) || !found.starts_with(work) {
         return Err("is refused: not a regular file of the work directory".to_string());
     }
-    fs::read(found).map_err(unread)
+    let mut bytes = Vec::new();
+    fs::File::open(found)
+        .and_then(|file| file.take(DOCUMENT_LIMIT + 1).read_to_end(&mut bytes))
+        .map_err(unread)?;
+    if bytes.len() as u64 > DOCUMENT_LIMIT {
+        return Err(format!("is refused: larger than {DOCUMENT_LIMIT} bytes"));
+    }
+    Ok(bytes)
 }
 
 /// Copies a log of a red leaf under `runs/`. Only a file of the work directory is taken: the
@@ -504,5 +512,39 @@ fn rerun(
         Outcome::TimedOut => Err(SPENT.to_string()),
         Outcome::Interrupted => Err(INTERRUPTED.to_string()),
         Outcome::SpawnFailed { reason } => Err(format!("rerun of {file}: {reason}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!(
+            "dokimasia-unit-{}-{nanos:x}-{name}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    #[test]
+    fn a_document_is_read_up_to_its_limit_and_refused_past_it() {
+        let work = folder("document-limit");
+        let document = work.join("result.json");
+        let file = fs::File::create(&document).unwrap();
+        file.set_len(DOCUMENT_LIMIT).unwrap();
+        let read = document_bytes(&document, &work).map(|b| b.len() as u64);
+        assert_eq!(read, Ok(DOCUMENT_LIMIT));
+        file.set_len(DOCUMENT_LIMIT + 1).unwrap();
+        let read = document_bytes(&document, &work).map(|b| b.len());
+        assert!(
+            read.as_ref().is_err_and(|e| e.contains("larger than")),
+            "{read:?}"
+        );
     }
 }
