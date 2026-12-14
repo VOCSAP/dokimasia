@@ -354,6 +354,10 @@ fn pump(mut source: impl Read + Send + 'static, sink: Arc<Mutex<Sink>>) -> JoinH
 
 /// Runs `spec` with every descendant confined: on Windows a kill-on-close Job Object,
 /// elsewhere a process group. Never panics on a launch problem: it becomes `SpawnFailed`.
+///
+/// On Windows the first call that attempts a launch irreversibly puts the calling process in
+/// a kill-on-close Job Object: every process the caller creates afterwards, outside this
+/// function too, inherits that job and dies with the caller.
 pub fn run(spec: &Spec, cancel: &Cancel) -> Run {
     let started = Instant::now();
     let failed = |reason: String| Run {
