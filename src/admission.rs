@@ -24,9 +24,6 @@ use crate::temp;
 
 const POLL: Duration = Duration::from_millis(200);
 
-/// How long an admitted gate waits for the transaction to record its work directory.
-const TRANSACTION_WAIT_S: u64 = 10;
-
 const GATE: &str = "gate";
 
 /// Raised when a change to the entry would make another build count it wrong.
@@ -37,6 +34,8 @@ const PROTOCOL_VERSION: u32 = 1;
 const COUNTED: bool = cfg!(windows);
 
 const RESERVE_ATTEMPTS: usize = 64;
+
+const BEING_ADMITTED: &str = "another gate is being admitted";
 
 /// Why a gate was not admitted. Its refusal starts with `gate busy [<code>]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -165,6 +164,8 @@ pub struct Claims<'a> {
 pub struct Admission {
     home: PathBuf,
     holder: Holder,
+    /// When `--wait` ends, for whatever the gate still has to wait for.
+    deadline: Instant,
     /// Held until the place is recorded, so no other gate counts the places without it.
     transaction: Option<Lock>,
     /// Shared between gates where places are counted; a build that takes it exclusively
@@ -187,15 +188,17 @@ impl Admission {
     }
 
     /// Takes the work directory `path`, unless another gate writes there. Refused, nothing
-    /// is to be written in it or removed.
+    /// is to be written in it.
     pub fn claim_work(&mut self, path: &Path, cancel: &Cancel) -> Result<(), Failure> {
-        let _transaction = lock::acquire(
-            &self.home.join("admission"),
-            GATE,
-            "gate admission",
-            Some(TRANSACTION_WAIT_S),
-            cancel,
-        )?;
+        let _transaction = loop {
+            match transaction(&self.home, cancel)? {
+                Some(transaction) => break transaction,
+                None if Instant::now() >= self.deadline => {
+                    return Err(RefusalCode::Admission.refusal(BEING_ADMITTED));
+                }
+                None => thread::sleep(POLL),
+            }
+        };
         let mut others = places(&gates(&self.home), COUNTED)?;
         others.retain(|other| other.run_id != self.holder.run_id);
         let path = temp::resolved(path);
@@ -241,6 +244,7 @@ struct Candidate<'a> {
     work_root: Option<PathBuf>,
     output: Option<PathBuf>,
     places: NonZeroU32,
+    deadline: Instant,
 }
 
 enum Turn {
@@ -269,6 +273,7 @@ pub fn admit(
         work_root: claims.work_root.map(temp::resolved),
         output: claims.output.map(target),
         places,
+        deadline,
     };
     loop {
         if cancel.is_cancelled() {
@@ -279,7 +284,7 @@ pub fn admit(
         }
         match candidate.turn(cancel, next_run_id)? {
             Turn::Admitted(admission) => return Ok(admission),
-            Turn::Refused(code, why) if Instant::now() >= deadline => {
+            Turn::Refused(code, why) if Instant::now() >= candidate.deadline => {
                 return Err(code.refusal(&why));
             }
             Turn::Refused(..) => thread::sleep(POLL),
@@ -314,7 +319,6 @@ impl Candidate<'_> {
         cancel: &Cancel,
         next_run_id: &mut dyn FnMut() -> String,
     ) -> Result<Turn, Failure> {
-        let admission = self.home.join("admission");
         let gates = gates(self.home);
         let repository = exclusive::RepositoryLock::try_take(&self.common_dir, &self.repository)
             .map_err(|e| environment(&self.common_dir, e))?;
@@ -353,17 +357,10 @@ impl Candidate<'_> {
                 )
             });
         };
-        let transaction = free(lock::acquire(
-            &admission,
-            GATE,
-            "gate admission",
-            None,
-            cancel,
-        ))?;
-        let Some(transaction) = transaction else {
+        let Some(transaction) = transaction(self.home, cancel)? else {
             return Ok(Turn::Refused(
                 RefusalCode::Admission,
-                "another gate is being admitted".to_string(),
+                BEING_ADMITTED.to_string(),
             ));
         };
         fs::create_dir_all(&gates).map_err(|e| environment(&gates, e))?;
@@ -402,11 +399,23 @@ impl Candidate<'_> {
                 work: self.work.clone(),
                 output: self.output.clone(),
             },
+            deadline: self.deadline,
             transaction: Some(transaction),
             _barrier: barrier,
             _repository: repository,
         })))
     }
+}
+
+/// The lock under which places are read and taken, `None` while another gate has it.
+fn transaction(home: &Path, cancel: &Cancel) -> Result<Option<Lock>, Failure> {
+    free(lock::acquire(
+        &home.join("admission"),
+        GATE,
+        "gate admission",
+        None,
+        cancel,
+    ))
 }
 
 /// `None` where `taken` was refused because another holds the lock.

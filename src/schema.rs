@@ -38,7 +38,7 @@ pub fn schema_for(target: &str) -> Result<Value, Failure> {
         "lot-freeze" => envelope::<LotManifest>(target),
         "lot-check" => envelope::<LotCheckResult>(target),
         "doctor" => envelope::<Report>(target),
-        "gate" => pinned(schema_for!(GateEnvelope<GateResult>), target),
+        "gate" => nullable_result(pinned(schema_for!(GateEnvelope<GateResult>), target)),
         "ci" => envelope::<CiResult>(target),
         "mutate" => envelope::<MutateResult>(target),
         "mirror-drop" => envelope::<DropResult>(target),
@@ -60,6 +60,17 @@ fn envelope<R: JsonSchema>(kind: &str) -> Schema {
 
 fn with_id(mut schema: Schema, kind: &str) -> Schema {
     schema.insert("$id".into(), json!(schema_id(kind)));
+    schema
+}
+
+/// A refusal and a run still alive have no result, which the Rust type does not say.
+fn nullable_result(mut schema: Schema) -> Schema {
+    if let Some(result) = schema
+        .get_mut("properties")
+        .and_then(|properties| properties.get_mut("result"))
+    {
+        *result = json!({ "anyOf": [result.take(), { "type": "null" }] });
+    }
     schema
 }
 
@@ -113,7 +124,7 @@ mod tests {
         let s = schema_for("gate").unwrap();
         assert_eq!(
             s["properties"]["result"],
-            json!({ "$ref": "#/$defs/GateResult" })
+            json!({ "anyOf": [{ "$ref": "#/$defs/GateResult" }, { "type": "null" }] })
         );
         assert!(s["properties"]["progress"].is_object());
         let required = s["required"].as_array().unwrap();

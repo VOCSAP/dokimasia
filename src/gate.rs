@@ -556,7 +556,13 @@ pub fn run(
             cancel,
         )
         .and_then(|found| {
-            admission.claim_work(found.path(), cancel)?;
+            if let Err(failure) = admission.claim_work(found.path(), cancel) {
+                // A folder a running gate holds is not ours to touch.
+                if admission::claimed(&home, found.path()).is_none() {
+                    found.hand_back(&files);
+                }
+                return Err(failure);
+            }
             found.start(&files, &mut run_state)
         }),
     };

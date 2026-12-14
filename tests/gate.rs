@@ -2518,6 +2518,170 @@ mod admission {
         );
     }
 
+    /// A gate started with `args` whose scratch provider has not answered yet: it has taken
+    /// its place and will record its folder once `release` of the holder exists. Returns the
+    /// folder and the trash of the provider too.
+    fn before_the_folder(bench: &Bench, args: &[&str]) -> (Holder, PathBuf, PathBuf) {
+        let (given, trash) = (scratch("late-folder"), scratch("late-folder-trash"));
+        let answer = bench.repo.with_extension("answer");
+        fs::write(
+            bench.home.join("config.toml"),
+            format!(
+                "[scratch]\ncreate = [{p}, 'echo', '{}', '{}']\nremove = [{p}, 'scratch-remove', '{}']\n",
+                given.display(),
+                answer.display(),
+                trash.display(),
+                p = probe()
+            ),
+        )
+        .unwrap();
+        (Holder::over(bench, args, answer), given, trash)
+    }
+
+    #[test]
+    fn a_busy_transaction_at_the_folder_is_an_admission_refusal_at_once() {
+        let bench = Bench::new("claim-busy", &one_step());
+        let (holder, given, trash) = before_the_folder(&bench, &["gate", "--no-lot"]);
+        let transaction = LockHeld::start(&bench.home.join("admission"));
+        let run_id = holder.run_id.clone();
+
+        let started = Instant::now();
+        assert_eq!(holder.release(), 5);
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "{:?}",
+            started.elapsed()
+        );
+        transaction.release();
+
+        let status = bench.run(&["gate", "status", &run_id]);
+        assert_eq!(status.envelope["admission"]["reason_code"], "admission");
+        assert!(entries(&bench.home.join("admission").join("gates")).is_empty());
+        // Nobody else worked in it: the provider has it back.
+        assert!(!given.exists());
+        assert_eq!(entries(&trash).len(), 1);
+    }
+
+    #[test]
+    fn the_folder_is_waited_for_until_the_end_of_wait_and_no_longer() {
+        let bench = Bench::new("claim-wait", &one_step());
+        for (wait, held_s, code) in [("15", 12, 0), ("2", 12, 5)] {
+            let (holder, _, _) = before_the_folder(&bench, &["gate", "--no-lot", "--wait", wait]);
+            let transaction = LockHeld::start(&bench.home.join("admission"));
+            fs::write(bench.repo.with_extension("answer"), "").unwrap();
+            sleep(Duration::from_secs(held_s));
+            transaction.release();
+            assert_eq!(holder.release(), code, "--wait {wait}");
+            fs::remove_file(bench.repo.with_extension("answer")).unwrap();
+        }
+    }
+
+    /// Checks `value` against `schema` with the keywords the gate schema uses, and fails on
+    /// any other, so that nothing passes unchecked.
+    fn check(root: &Value, schema: &Value, value: &Value) -> Result<(), String> {
+        let refused = |why: &str| Err(format!("{why}: {value} against {schema}"));
+        for (keyword, rule) in schema.as_object().expect("an object schema") {
+            match keyword.as_str() {
+                "$schema" | "$id" | "$defs" | "title" | "description" | "format" => {}
+                "$ref" => {
+                    let target = rule.as_str().unwrap().strip_prefix('#').unwrap();
+                    check(root, root.pointer(target).expect("a definition"), value)?;
+                }
+                "type" => {
+                    let is = |name: &str| match name {
+                        "null" => value.is_null(),
+                        "boolean" => value.is_boolean(),
+                        "integer" => value.is_i64() || value.is_u64(),
+                        "number" => value.is_number(),
+                        "string" => value.is_string(),
+                        "array" => value.is_array(),
+                        "object" => value.is_object(),
+                        other => panic!("unknown type {other}"),
+                    };
+                    let names = rule.as_array().cloned().unwrap_or(vec![rule.clone()]);
+                    if !names.iter().any(|name| is(name.as_str().unwrap())) {
+                        return refused("type");
+                    }
+                }
+                "const" if value != rule => return refused("const"),
+                "const" => {}
+                "enum" if !rule.as_array().unwrap().contains(value) => return refused("enum"),
+                "enum" => {}
+                "minimum" => {
+                    if value.as_f64().is_some_and(|n| n < rule.as_f64().unwrap()) {
+                        return refused("minimum");
+                    }
+                }
+                "required" => {
+                    for name in rule.as_array().unwrap() {
+                        if value.is_object() && value.get(name.as_str().unwrap()).is_none() {
+                            return refused(&format!("missing {name}"));
+                        }
+                    }
+                }
+                "properties" => {
+                    for (name, property) in rule.as_object().unwrap() {
+                        if let Some(found) = value.get(name) {
+                            check(root, property, found)?;
+                        }
+                    }
+                }
+                "items" => {
+                    for item in value.as_array().into_iter().flatten() {
+                        check(root, rule, item)?;
+                    }
+                }
+                "anyOf" | "oneOf" => {
+                    let matching = rule
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|branch| check(root, branch, value).is_ok())
+                        .count();
+                    if matching == 0 || (keyword == "oneOf" && matching > 1) {
+                        return refused(keyword);
+                    }
+                }
+                other => panic!("the schema uses a keyword this check ignores: {other}"),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_emitted_gate_envelope_matches_its_schema() {
+        let schema = dokimasia::schema::schema_for("gate").unwrap();
+        let bench = Bench::new("schema-match", &one_step());
+        let holder = holding(&bench, &["gate", "--no-lot"]);
+        status_while(&bench, &holder.run_id, "hold");
+        let running = bench.run(&["gate", "status", &holder.run_id]).envelope;
+        let refused = bench.run(&["gate", "--no-lot"]).envelope;
+        assert_eq!(holder.release(), 0);
+        fs::remove_file(bench.repo.with_extension("release")).unwrap();
+        let mut killed = holding(&bench, &["gate", "--no-lot"]);
+        // Killed while it starts a git, the gate would leave that child suspended for good.
+        status_while(&bench, &killed.run_id, "hold");
+        killed.child.kill().unwrap();
+        killed.child.wait().unwrap();
+        let gone = bench.run(&["gate", "status", &killed.run_id]).envelope;
+        bench.configure(&one_step());
+        let ended = bench.run(&["gate", "--no-lot"]).envelope;
+
+        assert!(running["result"].is_null() && refused["result"].is_null());
+        assert!(gone["result"].is_null() && ended["result"].is_object());
+        for (name, envelope) in [
+            ("running", &running),
+            ("refused", &refused),
+            ("gone", &gone),
+            ("ended", &ended),
+        ] {
+            check(&schema, &schema, envelope).unwrap_or_else(|why| panic!("{name}: {why}"));
+        }
+        let mut wrong = ended.clone();
+        wrong["result"] = json!({});
+        assert!(check(&schema, &schema, &wrong).is_err(), "an empty result");
+    }
+
     #[test]
     fn a_build_that_runs_alone_is_named_as_the_reason() {
         let bench = Bench::new("older-holder", &one_step());

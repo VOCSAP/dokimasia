@@ -46,6 +46,19 @@ impl Obtained {
         &self.path
     }
 
+    /// Gives back a folder nothing was written in, and records what became of it. One that
+    /// is not empty is kept: something else works in it.
+    pub fn hand_back(self, run: &RunFiles) -> Cleanup {
+        let empty = fs::read_dir(&self.path).is_ok_and(|mut entries| entries.next().is_none());
+        let work = WorkDir {
+            path: self.path,
+            origin: self.origin,
+            run: run.clone(),
+            finished: false,
+        };
+        if empty { work.finish() } else { work.keep() }
+    }
+
     pub fn start(self, run: &RunFiles, state: &mut RunState) -> Result<WorkDir, Failure> {
         let work = WorkDir {
             path: self.path,

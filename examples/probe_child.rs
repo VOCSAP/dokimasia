@@ -463,7 +463,16 @@ fn main() {
             }
         }
         "cwd" => println!("{}", env::current_dir().expect("cwd").display()),
-        "echo" => println!("{}", rest[0]),
+        // Prints `rest[0]`, once the flag `rest[1]` exists when one is given.
+        "echo" => {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while rest.get(1).is_some_and(|flag| !Path::new(flag).exists())
+                && Instant::now() < deadline
+            {
+                sleep(Duration::from_millis(20));
+            }
+            println!("{}", rest[0]);
+        }
         "env" => println!(
             "{}",
             env::var(&rest[0]).unwrap_or_else(|_| "<unset>".to_string())
