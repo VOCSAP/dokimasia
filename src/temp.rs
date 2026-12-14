@@ -52,6 +52,7 @@ impl WorkDir {
     /// recorded in the state as a `left` cleanup with the provider's remove command. A provider
     /// folder that is a link or junction is refused too, but without a remove command, which
     /// could follow the link: the reason names the path and, when readable, its target.
+    /// `cancel` stops the create command, not the removal of the folder it made.
     pub fn create(
         provider: Option<&ScratchProvider>,
         fallback_root: &Path,
@@ -59,8 +60,9 @@ impl WorkDir {
         refuse_under: Option<&Path>,
         run: &RunFiles,
         state: &mut RunState,
+        cancel: &Cancel,
     ) -> Result<WorkDir, Failure> {
-        match make(provider, fallback_root, timeout, refuse_under) {
+        match make(provider, fallback_root, timeout, refuse_under, cancel) {
             Ok((path, origin)) => WorkDir::start(path, origin, run, state),
             Err(refused) => {
                 if let Some(left) = refused.left {
@@ -220,13 +222,14 @@ fn make(
     fallback_root: &Path,
     timeout: Duration,
     refuse_under: Option<&Path>,
+    cancel: &Cancel,
 ) -> Result<(PathBuf, Origin), Refused> {
     let Some(commands) = provider else {
         refuse_inside(fallback_root, refuse_under)?;
         return Ok((fallback_create(fallback_root)?, Origin::Fallback));
     };
     let provider = provider_of(commands, timeout);
-    let path = provider_create(&provider)?;
+    let path = provider_create(&provider, cancel)?;
     let left = |reason: &str, operator_command| Cleanup {
         work_dir: Some(display(&path)),
         status: CleanupStatus::Left,
@@ -266,8 +269,9 @@ pub fn create_persistent(
     fallback_root: &Path,
     timeout: Duration,
     refuse_under: Option<&Path>,
+    cancel: &Cancel,
 ) -> Result<PathBuf, Failure> {
-    make(provider, fallback_root, timeout, refuse_under)
+    make(provider, fallback_root, timeout, refuse_under, cancel)
         .map(|(path, _)| path)
         .map_err(|refused| refused.failure)
 }
@@ -401,13 +405,16 @@ fn first_line(bytes: &[u8]) -> String {
 /// Provider output is a path or an error line; anything longer is truncated.
 const PROVIDER_OUTPUT_LIMIT: usize = 64 * 1024;
 
-/// Runs a provider command; `Err` carries why it did not exit 0.
+/// Runs a provider command; `Err` carries why it did not exit 0, and what it had printed.
 fn invoke(
     provider: &Provider,
     argv: &[OsString],
     extra: Option<&Path>,
     cancel: &Cancel,
-) -> Result<Run, String> {
+) -> Result<Run, (String, Vec<u8>)> {
+    if cancel.is_cancelled() {
+        return Err(("interrupted".to_string(), Vec::new()));
+    }
     let mut argv = argv.to_vec();
     argv.extend(extra.map(|path| path.as_os_str().to_os_string()));
     let spec = Spec {
@@ -420,31 +427,61 @@ fn invoke(
         },
     };
     let run = runner::run(&spec, cancel);
-    match &run.outcome {
-        RunOutcome::Exited { code: 0 } => Ok(run),
-        RunOutcome::Exited { code } => Err(format!("exit {code}: {}", first_line(&run.stderr))),
-        RunOutcome::TimedOut => Err(format!("timed out after {:?}", provider.timeout)),
-        RunOutcome::Interrupted => Err("interrupted".to_string()),
-        RunOutcome::SpawnFailed { reason } => Err(reason.clone()),
-    }
+    let reason = match &run.outcome {
+        RunOutcome::Exited { code: 0 } => return Ok(run),
+        RunOutcome::Exited { code } => format!("exit {code}: {}", first_line(&run.stderr)),
+        RunOutcome::TimedOut => format!("timed out after {:?}", provider.timeout),
+        RunOutcome::Interrupted => "interrupted".to_string(),
+        RunOutcome::SpawnFailed { reason } => reason.clone(),
+    };
+    Err((reason, run.stdout))
 }
 
-fn provider_create(provider: &Provider) -> Result<PathBuf, Failure> {
+fn provider_create(provider: &Provider, cancel: &Cancel) -> Result<PathBuf, Refused> {
     let refused = |reason: String| {
         Failure::new(
             ExitCode::Environment,
             format!("scratch provider create: {reason}"),
         )
     };
-    let run = invoke(provider, &provider.commands.create, None, &Cancel::new()).map_err(refused)?;
+    let run = match invoke(provider, &provider.commands.create, None, cancel) {
+        Ok(run) => run,
+        Err((_, printed)) if cancel.is_cancelled() => {
+            return Err(interrupted_create(provider, &printed));
+        }
+        Err((reason, _)) => return Err(refused(reason).into()),
+    };
     let path = PathBuf::from(first_line(&run.stdout));
     if !path.is_dir() {
         return Err(refused(format!(
             "printed {:?}, which is not a directory",
             path.display()
-        )));
+        ))
+        .into());
     }
     Ok(path)
+}
+
+/// A create command stopped before it ended may have made its folder already: it is reported,
+/// since nothing else records its path.
+fn interrupted_create(provider: &Provider, printed: &[u8]) -> Refused {
+    let path = PathBuf::from(first_line(printed));
+    let mut reason = "scratch provider create: interrupted".to_string();
+    let left = path.is_dir().then(|| {
+        reason = format!("{reason}, folder left at {}", path.display());
+        // No remove command for a link: a removal could follow it.
+        let link = fs::symlink_metadata(&path).is_ok_and(|meta| is_link(&meta));
+        Cleanup {
+            work_dir: Some(display(&path)),
+            status: CleanupStatus::Left,
+            reason: Some(reason.clone()),
+            operator_command: (!link).then(|| operator_command(&provider.commands.remove, &path)),
+        }
+    });
+    Refused {
+        failure: Failure::new(ExitCode::Interrupted, reason),
+        left,
+    }
 }
 
 fn provider_remove(provider: &Provider, path: &Path, cancel: &Cancel) -> Cleanup {
@@ -455,7 +492,7 @@ fn provider_remove(provider: &Provider, path: &Path, cancel: &Cancel) -> Cleanup
         operator_command: Some(operator_command(&provider.commands.remove, path)),
     };
     match invoke(provider, &provider.commands.remove, Some(path), cancel) {
-        Err(reason) => left(format!("scratch provider remove: {reason}")),
+        Err((reason, _)) => left(format!("scratch provider remove: {reason}")),
         Ok(_) if path.exists() => {
             left("scratch provider remove: the directory is still there".to_string())
         }

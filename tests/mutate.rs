@@ -694,3 +694,159 @@ fn ctrl_break_during_a_mutant_exits_130_and_the_next_run_is_unaffected() {
     let ran = bench.run(&["--mutants", &battery, "--test", TEST]);
     assert_eq!(ran.verdicts(), ["survived", "killed"], "{}", ran.envelope);
 }
+
+/// Makes the machine's provider run `create` and `remove` of the probe.
+#[cfg(windows)]
+fn provider(bench: &Bench, create: &[&str], remove: &[&str]) {
+    let probe = probe_exe();
+    let argv = |args: &[&str]| {
+        std::iter::once(probe.to_str().unwrap())
+            .chain(args.iter().copied())
+            .map(|arg| format!("'{arg}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    fs::write(
+        bench.home.join("config.toml"),
+        format!(
+            "[scratch]\ncreate = [{}]\nremove = [{}]\n",
+            argv(create),
+            argv(remove)
+        ),
+    )
+    .unwrap();
+}
+
+/// Runs one battery on its own hidden console and sends it a Ctrl-C once `pidfile` lists the
+/// blocked provider command and its child; both must be dead when it has exited 130.
+#[cfg(windows)]
+fn interrupt_in_provider(bench: &Bench, pidfile: &Path) -> Value {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let battery = bench.battery("interrupted", &[killing("m")]);
+    let json = bench.top.join("interrupted.envelope.json");
+    let started = Instant::now();
+    let output = Command::new(probe_exe())
+        .args(["console-events", "clear"])
+        .arg(pidfile)
+        .args(["2", "c"])
+        .arg(env!("CARGO_BIN_EXE_dokimasia"))
+        .arg("--json")
+        .arg(&json)
+        .args(["mutate", "--mutants", &battery, "--test", TEST])
+        .current_dir(&bench.repo)
+        .env("DOKIMASIA_HOME", &bench.home)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .unwrap();
+
+    let code = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    assert_eq!(code, "130", "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
+    let pids = common::read_pids(pidfile);
+    assert_eq!(pids.len(), 2, "provider command and its child recorded");
+    assert_eq!(common::survivors(&pids), Vec::<u32>::new());
+    let envelope: Value = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
+    assert_eq!(envelope["exit_code"], 130, "{envelope}");
+    envelope
+}
+
+/// The one folder of `root`.
+#[cfg(windows)]
+fn only_folder(root: &Path) -> PathBuf {
+    let mut held: Vec<_> = fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(held.len(), 1, "{held:?}");
+    held.remove(0)
+}
+
+#[cfg(windows)]
+#[test]
+fn ctrl_c_while_the_work_dir_is_created_kills_the_provider_and_reports_the_folder() {
+    let bench = Bench::new("create-ctrl-c", ASSERTS);
+    let (root, pidfile) = (bench.top.join("folders"), bench.top.join("create.pids"));
+    fs::create_dir_all(&root).unwrap();
+    let (root_arg, pid_arg) = (root.to_str().unwrap(), pidfile.to_str().unwrap());
+    provider(
+        &bench,
+        &["scratch-create-hang", root_arg, pid_arg, "0"],
+        &["scratch-refuse"],
+    );
+
+    let envelope = interrupt_in_provider(&bench, &pidfile);
+
+    let left = only_folder(&root);
+    assert_eq!(envelope["cleanup"]["status"], "left", "{envelope}");
+    assert_eq!(envelope["cleanup"]["work_dir"], left.to_str().unwrap());
+    let command = envelope["cleanup"]["operator_command"].as_str().unwrap();
+    assert!(command.contains("scratch-refuse"), "{command}");
+    assert!(bench.mirror_record().is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn ctrl_c_while_the_mirror_is_created_kills_the_provider_and_names_the_folder() {
+    let bench = Bench::new("mirror-create-ctrl-c", ASSERTS);
+    let (root, trash) = (bench.top.join("folders"), bench.top.join("trash"));
+    let pidfile = bench.top.join("create.pids");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&trash).unwrap();
+    let (root_arg, pid_arg) = (root.to_str().unwrap(), pidfile.to_str().unwrap());
+    // The work dir is created first, the mirror second.
+    provider(
+        &bench,
+        &["scratch-create-hang", root_arg, pid_arg, "1"],
+        &["scratch-remove", trash.to_str().unwrap()],
+    );
+
+    let envelope = interrupt_in_provider(&bench, &pidfile);
+
+    let left = only_folder(&root);
+    let reason = envelope["reason"].as_str().unwrap();
+    assert!(
+        reason.contains(&format!("folder left at {}", left.display())),
+        "{reason}"
+    );
+    assert_eq!(envelope["cleanup"]["status"], "removed", "{envelope}");
+    assert!(bench.mirror_record().is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn ctrl_c_while_a_rejected_mirror_is_discarded_kills_the_provider_and_marks_it_dirty() {
+    let bench = Bench::new("discard-ctrl-c", ASSERTS);
+    let (root, trash) = (bench.top.join("folders"), bench.top.join("trash"));
+    let pidfile = bench.top.join("remove.pids");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&trash).unwrap();
+    provider(
+        &bench,
+        &["scratch-create", root.to_str().unwrap()],
+        &[
+            "scratch-remove-hang-mirror",
+            trash.to_str().unwrap(),
+            pidfile.to_str().unwrap(),
+        ],
+    );
+    let first = bench.mutate(&[killing("m")]);
+    assert_eq!(first.code, 0, "{}", first.envelope);
+    let record = bench.mirror_record().unwrap();
+    assert_eq!(record["status"], "clean");
+    let top = PathBuf::from(record["path"].as_str().unwrap());
+    // Rejected by its attestation while its record still says clean.
+    fs::write(top.join("repo").join("deps").join("dep.txt"), "changed\n").unwrap();
+
+    let envelope = interrupt_in_provider(&bench, &pidfile);
+
+    assert!(top.join("repo").is_dir());
+    assert_eq!(bench.mirror_record().unwrap()["status"], "dirty");
+    let warnings = envelope["warnings"].to_string();
+    assert!(warnings.contains("previous mirror left at"), "{warnings}");
+}

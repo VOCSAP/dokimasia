@@ -268,6 +268,7 @@ pub fn run(
         Some(&source_top),
         &files,
         &mut run_state,
+        cancel,
     );
     let (failure, cleanup) = match work {
         Err(failure) => (

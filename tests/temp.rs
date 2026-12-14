@@ -32,7 +32,15 @@ fn create(
     timeout: Duration,
 ) -> Result<WorkDir, Failure> {
     let (files, mut state) = run_state("run");
-    WorkDir::create(provider, root, timeout, None, &files, &mut state)
+    WorkDir::create(
+        provider,
+        root,
+        timeout,
+        None,
+        &files,
+        &mut state,
+        &Cancel::new(),
+    )
 }
 
 fn recorded(files: &RunFiles) -> Cleanup {
@@ -212,7 +220,16 @@ fn finalizer_removes_the_work_dir_after_a_panic() {
 fn work_dir_is_in_the_run_state_as_soon_as_it_exists() {
     let (provider, root) = provider("refuse");
     let (files, mut state) = run_state("created");
-    let work = WorkDir::create(Some(&provider), &root, LIMIT, None, &files, &mut state).unwrap();
+    let work = WorkDir::create(
+        Some(&provider),
+        &root,
+        LIMIT,
+        None,
+        &files,
+        &mut state,
+        &Cancel::new(),
+    )
+    .unwrap();
     let path = work.path().to_str().unwrap().to_string();
     assert_eq!(state.work_dir.as_deref(), Some(path.as_str()));
     let written = state::read_state(&files).unwrap();
@@ -228,8 +245,16 @@ fn a_work_dir_dropped_by_a_panic_records_its_cleanup() {
         let (provider, root) = provider(mode);
         let (files, mut state) = run_state("dropped");
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            let _work =
-                WorkDir::create(Some(&provider), &root, LIMIT, None, &files, &mut state).unwrap();
+            let _work = WorkDir::create(
+                Some(&provider),
+                &root,
+                LIMIT,
+                None,
+                &files,
+                &mut state,
+                &Cancel::new(),
+            )
+            .unwrap();
             panic!("step crashed");
         }));
         assert!(outcome.is_err());
@@ -243,7 +268,16 @@ fn a_work_dir_dropped_by_a_panic_records_its_cleanup() {
 fn finish_records_the_cleanup_it_returns() {
     let (provider, root) = provider("remove");
     let (files, mut state) = run_state("finished");
-    let work = WorkDir::create(Some(&provider), &root, LIMIT, None, &files, &mut state).unwrap();
+    let work = WorkDir::create(
+        Some(&provider),
+        &root,
+        LIMIT,
+        None,
+        &files,
+        &mut state,
+        &Cancel::new(),
+    )
+    .unwrap();
     let cleanup = work.finish();
     assert_eq!(cleanup.status, CleanupStatus::Removed);
     assert_eq!(recorded(&files), cleanup);
@@ -253,7 +287,16 @@ fn finish_records_the_cleanup_it_returns() {
 fn a_stale_state_write_keeps_the_recorded_cleanup() {
     let (provider, root) = provider("remove");
     let (files, mut state) = run_state("stale");
-    let work = WorkDir::create(Some(&provider), &root, LIMIT, None, &files, &mut state).unwrap();
+    let work = WorkDir::create(
+        Some(&provider),
+        &root,
+        LIMIT,
+        None,
+        &files,
+        &mut state,
+        &Cancel::new(),
+    )
+    .unwrap();
     let cleanup = work.finish();
     assert!(state.cleanup.is_none());
     state::write_state(&files, &state).unwrap();
@@ -264,7 +307,16 @@ fn a_stale_state_write_keeps_the_recorded_cleanup() {
 fn keep_leaves_the_work_dir_and_reports_it_kept() {
     let (provider, root) = provider("remove");
     let (files, mut state) = run_state("kept");
-    let work = WorkDir::create(Some(&provider), &root, LIMIT, None, &files, &mut state).unwrap();
+    let work = WorkDir::create(
+        Some(&provider),
+        &root,
+        LIMIT,
+        None,
+        &files,
+        &mut state,
+        &Cancel::new(),
+    )
+    .unwrap();
     let path = work.path().to_path_buf();
     let cleanup = work.keep();
     assert_eq!(cleanup.status, CleanupStatus::Kept);
@@ -334,8 +386,16 @@ fn a_provider_folder_that_is_a_link_is_refused_before_anything_is_written() {
     };
 
     let (files, mut state) = run_state("linked-provider-run");
-    let failure =
-        WorkDir::create(Some(&provider), &root, LIMIT, None, &files, &mut state).unwrap_err();
+    let failure = WorkDir::create(
+        Some(&provider),
+        &root,
+        LIMIT,
+        None,
+        &files,
+        &mut state,
+        &Cancel::new(),
+    )
+    .unwrap_err();
     assert_eq!(failure.code, ExitCode::Environment, "{}", failure.reason);
     let cleanup = recorded(&files);
     assert_eq!(cleanup.status, CleanupStatus::Left);
@@ -347,7 +407,8 @@ fn a_provider_folder_that_is_a_link_is_refused_before_anything_is_written() {
         assert!(reason.contains(part), "{part}: {reason}");
     }
     let failure =
-        dokimasia::temp::create_persistent(Some(&provider), &root, LIMIT, None).unwrap_err();
+        dokimasia::temp::create_persistent(Some(&provider), &root, LIMIT, None, &Cancel::new())
+            .unwrap_err();
     assert_eq!(failure.code, ExitCode::Environment, "{}", failure.reason);
     assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
 }
@@ -363,6 +424,7 @@ fn a_work_dir_inside_the_source_is_refused_before_anything_is_written() {
         Some(&source),
         &files,
         &mut state,
+        &Cancel::new(),
     )
     .unwrap_err();
     assert_eq!(failure.code, ExitCode::Usage, "{}", failure.reason);
@@ -390,8 +452,16 @@ fn a_work_dir_inside_the_source_is_refused_before_anything_is_written() {
 
     let fallback = source.join("work");
     let (files, mut state) = run_state("inside-fallback");
-    let failure =
-        WorkDir::create(None, &fallback, LIMIT, Some(&source), &files, &mut state).unwrap_err();
+    let failure = WorkDir::create(
+        None,
+        &fallback,
+        LIMIT,
+        Some(&source),
+        &files,
+        &mut state,
+        &Cancel::new(),
+    )
+    .unwrap_err();
     assert_eq!(failure.code, ExitCode::Usage);
     assert!(!fallback.exists());
 
@@ -416,6 +486,7 @@ fn a_work_dir_outside_the_source_is_accepted() {
         Some(&source),
         &files,
         &mut state,
+        &Cancel::new(),
     )
     .unwrap();
     assert!(work.tmp_dir().is_dir());
@@ -495,4 +566,24 @@ fn failing_provider_create_is_an_environment_failure() {
     };
     let failure = create(Some(&provider), &scratch("unused"), LIMIT).unwrap_err();
     assert_eq!(failure.code, ExitCode::Environment);
+}
+
+#[test]
+fn a_removal_asked_after_an_interrupt_starts_no_command() {
+    let root = scratch("cancelled-remove");
+    // A program that does not exist: starting it would be reported instead.
+    let provider = ScratchProvider {
+        create: vec!["dokimasia-absent".into()],
+        remove: vec!["dokimasia-absent".into()],
+    };
+    let cancel = Cancel::new();
+    cancel.cancel();
+
+    let cleanup = dokimasia::temp::remove(Some(&provider), &root, LIMIT, &cancel);
+
+    assert_eq!(cleanup.status, CleanupStatus::Left);
+    assert_eq!(
+        cleanup.reason.as_deref(),
+        Some("scratch provider remove: interrupted")
+    );
 }

@@ -357,6 +357,7 @@ pub fn prepare<'a>(request: Request<'a>, report: &mut Report) -> Result<Mirror<'
                     &state::work_root(request.home),
                     PROVIDER_TIMEOUT,
                     Some(request.source_top),
+                    request.cancel,
                 )?;
                 mirror_folders(&top).map_err(refused)?;
                 (top, None)
@@ -454,6 +455,13 @@ fn reusable(
         Err(why) => why,
     };
     report.warnings.push(format!("mirror not reused: {why}"));
+    // A removal that stops halfway must not leave a mirror a later battery would reuse.
+    let dirty = Record {
+        status: Status::Dirty,
+        ..record
+    };
+    let path = record_path(request.home, request.project_id);
+    contract::write_json_atomic(&path, &dirty).map_err(|e| environment(&path, e))?;
     discard(request, &top, report);
     Ok(None)
 }
@@ -502,7 +510,7 @@ fn reuse_dirs(request: &Request) -> Vec<String> {
 }
 
 fn discard(request: &Request, top: &Path, report: &mut Report) {
-    let cleanup = temp::remove(request.provider, top, PROVIDER_TIMEOUT, &Cancel::new());
+    let cleanup = temp::remove(request.provider, top, PROVIDER_TIMEOUT, request.cancel);
     if cleanup.status != CleanupStatus::Removed {
         report.warnings.push(format!(
             "previous mirror left at {}: {}",

@@ -120,6 +120,7 @@ pub fn run(
         Some(&source),
         files,
         &mut run_state,
+        cancel,
     )?;
     let mut env = doctor::env_policy(&target.config.env);
     env.set.extend(clone::tmp_vars(&work.tmp_dir()));

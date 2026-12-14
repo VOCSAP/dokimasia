@@ -394,6 +394,7 @@ pub fn run(
             Some(&source_top),
             &files,
             &mut run_state,
+            cancel,
         ),
     };
     let (code, reason, cleanup) = match work {

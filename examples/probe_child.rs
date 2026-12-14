@@ -34,6 +34,21 @@ fn unique(prefix: &str) -> String {
     format!("{prefix}-{}-{nanos:x}", std::process::id())
 }
 
+/// Never returns in time: records this process and a child of it, then sleeps.
+fn hang(pidfile: &Path) {
+    record(pidfile);
+    #[allow(
+        clippy::zombie_processes,
+        reason = "the leaf must outlive this process"
+    )]
+    Command::new(env::current_exe().expect("exe"))
+        .arg("leaf")
+        .arg(pidfile)
+        .spawn()
+        .expect("leaf");
+    sleep(Duration::from_secs(60));
+}
+
 /// Runs `command` on this console with the "ignore Ctrl-C" flag it inherits set (`ignore`) or
 /// cleared (`clear`), waits until `pidfile` lists `count` processes, then sends each event of
 /// the comma list `events` (`c`, `break`) to the console. After each event, prints the
@@ -421,6 +436,28 @@ fn main() {
             &rest[3],
             &rest[4..],
         ),
+        // `<root> <pidfile> <n>`: while `root` holds fewer than `n` entries, a plain create;
+        // after that the folder is made and printed, and the command never ends.
+        "scratch-create-hang" => {
+            let root = Path::new(&rest[0]);
+            let held = fs::read_dir(root).expect("root").count();
+            let dir = root.join(unique("scratch"));
+            fs::create_dir_all(&dir).expect("scratch dir");
+            println!("{}", dir.display());
+            if held >= rest[2].parse::<usize>().expect("answered creates") {
+                hang(Path::new(&rest[1]));
+            }
+        }
+        // `<trash> <pidfile> <dir>`: never ends on a mirror, moves any other folder.
+        "scratch-remove-hang-mirror" => {
+            let target = Path::new(&rest[2]);
+            if target.join("repo").is_dir() {
+                hang(Path::new(&rest[1]));
+            } else {
+                fs::rename(target, Path::new(&rest[0]).join(unique("trashed")))
+                    .expect("move to trash");
+            }
+        }
         "scratch-refuse" => {
             eprintln!("refused: folder busy");
             std::process::exit(1);
