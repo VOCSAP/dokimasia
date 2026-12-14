@@ -353,6 +353,16 @@ pub fn resolved(path: &Path) -> PathBuf {
     }
 }
 
+/// Where an atomic write to `path` lands: its directory with links followed, its file name as
+/// given. The write renames over a link standing at `path` instead of following it, so that
+/// link must not decide where the file ends up.
+pub fn resolved_write_target(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => resolved(parent).join(name),
+        _ => resolved(path),
+    }
+}
+
 fn refuse_inside(path: &Path, root: Option<&Path>) -> Result<(), Failure> {
     let Some(root) = root else {
         return Ok(());

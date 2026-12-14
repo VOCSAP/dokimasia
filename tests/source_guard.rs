@@ -64,6 +64,13 @@ fn link_dir(link: &Path, target: &Path) {
     std::os::unix::fs::symlink(target, link).unwrap();
 }
 
+fn link_file(link: &Path, target: &Path) {
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(target, link).unwrap();
+    #[cfg(not(windows))]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
 struct Bench {
     top: PathBuf,
     repo: PathBuf,
@@ -237,6 +244,66 @@ fn json_inside_the_checkout_is_refused_and_never_written() {
         &bench.repo.join("out.json"),
         &["ci", "status"],
     );
+}
+
+/// The write lands on the name given, whatever that name links to: a link in the checkout is
+/// refused as a place to write, and neither it nor what it points at is touched.
+fn assert_link_refused(bench: &Bench, link: &Path, home: &Path, args: &[&str]) {
+    let mut all = vec!["--json", link.to_str().unwrap()];
+    all.extend(args);
+    let before = bench.snapshot();
+    let (code, stderr) = bench.run(&bench.repo, home, true, &all);
+    assert_eq!(code, 2, "{args:?}: {stderr}");
+    assert!(
+        stderr.contains("where dokimasia writes nothing"),
+        "{args:?}: {stderr}"
+    );
+    assert!(!home.exists(), "{args:?}");
+    assert_eq!(bench.snapshot(), before, "{args:?}");
+}
+
+#[test]
+fn json_naming_a_file_link_out_of_the_checkout_is_refused_and_the_link_kept() {
+    let bench = Bench::new("guard-json-file-link");
+    let outside = bench.top.join("outside.json");
+    fs::write(&outside, "outside\n").unwrap();
+    let link = bench.repo.join("out.json");
+    link_file(&link, &outside);
+    let home = bench.top.join("home");
+    for args in COMMANDS {
+        assert_link_refused(&bench, &link, &home, args);
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{args:?}: the link was replaced"
+        );
+        assert_eq!(
+            fs::canonicalize(&link).unwrap(),
+            fs::canonicalize(&outside).unwrap(),
+            "{args:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside).unwrap(),
+            "outside\n",
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn json_naming_a_directory_link_out_of_the_checkout_is_refused_and_the_target_left_empty() {
+    let bench = Bench::new("guard-json-dir-link");
+    let outside = bench.top.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let link = bench.repo.join("out");
+    link_dir(&link, &outside);
+    let home = bench.top.join("home");
+    for args in COMMANDS {
+        assert_link_refused(&bench, &link, &home, args);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0, "{args:?}");
+    }
 }
 
 #[test]

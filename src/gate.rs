@@ -263,7 +263,7 @@ fn refuse_metacharacters(work: &Path) -> Result<(), Failure> {
 /// checkouts are the repositories holding `cwd` and the config above it; outside any
 /// repository there is no source to protect.
 pub fn refuse_json_in_source(cwd: &Path, json: &Path) -> Result<(), Failure> {
-    let target = temp::resolved(&cwd.join(json));
+    let target = temp::resolved_write_target(&cwd.join(json));
     let config = config::discover(cwd).ok();
     let clients = [Some(cwd), config.as_deref().and_then(Path::parent)];
     for dir in clients
