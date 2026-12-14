@@ -463,6 +463,7 @@ fn main() {
             }
         }
         "cwd" => println!("{}", env::current_dir().expect("cwd").display()),
+        "echo" => println!("{}", rest[0]),
         "env" => println!(
             "{}",
             env::var(&rest[0]).unwrap_or_else(|_| "<unset>".to_string())

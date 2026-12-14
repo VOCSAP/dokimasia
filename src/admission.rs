@@ -1,38 +1,56 @@
 //! Which gates may run at once: one per repository whatever the state directory, and a
-//! number of places per state directory.
+//! number of places per state directory, none of which writes where another does.
 
 use std::fmt;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io;
 use std::num::NonZeroU32;
-use std::path::{Path, PathBuf};
+use std::path::{self, Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::contract::{self, ExitCode, Failure};
 use crate::lock::{self, Lock};
 use crate::runner::Cancel;
-use crate::state;
+use crate::state::{self, RunFiles};
 use crate::temp;
 
 const POLL: Duration = Duration::from_millis(200);
 
-/// Counting the places takes milliseconds; longer than this, something is stuck.
+/// How long an admitted gate waits for the transaction to record its work directory.
 const TRANSACTION_WAIT_S: u64 = 10;
 
 const GATE: &str = "gate";
 
+/// Raised when a change to the entry would make another build count it wrong.
+const PROTOCOL_VERSION: u32 = 1;
+
+/// Places are tied to their process by PID and creation time, which is only read on
+/// Windows. Elsewhere one gate runs per state directory, excluded by `gate.lock` itself.
+const COUNTED: bool = cfg!(windows);
+
+const RESERVE_ATTEMPTS: usize = 64;
+
+/// How a refusal for a `--json` destination in use starts: nothing may then be written there.
+const OUTPUT_BUSY: &str = "gate busy [output]";
+
 /// A place as `admission/gates/<run_id>.json` records it.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Holder {
+    protocol_version: u32,
     run_id: String,
     pid: u32,
     /// Pins the PID against reuse.
     process_created: Option<u64>,
     repository: String,
+    /// The work directory, once known.
+    work: Option<PathBuf>,
+    /// The `--json` destination.
+    output: Option<PathBuf>,
 }
 
 impl fmt::Display for Holder {
@@ -41,32 +59,94 @@ impl fmt::Display for Holder {
     }
 }
 
+impl Holder {
+    fn claims(&self) -> impl Iterator<Item = &Path> {
+        [self.work.as_deref(), self.output.as_deref()]
+            .into_iter()
+            .flatten()
+    }
+}
+
+/// What a gate is about to write outside its own run files.
+#[derive(Debug, Default)]
+pub struct Claims<'a> {
+    /// `--work`.
+    pub work: Option<&'a Path>,
+    /// Where the work directory will be created, when no provider gives it.
+    pub work_root: Option<&'a Path>,
+    /// `--json`.
+    pub output: Option<&'a Path>,
+}
+
 /// One place, and its repository, until dropped.
 pub struct Admission {
-    entry: PathBuf,
+    home: PathBuf,
     holder: Holder,
     /// Held until the place is recorded, so no other gate counts the places without it.
     transaction: Option<Lock>,
-    /// Shared between gates; a build that takes it exclusively runs alone.
+    /// Shared between gates where places are counted; a build that takes it exclusively
+    /// runs alone.
     _barrier: Lock,
     _repository: exclusive::RepositoryLock,
 }
 
 impl Admission {
+    pub fn run_id(&self) -> &str {
+        &self.holder.run_id
+    }
+
     /// Records the place. Called once the run state exists, so that whoever is refused can
     /// ask for the status of the run it is told about.
     pub fn announce(&mut self) -> Result<(), Failure> {
-        contract::write_json_atomic(&self.entry, &self.holder)
-            .map_err(|e| environment(&self.entry, e))?;
+        self.record()?;
         self.transaction = None;
         Ok(())
+    }
+
+    /// Takes the work directory `path`, unless another gate writes there. Refused, nothing
+    /// is to be written in it or removed.
+    pub fn claim_work(&mut self, path: &Path, cancel: &Cancel) -> Result<(), Failure> {
+        let _transaction = lock::acquire(
+            &self.home.join("admission"),
+            GATE,
+            "gate admission",
+            Some(TRANSACTION_WAIT_S),
+            cancel,
+        )?;
+        let mut others = places(&gates(&self.home), COUNTED)?;
+        others.retain(|other| other.run_id != self.holder.run_id);
+        let path = temp::resolved(path);
+        if let Some(why) = conflict(&others, Some(&path), None, None) {
+            return Err(Failure::new(ExitCode::Busy, format!("gate busy {why}")));
+        }
+        self.holder.work = Some(path);
+        self.record()
+    }
+
+    fn entry(&self) -> PathBuf {
+        entry(&gates(&self.home), &self.holder.run_id)
+    }
+
+    fn record(&self) -> Result<(), Failure> {
+        let entry = self.entry();
+        contract::write_json_atomic(&entry, &self.holder).map_err(|e| environment(&entry, e))
     }
 }
 
 impl Drop for Admission {
     fn drop(&mut self) {
-        // Left behind, the entry is removed by the next gate, this process being gone.
-        let _ = fs::remove_file(&self.entry);
+        if self.transaction.is_some() {
+            // Never announced: the id is given back unless the run wrote its state.
+            let state = run_files(&self.home, &self.holder.run_id).state();
+            if fs::metadata(&state).is_ok_and(|meta| meta.len() == 0) {
+                let _ = fs::remove_file(&state);
+            }
+        }
+        // Only this place: left behind, it goes with the next gate, this process being gone.
+        let entry = self.entry();
+        if read_place(&entry).is_ok_and(|held| held.as_ref() == Some(&self.holder)) {
+            let _ = fs::remove_file(entry);
+        }
     }
 }
 
@@ -74,7 +154,9 @@ struct Candidate<'a> {
     home: &'a Path,
     common_dir: &'a Path,
     repository: String,
-    run_id: &'a str,
+    work: Option<PathBuf>,
+    work_root: Option<PathBuf>,
+    output: Option<PathBuf>,
     places: NonZeroU32,
 }
 
@@ -83,22 +165,26 @@ enum Turn {
     Refused(String),
 }
 
-/// Takes a place for the gate `run_id` of the repository whose shared git directory is
-/// `common_dir`, retrying for up to `wait` seconds.
+/// Takes a place for a gate of the repository whose shared git directory is `common_dir`,
+/// retrying for up to `wait` seconds, and reserves for it one of the ids `next_run_id` gives.
 pub fn admit(
     home: &Path,
     common_dir: &Path,
-    run_id: &str,
+    claims: &Claims,
     places: NonZeroU32,
     wait: Option<u64>,
     cancel: &Cancel,
+    next_run_id: &mut dyn FnMut() -> String,
 ) -> Result<Box<Admission>, Failure> {
+    check_places(places, COUNTED)?;
     let deadline = lock::deadline(wait)?;
     let candidate = Candidate {
         home,
         common_dir,
         repository: repository_key(common_dir)?,
-        run_id,
+        work: claims.work.map(temp::resolved),
+        work_root: claims.work_root.map(temp::resolved),
+        output: claims.output.map(target),
         places,
     };
     loop {
@@ -108,7 +194,7 @@ pub fn admit(
                 "interrupted while waiting to start a gate",
             ));
         }
-        match candidate.turn(cancel)? {
+        match candidate.turn(cancel, next_run_id)? {
             Turn::Admitted(admission) => return Ok(admission),
             Turn::Refused(why) if Instant::now() >= deadline => {
                 return Err(Failure::new(ExitCode::Busy, format!("gate busy {why}")));
@@ -118,15 +204,42 @@ pub fn admit(
     }
 }
 
+/// The running gate of `home` whose work directory or `--json` destination `path` touches.
+pub fn claimed(home: &Path, path: &Path) -> Option<String> {
+    let path = target(path);
+    running(&gates(home))
+        .into_iter()
+        .find(|holder| holder.claims().any(|claim| overlaps(claim, &path)))
+        .map(|holder| holder.to_string())
+}
+
+/// The refusal of a command that would write `output` while a gate holds it.
+pub fn output_busy(output: &Path, holder: &str) -> Failure {
+    Failure::new(
+        ExitCode::Busy,
+        format!("{OUTPUT_BUSY}: {} is in use by {holder}", output.display()),
+    )
+}
+
+/// Whether `failure` must leave `json` untouched, its destination being in use.
+pub fn keeps_off(failure: &Failure, home: Option<&Path>, json: &Path) -> bool {
+    failure.reason.starts_with(OUTPUT_BUSY)
+        || home.is_some_and(|home| claimed(home, json).is_some())
+}
+
 impl Candidate<'_> {
-    /// One attempt: whatever it took is released when it is refused.
-    fn turn(&self, cancel: &Cancel) -> Result<Turn, Failure> {
+    /// One attempt, waiting for nothing: whatever it took is released when it is refused.
+    fn turn(
+        &self,
+        cancel: &Cancel,
+        next_run_id: &mut dyn FnMut() -> String,
+    ) -> Result<Turn, Failure> {
         let admission = self.home.join("admission");
-        let gates = admission.join("gates");
+        let gates = gates(self.home);
         let repository = exclusive::RepositoryLock::try_take(self.common_dir, &self.repository)
             .map_err(|e| environment(self.common_dir, e))?;
         let Some(repository) = repository else {
-            let holder = taken(&gates)?
+            let holder = running(&gates)
                 .into_iter()
                 .find(|holder| holder.repository == self.repository);
             return Ok(Turn::Refused(match holder {
@@ -134,22 +247,40 @@ impl Candidate<'_> {
                 None => "[repository]: another gate of this repository is running".to_string(),
             }));
         };
-        let Some(barrier) = lock::try_shared(self.home, GATE)? else {
+        let barrier = if COUNTED {
+            lock::try_shared(self.home, GATE)?
+        } else {
+            free(lock::acquire(self.home, GATE, GATE, None, cancel))?
+        };
+        let Some(barrier) = barrier else {
             let owner = lock::owner(self.home, GATE).unwrap_or_else(|| "another gate".to_string());
             return Ok(Turn::Refused(format!(
                 "[capacity]: {owner} holds {}",
                 self.home.join("gate.lock").display()
             )));
         };
-        let transaction = lock::acquire(
+        let transaction = free(lock::acquire(
             &admission,
             GATE,
             "gate admission",
-            Some(TRANSACTION_WAIT_S),
+            None,
             cancel,
-        )?;
+        ))?;
+        let Some(transaction) = transaction else {
+            return Ok(Turn::Refused(
+                "[capacity]: another gate is being admitted".to_string(),
+            ));
+        };
         fs::create_dir_all(&gates).map_err(|e| environment(&gates, e))?;
-        let live = taken(&gates)?;
+        let live = places(&gates, COUNTED)?;
+        if let Some(why) = conflict(
+            &live,
+            self.work.as_deref(),
+            self.work_root.as_deref(),
+            self.output.as_deref(),
+        ) {
+            return Ok(Turn::Refused(why));
+        }
         if live.len() >= self.places.get() as usize {
             let holders: Vec<String> = live.iter().map(Holder::to_string).collect();
             return Ok(Turn::Refused(format!(
@@ -159,14 +290,18 @@ impl Candidate<'_> {
                 holders.join(", ")
             )));
         }
+        let run_id = reserve(self.home, next_run_id)?;
         let pid = std::process::id();
         Ok(Turn::Admitted(Box::new(Admission {
-            entry: gates.join(format!("{}.json", self.run_id)),
+            home: self.home.to_path_buf(),
             holder: Holder {
-                run_id: self.run_id.to_string(),
+                protocol_version: PROTOCOL_VERSION,
+                run_id,
                 pid,
                 process_created: state::process_created(pid),
                 repository: self.repository.clone(),
+                work: self.work.clone(),
+                output: self.output.clone(),
             },
             transaction: Some(transaction),
             _barrier: barrier,
@@ -175,27 +310,169 @@ impl Candidate<'_> {
     }
 }
 
-/// The places held under `gates`. The entry of a process that is gone is removed.
-fn taken(gates: &Path) -> Result<Vec<Holder>, Failure> {
-    let entries = match fs::read_dir(gates) {
-        Ok(entries) => entries,
+/// `None` where `taken` was refused because another holds the lock.
+fn free(taken: Result<Lock, Failure>) -> Result<Option<Lock>, Failure> {
+    match taken {
+        Ok(lock) => Ok(Some(lock)),
+        Err(failure) if failure.code == ExitCode::Busy => Ok(None),
+        Err(failure) => Err(failure),
+    }
+}
+
+fn check_places(places: NonZeroU32, counted: bool) -> Result<(), Failure> {
+    if counted || places.get() == 1 {
+        return Ok(());
+    }
+    Err(Failure::new(
+        ExitCode::Usage,
+        format!(
+            "gate.max_parallel = {places}: more than one place needs Windows, where a place \
+             is tied to its process"
+        ),
+    ))
+}
+
+/// Why `live` does not let a gate write `work`, create under `work_root` or write `output`.
+fn conflict(
+    live: &[Holder],
+    work: Option<&Path>,
+    work_root: Option<&Path>,
+    output: Option<&Path>,
+) -> Option<String> {
+    live.iter().find_map(|holder| {
+        let touched = |path: &Path| holder.claims().any(|claim| overlaps(claim, path));
+        if let Some(output) = output.filter(|path| touched(path)) {
+            return Some(format!(
+                "[output]: {} is in use by {holder}",
+                output.display()
+            ));
+        }
+        if let Some(work) = work.filter(|path| touched(path)) {
+            return Some(format!("[work]: {} is in use by {holder}", work.display()));
+        }
+        let root = work_root?;
+        let held = holder.work.as_deref()?;
+        folded(root).starts_with(folded(held)).then(|| {
+            format!(
+                "[work]: {} lies in the work directory of {holder}",
+                root.display()
+            )
+        })
+    })
+}
+
+/// Whether one path is the other or lies under it, links already followed.
+fn overlaps(a: &Path, b: &Path) -> bool {
+    let (a, b) = (folded(a), folded(b));
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
+/// Windows names are compared without their case.
+fn folded(path: &Path) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(path.to_string_lossy().to_lowercase())
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Where writing `path` lands.
+fn target(path: &Path) -> PathBuf {
+    let absolute = path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    temp::resolved_write_target(&absolute)
+}
+
+fn gates(home: &Path) -> PathBuf {
+    home.join("admission").join("gates")
+}
+
+fn entry(gates: &Path, run_id: &str) -> PathBuf {
+    gates.join(format!("{run_id}.json"))
+}
+
+fn run_files(home: &Path, run_id: &str) -> RunFiles {
+    RunFiles::new(&state::runs_dir(home), run_id)
+}
+
+/// A run id no run artefact and no place carries, reserved by creating its empty state file.
+/// Only under the transaction.
+fn reserve(home: &Path, next_run_id: &mut dyn FnMut() -> String) -> Result<String, Failure> {
+    let runs = state::runs_dir(home);
+    fs::create_dir_all(&runs).map_err(|e| environment(&runs, e))?;
+    let mut artefacts = Vec::new();
+    for found in fs::read_dir(&runs).map_err(|e| environment(&runs, e))? {
+        let found = found.map_err(|e| environment(&runs, e))?;
+        artefacts.push(found.file_name().to_string_lossy().into_owned());
+    }
+    for _ in 0..RESERVE_ATTEMPTS {
+        let run_id = next_run_id();
+        let prefix = format!("{run_id}.");
+        if artefacts.iter().any(|name| name.starts_with(&prefix))
+            || entry(&gates(home), &run_id).exists()
+        {
+            continue;
+        }
+        let state = run_files(home, &run_id).state();
+        match OpenOptions::new().write(true).create_new(true).open(&state) {
+            Ok(_) => return Ok(run_id),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(environment(&state, e)),
+        }
+    }
+    Err(environment(&runs, "no free run id"))
+}
+
+/// The entry at `path`, `None` once its gate removed it. One of another protocol is refused:
+/// what it holds cannot be told.
+fn read_place(path: &Path) -> Result<Option<Holder>, Failure> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(environment(path, e)),
+    };
+    let value: Value = serde_json::from_slice(&bytes).map_err(|e| environment(path, e))?;
+    if value["protocol_version"] != PROTOCOL_VERSION {
+        return Err(environment(
+            path,
+            format!(
+                "protocol_version {} is not {PROTOCOL_VERSION}: another dokimasia wrote this place",
+                value["protocol_version"]
+            ),
+        ));
+    }
+    serde_json::from_value(value)
+        .map(Some)
+        .map_err(|e| environment(path, e))
+}
+
+fn entries(gates: &Path) -> Result<Vec<PathBuf>, Failure> {
+    let listed = match fs::read_dir(gates) {
+        Ok(listed) => listed,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(environment(gates, e)),
     };
-    let mut live = Vec::new();
-    for entry in entries {
-        let path = entry.map_err(|e| environment(gates, e))?.path();
-        if path.extension().is_none_or(|extension| extension != "json") {
-            continue;
+    let mut paths = Vec::new();
+    for found in listed {
+        let path = found.map_err(|e| environment(gates, e))?.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            paths.push(path);
         }
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            // Its gate ended since the folder was listed.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(environment(&path, e)),
+    }
+    Ok(paths)
+}
+
+/// The places held, the others removed. Only under the transaction. Where places are not
+/// counted the caller holds `gate.lock` alone, so none is held.
+fn places(gates: &Path, counted: bool) -> Result<Vec<Holder>, Failure> {
+    let mut live = Vec::new();
+    for path in entries(gates)? {
+        let Some(holder) = read_place(&path)? else {
+            continue;
         };
-        let holder: Holder = serde_json::from_slice(&bytes).map_err(|e| environment(&path, e))?;
-        if state::process_alive(holder.pid, holder.process_created) {
+        if counted && state::process_alive(holder.pid, holder.process_created) {
             live.push(holder);
         } else if let Err(e) = fs::remove_file(&path)
             && e.kind() != io::ErrorKind::NotFound
@@ -204,6 +481,17 @@ fn taken(gates: &Path) -> Result<Vec<Holder>, Failure> {
         }
     }
     Ok(live)
+}
+
+/// The places of live processes, read without the transaction and removing nothing. An
+/// entry that cannot be read is passed over: this only names a holder.
+fn running(gates: &Path) -> Vec<Holder> {
+    entries(gates)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|path| read_place(path).ok().flatten())
+        .filter(|holder| state::process_alive(holder.pid, holder.process_created))
+        .collect()
 }
 
 /// The same for every path naming one git directory, so for every worktree of a repository.
@@ -311,10 +599,73 @@ mod exclusive {
 mod tests {
     use super::*;
 
+    /// A folder under the temp dir for one test, which leaves it there.
+    fn folder(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("dokimasia-admission-{}-{name}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Admits a gate of the repository `common_dir` to two places, offering `ids` in turn.
+    #[cfg(windows)]
+    fn admit_as(home: &Path, common_dir: &Path, ids: &[&str]) -> Box<Admission> {
+        let mut offered = ids.iter();
+        admit(
+            home,
+            common_dir,
+            &Claims::default(),
+            NonZeroU32::new(2).unwrap(),
+            None,
+            &Cancel::new(),
+            &mut || offered.next().expect("an id left to offer").to_string(),
+        )
+        .unwrap()
+    }
+
+    #[cfg(windows)]
     #[test]
-    fn a_place_is_held_only_by_the_process_that_took_it() {
-        let gates = std::env::temp_dir().join(format!("dokimasia-places-{}", std::process::id()));
-        fs::create_dir_all(&gates).unwrap();
+    fn two_gates_never_get_one_run_id() {
+        let home = folder("collision-home");
+        let mut first = admit_as(&home, &folder("collision-a"), &["same"]);
+        first.announce().unwrap();
+        fs::write(run_files(&home, "old").verdict(), "{}").unwrap();
+
+        let second = admit_as(&home, &folder("collision-b"), &["same", "old", "free"]);
+
+        assert_eq!(first.run_id(), "same");
+        assert_eq!(second.run_id(), "free");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_place_is_removed_only_by_the_gate_it_names() {
+        let home = folder("lease-home");
+        let mut admission = admit_as(&home, &folder("lease-a"), &["mine"]);
+        admission.announce().unwrap();
+        let path = entry(&gates(&home), "mine");
+        let mut other = admission.holder.clone();
+        other.pid += 1;
+        contract::write_json_atomic(&path, &other).unwrap();
+
+        drop(admission);
+
+        assert!(path.is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_admission_never_announced_gives_its_run_id_back() {
+        let home = folder("unannounced-home");
+
+        drop(admit_as(&home, &folder("unannounced-a"), &["unused"]));
+
+        assert!(!run_files(&home, "unused").state().exists());
+    }
+
+    /// Two places of this process, one of them taken for a reused PID.
+    fn two_places(gates: &Path) {
+        fs::create_dir_all(gates).unwrap();
         let pid = std::process::id();
         let created = state::process_created(pid);
         for (run_id, process_created) in [
@@ -322,23 +673,44 @@ mod tests {
             ("reused-pid", created.map(|stamp| stamp.wrapping_add(1))),
         ] {
             let holder = Holder {
+                protocol_version: PROTOCOL_VERSION,
                 run_id: run_id.to_string(),
                 pid,
                 process_created,
                 repository: String::new(),
+                work: None,
+                output: None,
             };
-            contract::write_json_atomic(&gates.join(format!("{run_id}.json")), &holder).unwrap();
+            contract::write_json_atomic(&entry(gates, run_id), &holder).unwrap();
         }
+    }
 
-        let held: Vec<String> = taken(&gates)
+    #[cfg(windows)]
+    #[test]
+    fn a_place_is_held_only_by_the_process_that_took_it() {
+        let gates = folder("places");
+        two_places(&gates);
+
+        let held: Vec<String> = places(&gates, true)
             .unwrap()
             .into_iter()
             .map(|holder| holder.run_id)
             .collect();
 
         assert_eq!(held, ["alive"]);
-        assert!(!gates.join("reused-pid.json").exists());
-        fs::remove_file(gates.join("alive.json")).unwrap();
-        fs::remove_dir(&gates).unwrap();
+        assert!(!entry(&gates, "reused-pid").exists());
+    }
+
+    #[test]
+    fn where_places_are_not_counted_one_is_admitted_and_no_pid_is_trusted() {
+        assert!(check_places(NonZeroU32::MIN, false).is_ok());
+        let refused = check_places(NonZeroU32::new(2).unwrap(), false).unwrap_err();
+        assert_eq!(refused.code, ExitCode::Usage);
+        assert!(refused.reason.contains("Windows"), "{}", refused.reason);
+
+        let gates = folder("uncounted");
+        two_places(&gates);
+        assert!(places(&gates, false).unwrap().is_empty());
+        assert!(entries(&gates).unwrap().is_empty());
     }
 }

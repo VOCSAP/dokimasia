@@ -2318,8 +2318,210 @@ fn the_switch_to_the_base_follows_neither_a_new_link_nor_a_moved_worktree() {
 }
 
 /// Which gates may run at once.
+#[cfg(windows)]
 mod admission {
     use super::*;
+
+    /// A gate of `bench` running until released, started with `args`.
+    fn holding(bench: &Bench, args: &[&str]) -> Holder {
+        let release = bench.repo.with_extension("release");
+        bench.configure(&format!(
+            "[gate]\nsteps = [{}]\n",
+            step("hold", &["wait-file", release.to_str().unwrap(), "60"])
+        ));
+        Holder::over(bench, args, release)
+    }
+
+    /// Exit code and stderr of a refused run that asked for no `--json` of the bench.
+    fn refused(bench: &Bench, args: &[&str]) -> String {
+        let (code, stderr) = bench.bare(args);
+        assert_eq!(code, 5, "{args:?}: {stderr}");
+        stderr
+    }
+
+    fn text(path: &Path) -> &str {
+        path.to_str().unwrap()
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_work_folder_in_use_is_left_alone_by_a_second_gate() {
+        let bench = Bench::new("same-work", &one_step());
+        places(&bench.home, 2);
+        let other = neighbour(&bench, "same-work-other");
+        let work = scratch("same-work-dir");
+        fs::create_dir(work.join("sub")).unwrap();
+        let holder = holding(&bench, &["gate", "--no-lot", "--work", text(&work)]);
+        status_while(&bench, &holder.run_id, "hold");
+        let before = entries(&work);
+
+        for dir in [&work, &work.join("sub")] {
+            let stderr = refused(&other, &["gate", "--no-lot", "--work", text(dir)]);
+            assert!(stderr.contains("[work]"), "{stderr}");
+        }
+        let inside = work.join("sub").join("out.json");
+        let stderr = refused(&other, &["--json", text(&inside), "gate", "--no-lot"]);
+        assert!(stderr.contains("[output]"), "{stderr}");
+
+        assert_eq!(entries(&work), before);
+        assert!(entries(&work.join("sub")).is_empty());
+        assert_eq!(holder.release(), 0);
+    }
+
+    #[test]
+    fn a_work_root_inside_a_folder_in_use_gets_nothing_from_a_second_gate() {
+        let bench = Bench::new("work-root", &one_step());
+        places(&bench.home, 2);
+        let other = neighbour(&bench, "work-root-other");
+        let work = bench.home.join("work");
+        fs::create_dir(&work).unwrap();
+        let holder = holding(&bench, &["gate", "--no-lot", "--work", text(&work)]);
+        status_while(&bench, &holder.run_id, "hold");
+        let before = entries(&work);
+        let stderr = refused(&other, &["gate", "--no-lot"]);
+        assert!(stderr.contains("[work]"), "{stderr}");
+        assert_eq!(entries(&work), before);
+        assert_eq!(holder.release(), 0);
+    }
+
+    #[test]
+    fn a_provider_folder_in_use_is_neither_used_nor_removed() {
+        let bench = Bench::new("same-provider", &one_step());
+        let (given, trash) = (scratch("same-provider-dir"), scratch("same-provider-trash"));
+        fs::write(
+            bench.home.join("config.toml"),
+            format!(
+                "[scratch]\ncreate = [{p}, 'echo', '{}']\nremove = [{p}, 'scratch-remove', '{}']\n[gate]\nmax_parallel = 2\n",
+                given.display(),
+                trash.display(),
+                p = probe()
+            ),
+        )
+        .unwrap();
+        let other = neighbour(&bench, "same-provider-other");
+        let holder = holding(&bench, &["gate", "--no-lot"]);
+        status_while(&bench, &holder.run_id, "hold");
+        let before = entries(&given);
+
+        let ran = other.run(&["gate", "--no-lot"]);
+        assert_eq!(ran.code, 5, "{}", ran.envelope);
+        let reason = ran.envelope["reason"].as_str().unwrap();
+        assert!(reason.contains("[work]"), "{reason}");
+        assert_eq!(entries(&given), before);
+        assert!(entries(&trash).is_empty());
+
+        assert_eq!(holder.release(), 0);
+        assert!(!given.exists());
+    }
+
+    #[test]
+    fn a_json_destination_in_use_is_written_by_no_other_command() {
+        let bench = Bench::new("same-json", &one_step());
+        places(&bench.home, 2);
+        let other = neighbour(&bench, "same-json-other");
+        let out = scratch("same-json-out").join("out.json");
+        let holder = holding(&bench, &["--json", text(&out), "gate", "--no-lot"]);
+        fs::write(&out, "sentinel").unwrap();
+        let alias = PathBuf::from(text(&out).to_uppercase());
+
+        for dir in [&out, &alias] {
+            let stderr = refused(&other, &["--json", text(dir), "gate", "--no-lot"]);
+            assert!(stderr.contains("[output]"), "{stderr}");
+        }
+        // Refused for another reason, its failure still has nowhere to go.
+        let stderr = refused(&bench, &["--json", text(&out), "gate", "--no-lot"]);
+        assert!(stderr.contains("[repository]"), "{stderr}");
+        let stderr = refused(
+            &bench,
+            &["--json", text(&out), "gate", "status", &holder.run_id],
+        );
+        assert!(stderr.contains("[output]"), "{stderr}");
+        assert_eq!(fs::read_to_string(&out).unwrap(), "sentinel");
+
+        let run_id = holder.run_id.clone();
+        assert_eq!(holder.release(), 0);
+        let written: Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
+        assert_eq!(written["run_id"], run_id.as_str());
+    }
+
+    /// A probe holding the admission transaction of `home` until the returned flag exists.
+    fn transaction_held(home: &Path) -> (Child, PathBuf) {
+        let flags = scratch("transaction");
+        let (ready, release) = (flags.join("ready"), flags.join("release"));
+        let child = Command::new(probe_exe().with_file_name("probe_repo_lock.exe"))
+            .arg("lock-hold")
+            .arg(home.join("admission"))
+            .arg("exclusive")
+            .args([&ready, &release])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !ready.is_file() {
+            assert!(Instant::now() < deadline, "the probe never held the lock");
+            sleep(Duration::from_millis(10));
+        }
+        (child, release)
+    }
+
+    #[test]
+    fn only_wait_governs_how_long_a_busy_admission_is_retried() {
+        let bench = Bench::new("transaction-busy", &one_step());
+        let (mut probe, release) = transaction_held(&bench.home);
+
+        let started = Instant::now();
+        let reason = refusal(&bench);
+        assert!(reason.contains("[capacity]"), "{reason}");
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "{:?}",
+            started.elapsed()
+        );
+
+        let waiting = bench.spawn(&["gate", "--no-lot", "--wait", "60"]);
+        sleep(Duration::from_secs(12));
+        fs::write(&release, "").unwrap();
+        let output = waiting.wait_with_output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(probe.wait().unwrap().success());
+    }
+
+    #[test]
+    fn a_place_of_an_unknown_protocol_stops_the_gate_before_counting() {
+        for (name, entry) in [
+            (
+                "protocol-unknown",
+                r#"{"protocol_version":99,"run_id":"r","pid":1,"process_created":1,"repository":"x"}"#,
+            ),
+            (
+                "protocol-absent",
+                r#"{"run_id":"r","pid":1,"process_created":1,"repository":"x"}"#,
+            ),
+        ] {
+            let bench = Bench::new(name, &one_step());
+            let gates = bench.home.join("admission").join("gates");
+            fs::create_dir_all(&gates).unwrap();
+            fs::write(gates.join("r.json"), entry).unwrap();
+            let ran = bench.run(&["gate", "--no-lot"]);
+            assert_eq!(ran.code, 3, "{name}: {}", ran.envelope);
+            let reason = ran.envelope["reason"].as_str().unwrap();
+            assert!(reason.contains("protocol"), "{name}: {reason}");
+            assert!(gates.join("r.json").is_file(), "{name}");
+        }
+    }
 
     /// Another repository with its own `dokimasia.toml`, sharing the state home of `bench`.
     fn neighbour(bench: &Bench, name: &str) -> Bench {

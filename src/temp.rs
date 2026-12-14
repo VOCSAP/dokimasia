@@ -34,6 +34,42 @@ pub struct WorkDir {
     finished: bool,
 }
 
+/// A folder for a `WorkDir`, not yet used.
+#[derive(Debug)]
+pub struct Obtained {
+    path: PathBuf,
+    origin: Origin,
+}
+
+impl Obtained {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn start(self, run: &RunFiles, state: &mut RunState) -> Result<WorkDir, Failure> {
+        let work = WorkDir {
+            path: self.path,
+            origin: self.origin,
+            run: run.clone(),
+            finished: false,
+        };
+        state.work_dir = Some(display(&work.path));
+        state::write_state(run, state).map_err(|e| {
+            Failure::new(
+                ExitCode::Environment,
+                format!("cannot write the run state: {e}"),
+            )
+        })?;
+        fs::create_dir_all(work.tmp_dir()).map_err(|e| {
+            Failure::new(
+                ExitCode::Environment,
+                format!("cannot create {}: {e}", work.tmp_dir().display()),
+            )
+        })?;
+        Ok(work)
+    }
+}
+
 #[derive(Debug)]
 enum Origin {
     Provider(Box<Provider>),
@@ -69,8 +105,31 @@ impl WorkDir {
         state: &mut RunState,
         cancel: &Cancel,
     ) -> Result<WorkDir, Failure> {
+        WorkDir::obtain(
+            provider,
+            fallback_root,
+            timeout,
+            refuse_under,
+            run,
+            state,
+            cancel,
+        )?
+        .start(run, state)
+    }
+
+    /// `create` stopped before anything is written in the folder, for a caller that may
+    /// have to leave it alone. Dropped unstarted, the folder is neither used nor removed.
+    pub fn obtain(
+        provider: Option<&ScratchProvider>,
+        fallback_root: &Path,
+        timeout: Duration,
+        refuse_under: Option<&Path>,
+        run: &RunFiles,
+        state: &mut RunState,
+        cancel: &Cancel,
+    ) -> Result<Obtained, Failure> {
         match make(provider, fallback_root, timeout, refuse_under, cancel) {
-            Ok((path, origin)) => WorkDir::start(path, origin, run, state),
+            Ok((path, origin)) => Ok(Obtained { path, origin }),
             Err(refused) => {
                 if let Some(left) = refused.left {
                     state.work_dir = left.work_dir.clone();
@@ -93,35 +152,11 @@ impl WorkDir {
         state: &mut RunState,
     ) -> Result<WorkDir, Failure> {
         check_adoptable(path, refuse_under)?;
-        WorkDir::start(path.to_path_buf(), Origin::Caller, run, state)
-    }
-
-    fn start(
-        path: PathBuf,
-        origin: Origin,
-        run: &RunFiles,
-        state: &mut RunState,
-    ) -> Result<WorkDir, Failure> {
-        let work = WorkDir {
-            path,
-            origin,
-            run: run.clone(),
-            finished: false,
-        };
-        state.work_dir = Some(display(&work.path));
-        state::write_state(run, state).map_err(|e| {
-            Failure::new(
-                ExitCode::Environment,
-                format!("cannot write the run state: {e}"),
-            )
-        })?;
-        fs::create_dir_all(work.tmp_dir()).map_err(|e| {
-            Failure::new(
-                ExitCode::Environment,
-                format!("cannot create {}: {e}", work.tmp_dir().display()),
-            )
-        })?;
-        Ok(work)
+        Obtained {
+            path: path.to_path_buf(),
+            origin: Origin::Caller,
+        }
+        .start(run, state)
     }
 
     pub fn path(&self) -> &Path {

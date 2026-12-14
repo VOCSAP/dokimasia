@@ -13,8 +13,8 @@ use crate::contract::{
 use crate::git_source::Source;
 use crate::runner::Cancel;
 use crate::{
-    affected, battery, ci, doctor, gate, hook, lock, lot, mirror, mutate, schema, selected_run,
-    state, user_config,
+    admission, affected, battery, ci, doctor, gate, hook, lock, lot, mirror, mutate, schema,
+    selected_run, state, user_config,
 };
 
 #[derive(Debug, Parser)]
@@ -267,7 +267,9 @@ pub fn run(cli: Cli) -> Result<ExitCode, Failure> {
         .map_err(|e| Failure::new(ExitCode::Environment, e))
         .and_then(|cancel| execute(cli, started, &run_id, &mut project, &cancel))
         .inspect_err(|failure| {
-            if let Some(path) = &failure_json {
+            if let Some(path) = &failure_json
+                && !admission::keeps_off(failure, state::home().ok().as_deref(), path)
+            {
                 write_failure(path, kind, &run_id, project.clone(), started, failure);
             }
         })

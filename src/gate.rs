@@ -409,6 +409,18 @@ fn canonical(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Whether `--work` can be adopted.
+fn check_work(dir: &Path, source_top: &Path) -> Result<(), Failure> {
+    temp::check_adoptable(dir, Some(source_top))?;
+    if fs::symlink_metadata(dir.join("repo")).is_ok() {
+        return Err(usage(format!(
+            "--work {}: repo already exists in it",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
 pub fn run(
     gated: Gated,
     cwd: &Path,
@@ -443,12 +455,9 @@ pub fn run(
     )?;
     let planned_root = match &request.work {
         Some(dir) => {
-            temp::check_adoptable(dir, Some(&source_top))?;
-            if fs::symlink_metadata(dir.join("repo")).is_ok() {
-                return Err(usage(format!(
-                    "--work {}: repo already exists in it",
-                    dir.display()
-                )));
+            // A folder another gate holds is refused as busy by the admission, not as used.
+            if admission::claimed(&home, dir).is_none() {
+                check_work(dir, &source_top)?;
             }
             dir.clone()
         }
@@ -463,9 +472,26 @@ pub fn run(
     refuse_metacharacters(&planned_root)?;
 
     let common_dir = source.git_common_dir()?;
-    let run_id = state::new_run_id(KIND, started.0);
-    let mut admission =
-        admission::admit(&home, &common_dir, &run_id, places, request.wait, cancel)?;
+    let output = json.map(|path| cwd.join(path));
+    let claims = admission::Claims {
+        work: request.work.as_deref(),
+        work_root: (request.work.is_none() && provider.is_none()).then_some(&planned_root),
+        output: output.as_deref(),
+    };
+    let mut admission = admission::admit(
+        &home,
+        &common_dir,
+        &claims,
+        places,
+        request.wait,
+        cancel,
+        &mut || state::new_run_id(KIND, started.0),
+    )?;
+    // The folder was looked at before it was reserved.
+    if let Some(dir) = &request.work {
+        check_work(dir, &source_top)?;
+    }
+    let run_id = admission.run_id().to_string();
     let files = RunFiles::new(&state::runs_dir(&home), &run_id);
     let mut run_state =
         RunState::for_current_process(&run_id, KIND, gated.project.clone(), started.0);
@@ -516,7 +542,7 @@ pub fn run(
     let env = doctor::env_policy(&gated.config.env);
     let work = match &request.work {
         Some(dir) => WorkDir::adopt(dir, Some(&source_top), &files, &mut run_state),
-        None => WorkDir::create(
+        None => WorkDir::obtain(
             provider.as_ref(),
             &planned_root,
             PROVIDER_TIMEOUT,
@@ -524,7 +550,11 @@ pub fn run(
             &files,
             &mut run_state,
             cancel,
-        ),
+        )
+        .and_then(|found| {
+            admission.claim_work(found.path(), cancel)?;
+            found.start(&files, &mut run_state)
+        }),
     };
     let (code, reason, cleanup) = match work {
         // A directory adopted or created before the failure was finalized when it was
@@ -1319,6 +1349,11 @@ pub fn status(run_id: &str, json: Option<&Path>) -> Result<ExitCode, Failure> {
         )));
     }
     let home = state::home()?;
+    if let Some(path) = json
+        && let Some(holder) = admission::claimed(&home, path)
+    {
+        return Err(admission::output_busy(path, &holder));
+    }
     let files = RunFiles::new(&state::runs_dir(&home), run_id);
     let reconciled = state::reconcile(&files)?;
     if reconciled == state::Reconciled::Running {
