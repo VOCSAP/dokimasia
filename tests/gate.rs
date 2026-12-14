@@ -1742,25 +1742,44 @@ fn a_red_step_is_not_rerun_on_a_base_it_cannot_be_compared_with() {
 }
 
 #[test]
-fn no_rerun_runs_under_an_agent_marker_inherited_or_configured() {
+fn no_rerun_runs_under_agent() {
+    no_rerun_runs_under("AGENT");
+}
+
+#[test]
+fn no_rerun_runs_under_repl_id() {
+    no_rerun_runs_under("REPL_ID");
+}
+
+#[test]
+fn no_rerun_runs_under_claudecode() {
+    no_rerun_runs_under("CLAUDECODE");
+}
+
+#[test]
+fn no_rerun_runs_under_force_color() {
+    no_rerun_runs_under("FORCE_COLOR");
+}
+
+/// Neither rerun sees `marker`, whether inherited, set by the project or set on the step.
+fn no_rerun_runs_under(marker: &str) {
     // Exits 1 under the marker: a step rerun that still sees it is red on the base too.
-    let check =
-        step("check", &["env-or-fail", "CLAUDECODE"]).replace(" }", ", rerun_on_base = true }");
-    let with_step_env = check.replace(" }", ", env = { CLAUDECODE = '1' } }");
+    let check = step("check", &["env-or-fail", marker]).replace(" }", ", rerun_on_base = true }");
+    let with_step_env = check.replace(" }", &format!(", env = {{ {marker} = '1' }} }}"));
     let config =
         |check: &str| replay_config(&[replay_step("1", "doc.json", &[]), check.to_string()]);
     let cases = [
-        ("inherited", config(&check), Some(("CLAUDECODE", "1"))),
+        ("inherited", config(&check), Some((marker, "1"))),
         (
             "project",
-            format!("[env]\nset = {{ CLAUDECODE = \"1\" }}\n{}", config(&check)),
+            format!("[env]\nset = {{ {marker} = \"1\" }}\n{}", config(&check)),
             None,
         ),
         ("step", config(&with_step_env), None),
     ];
     for (name, config, inherited) in cases {
         let bench = Bench::replay(
-            &format!("marker-{name}"),
+            &format!("marker-{marker}-{name}"),
             &config,
             &document("fail", true, &[(Some(P2), "t")]),
             &[(P2, "// pass t\n")],

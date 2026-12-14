@@ -246,11 +246,15 @@ fn fake_test(files: &[String]) {
 
 /// A stand-in for `bun test`: `// pass`, `// fail <name>`, `// temp` and `// hang` lines of the
 /// given files are what their tests do. A named pass prints its line, unless the environment is
-/// one under which bun hides it.
+/// one under which bun hides it. Under `FORCE_COLOR` a glyph stands for `(pass)` or `(fail)`.
 fn bun_like(files: &[String]) {
     let quiet = ["CLAUDECODE", "AGENT", "REPL_ID"]
         .iter()
         .any(|key| env::var_os(key).is_some());
+    let (passed, failed) = match env::var_os("FORCE_COLOR") {
+        Some(_) => ("✓", "✗"),
+        None => ("(pass)", "(fail)"),
+    };
     let (mut pass, mut fail) = (0u32, 0u32);
     for file in files {
         eprintln!("\n{}:", file.trim_start_matches("./"));
@@ -262,12 +266,12 @@ fn bun_like(files: &[String]) {
                 ("pass", name) => {
                     pass += 1;
                     if !name.is_empty() && !quiet {
-                        eprintln!("(pass) {name} [1.00ms]");
+                        eprintln!("{passed} {name} [1.00ms]");
                     }
                 }
                 ("fail", name) => {
                     fail += 1;
-                    eprintln!("error: {name} broke\n(fail) {name} [1.00ms]");
+                    eprintln!("error: {name} broke\n{failed} {name} [1.00ms]");
                 }
                 ("temp", _) => fs::write(env::temp_dir().join("seen"), "x").expect("temp"),
                 ("hang", _) => sleep(Duration::from_secs(60)),
