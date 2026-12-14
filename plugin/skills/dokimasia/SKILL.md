@@ -29,7 +29,7 @@ Run one command as a background shell command and wait for its completion notice
 - uncommitted work: `dokimasia gate --manifest <lot>` (after `lot freeze`), or `dokimasia gate --files <file>...`
 - committed work only: `dokimasia gate --no-lot`
 
-The gate runs the configured steps in a disposable clone, never in your checkout. The first line is `dokimasia gate: run <run_id> started, verdict <path>`. The summary has one `PASS`/`FAIL`/`TIMEOUT` line per step and ends with `total <time>  exit <N>  cleanup <state>`, then `verdict  <path>`. Open a log only for a step the summary marks `FAIL` or `TIMEOUT`: its path is in `result.logs` of the verdict JSON. If the output is lost, `dokimasia gate status <run_id>` prints the summary again. Exit 5 means another gate holds the lock: add `--wait <seconds>` rather than starting your own clone.
+The gate runs the configured steps in a disposable clone, never in your checkout. The first line is `dokimasia gate: run <run_id> started, verdict <path>`. The summary has one `PASS`/`FAIL`/`TIMEOUT` line per step and ends with `total <time>  exit <N>  cleanup <state>`, then `verdict  <path>`. Open a log only for a step the summary marks `FAIL` or `TIMEOUT`: its path is in `result.logs` of the verdict JSON. If the output is lost, `dokimasia gate status <run_id>` prints the summary again. On a run still alive it exits 5 and shows the finished steps, the running one with its elapsed time and, under `timeout_min`, the budget left. Exit 5 of `gate` itself means another gate holds the lock: add `--wait <seconds>` rather than starting your own clone.
 
 ## 4. Mutants: never edit the checkout
 
