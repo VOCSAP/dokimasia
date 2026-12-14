@@ -61,6 +61,15 @@ impl Source {
         Ok(PathBuf::from(String::from_utf8_lossy(&out).trim()))
     }
 
+    /// The git directory every worktree of the repository shares.
+    pub fn git_common_dir(&self) -> Result<PathBuf, Failure> {
+        let out = git(
+            &self.root,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?;
+        Ok(PathBuf::from(String::from_utf8_lossy(&out).trim()))
+    }
+
     /// Short name of the checked-out branch; `None` on a detached HEAD.
     pub fn branch(&self) -> Result<Option<String>, Failure> {
         let out = git(&self.root, &["rev-parse", "--abbrev-ref", "HEAD"])?;

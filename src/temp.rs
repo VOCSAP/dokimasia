@@ -391,8 +391,8 @@ pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
 /// Which file a path names, and how many names that file has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FileId {
-    volume: u64,
-    index: u128,
+    pub(crate) volume: u64,
+    pub(crate) index: u128,
     pub(crate) names: u64,
 }
 
@@ -404,37 +404,7 @@ pub(crate) fn link_count(path: &Path) -> io::Result<u64> {
 pub(crate) fn file_id(path: &Path) -> io::Result<FileId> {
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
-            GetFileInformationByHandleEx,
-        };
-        let file = fs::File::open(path)?;
-        // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is a valid value.
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: the handle is open for the call and `info` is a valid place to write.
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // The 64-bit index of `info` is not unique on ReFS, whose identifiers have 128 bits.
-        let mut id = FILE_ID_INFO::default();
-        // SAFETY: the handle is open for the call and `id` has room for the size given.
-        let read = unsafe {
-            GetFileInformationByHandleEx(
-                file.as_raw_handle(),
-                FileIdInfo,
-                (&raw mut id).cast(),
-                size_of::<FILE_ID_INFO>() as u32,
-            )
-        };
-        if read == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(FileId {
-            volume: id.VolumeSerialNumber,
-            index: u128::from_le_bytes(id.FileId.Identifier),
-            names: info.nNumberOfLinks.into(),
-        })
+        handle_id(&fs::File::open(path)?)
     }
     #[cfg(not(windows))]
     {
@@ -445,6 +415,60 @@ pub(crate) fn file_id(path: &Path) -> io::Result<FileId> {
             names: meta.nlink(),
         })
     }
+}
+
+/// `file_id` of the directory `path` leads to, links followed.
+pub(crate) fn directory_id(path: &Path) -> io::Result<FileId> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        // Without backup semantics Windows refuses to open a directory. No access right
+        // is needed to identify it.
+        let handle = fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        handle_id(&handle)
+    }
+    #[cfg(not(windows))]
+    {
+        file_id(&fs::canonicalize(path)?)
+    }
+}
+
+#[cfg(windows)]
+fn handle_id(file: &fs::File) -> io::Result<FileId> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
+    };
+    // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is a valid value.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open for the call and `info` is a valid place to write.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // The 64-bit index of `info` is not unique on ReFS, whose identifiers have 128 bits.
+    let mut id = FILE_ID_INFO::default();
+    // SAFETY: the handle is open for the call and `id` has room for the size given.
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&raw mut id).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if read == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(FileId {
+        volume: id.VolumeSerialNumber,
+        index: u128::from_le_bytes(id.FileId.Identifier),
+        names: info.nNumberOfLinks.into(),
+    })
 }
 
 /// `path` with links followed as far as it exists, the missing rest appended unchanged.

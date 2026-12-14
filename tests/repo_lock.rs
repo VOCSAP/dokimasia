@@ -175,6 +175,17 @@ impl Drop for Subst {
     }
 }
 
+fn key(home: &Path, dir: &Path) -> String {
+    let lines = probe(home, &["key", dir.to_str().unwrap()]);
+    println!("{}: {lines:?}", dir.display());
+    assert!(
+        lines[2].contains("os error 5"),
+        "std File::open on a directory: {}",
+        lines[2]
+    );
+    lines[1].clone()
+}
+
 #[test]
 fn every_alias_of_a_repository_has_its_key_and_every_clone_its_own() {
     let top = scratch("repo-key");
@@ -192,29 +203,16 @@ fn every_alias_of_a_repository_has_its_key_and_every_clone_its_own() {
         .output()
         .unwrap();
     assert!(linked.status.success(), "mklink /J");
-    let subst = Subst::new(&top);
 
-    let key = |dir: &Path| {
-        let lines = probe(&top, &["key", dir.to_str().unwrap()]);
-        println!("{}: {lines:?}", dir.display());
-        assert!(
-            lines[2].contains("os error 5"),
-            "std File::open on a directory: {}",
-            lines[2]
-        );
-        lines[1].clone()
-    };
-
-    let own = key(&repo);
+    let own = key(&top, &repo);
     let aliases = [
         worktree,
         repo.join("sub"),
         PathBuf::from(repo.to_str().unwrap().to_uppercase()),
         junction,
-        PathBuf::from(format!("{}\\Repo", subst.0)),
     ];
     for alias in &aliases {
-        assert_eq!(key(alias), own, "{}", alias.display());
+        assert_eq!(key(&top, alias), own, "{}", alias.display());
     }
 
     let clones = ["one", "two"].map(|name| {
@@ -228,10 +226,21 @@ fn every_alias_of_a_repository_has_its_key_and_every_clone_its_own() {
                 clone.to_str().unwrap(),
             ],
         );
-        key(&clone)
+        key(&top, &clone)
     });
     assert_ne!(clones[0], clones[1]);
     assert!(!clones.contains(&own));
+}
+
+#[test]
+#[ignore = "maps a drive letter for the whole session, left behind if the test is killed: \
+            run with `--test repo_lock -- --ignored subst`"]
+fn a_subst_drive_gives_the_key_of_the_repository_behind_it() {
+    let top = scratch("repo-key-subst");
+    let repo = repository(&top, "schema = 1\n");
+    let subst = Subst::new(&top);
+    let alias = PathBuf::from(format!("{}\\Repo", subst.0));
+    assert_eq!(key(&top, &alias), key(&top, &repo));
 }
 
 #[test]

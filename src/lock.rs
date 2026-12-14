@@ -1,4 +1,4 @@
-//! Single-holder lock on a flat file, with the holder named in a file beside it.
+//! Lock on a flat file. An exclusive holder is named in a file beside it.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
@@ -38,31 +38,14 @@ pub fn acquire(
     wait: Option<u64>,
     cancel: &Cancel,
 ) -> Result<Lock, Failure> {
-    let env = |what: &Path, e: std::io::Error| {
-        Failure::new(ExitCode::Environment, format!("{}: {e}", what.display()))
-    };
     let interrupted = || {
         Failure::new(
             ExitCode::Interrupted,
             format!("interrupted while waiting for the {label} lock"),
         )
     };
-    let deadline = Instant::now()
-        .checked_add(Duration::from_secs(wait.unwrap_or(0)))
-        .ok_or_else(|| {
-            Failure::new(
-                ExitCode::Usage,
-                format!("--wait {}: too large", wait.unwrap_or(0)),
-            )
-        })?;
-    fs::create_dir_all(dir).map_err(|e| env(dir, e))?;
-    let path = dir.join(format!("{name}.lock"));
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, LOCK_SHARE_MODE);
-    let file = options.open(&path).map_err(|e| env(&path, e))?;
-    let owner_path = dir.join(format!("{name}.lock.json"));
+    let deadline = deadline(wait)?;
+    let (file, path) = open(dir, name)?;
     loop {
         if cancel.is_cancelled() {
             return Err(interrupted());
@@ -76,11 +59,7 @@ pub fn acquire(
                 }
             }
             Err(TryLockError::WouldBlock) => {
-                let owner = fs::read(&owner_path)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<LockOwner>(&bytes).ok())
-                    .map(|o| format!("run {} (pid {})", o.run_id, o.pid))
-                    .unwrap_or_else(|| format!("another {label}"));
+                let owner = owner(dir, name).unwrap_or_else(|| format!("another {label}"));
                 return Err(Failure::new(
                     ExitCode::Busy,
                     format!("{label} busy: {owner} holds {}", path.display()),
@@ -89,7 +68,63 @@ pub fn acquire(
             Err(TryLockError::Error(e)) => return Err(env(&path, e)),
         }
     }
-    // The previous holder's owner file would name it to a waiter until ours replaces it.
+    held(dir, name, file)
+}
+
+/// A hold of `<dir>/<name>.lock` alongside other shared holders, `None` while an exclusive
+/// holder has it. Never waits, and names no owner.
+pub fn try_shared(dir: &Path, name: &str) -> Result<Option<Lock>, Failure> {
+    let (file, path) = open(dir, name)?;
+    match file.try_lock_shared() {
+        Ok(()) => held(dir, name, file).map(Some),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(env(&path, e)),
+    }
+}
+
+/// The holder the owner file of `<dir>/<name>.lock` names, if it names one.
+pub fn owner(dir: &Path, name: &str) -> Option<String> {
+    fs::read(owner_path(dir, name))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<LockOwner>(&bytes).ok())
+        .map(|o| format!("run {} (pid {})", o.run_id, o.pid))
+}
+
+/// When a `--wait` of `wait` seconds ends.
+pub fn deadline(wait: Option<u64>) -> Result<Instant, Failure> {
+    Instant::now()
+        .checked_add(Duration::from_secs(wait.unwrap_or(0)))
+        .ok_or_else(|| {
+            Failure::new(
+                ExitCode::Usage,
+                format!("--wait {}: too large", wait.unwrap_or(0)),
+            )
+        })
+}
+
+fn env(what: &Path, e: std::io::Error) -> Failure {
+    Failure::new(ExitCode::Environment, format!("{}: {e}", what.display()))
+}
+
+fn owner_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.lock.json"))
+}
+
+fn open(dir: &Path, name: &str) -> Result<(File, PathBuf), Failure> {
+    fs::create_dir_all(dir).map_err(|e| env(dir, e))?;
+    let path = dir.join(format!("{name}.lock"));
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, LOCK_SHARE_MODE);
+    let file = options.open(&path).map_err(|e| env(&path, e))?;
+    Ok((file, path))
+}
+
+/// The lock once `file` is locked. The owner file a past holder left would name it to
+/// whoever is refused.
+fn held(dir: &Path, name: &str, file: File) -> Result<Lock, Failure> {
+    let owner_path = owner_path(dir, name);
     match fs::remove_file(&owner_path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(env(&owner_path, e)),
         _ => {}

@@ -19,7 +19,7 @@ use crate::runner::{self, Cancel, EnvPolicy, Outcome, Output, Spec};
 use crate::selected_run::FILES;
 use crate::state::{self, LogKind, RunFiles, RunState};
 use crate::temp::{self, WorkDir};
-use crate::{cli, doctor, lock, user_config};
+use crate::{admission, cli, doctor, user_config};
 
 pub use crate::clone::{LotRequest, LotSource, ToolchainCheck};
 
@@ -421,8 +421,12 @@ pub fn run(
     let carry = carry_names(gated.config)?;
     let home = state::home()?;
     state::refuse_home_in_source(&home, &[cwd, gated.root])?;
-    let provider = user_config::load(&home)?
-        .and_then(|loaded| loaded.config.scratch)
+    let user = user_config::load(&home)?
+        .map(|loaded| loaded.config)
+        .unwrap_or_default();
+    let places = user.places();
+    let provider = user
+        .scratch
         .and_then(|scratch| scratch.provider(Some(gated.root)));
     let source = Source::open(gated.root)?;
     let source_top = canonical(source.root());
@@ -458,14 +462,16 @@ pub fn run(
     }
     refuse_metacharacters(&planned_root)?;
 
+    let common_dir = source.git_common_dir()?;
     let run_id = state::new_run_id(KIND, started.0);
-    let lock = lock::acquire(&home, KIND, KIND, request.wait, cancel)?;
+    let mut admission =
+        admission::admit(&home, &common_dir, &run_id, places, request.wait, cancel)?;
     let files = RunFiles::new(&state::runs_dir(&home), &run_id);
     let mut run_state =
         RunState::for_current_process(&run_id, KIND, gated.project.clone(), started.0);
     state::write_state(&files, &run_state)
         .map_err(|e| environment(format!("cannot write run state: {e}")))?;
-    lock.announce(&run_id)?;
+    admission.announce()?;
     let marker = format!(
         "dokimasia gate: run {run_id} started, verdict {}",
         files.verdict().display()

@@ -1,6 +1,7 @@
 mod common;
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
@@ -395,7 +396,7 @@ fn missing_program_fails_its_step_as_an_environment_error() {
     );
 }
 
-/// A first gate that holds the lock until `release` exists.
+/// A gate that stays running until `release` exists.
 struct Holder {
     child: Child,
     release: PathBuf,
@@ -405,9 +406,9 @@ struct Holder {
 
 impl Holder {
     /// Rewrites the source config so its only step waits for the release file, starts the
-    /// gate and returns once its lock owner file names it.
+    /// gate and returns once it announced its run.
     fn start(bench: &Bench) -> Holder {
-        let release = bench.home.join("release");
+        let release = bench.repo.with_extension("release");
         bench.configure(&format!(
             "[gate]\nsteps = [{}]\n",
             step("hold", &["wait-file", release.to_str().unwrap(), "60"])
@@ -421,28 +422,31 @@ impl Holder {
             reason = "Holder waits for it on release and on drop"
         )]
         let mut child = bench.spawn(args);
-        let sidecar = bench.home.join("gate.lock.json");
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            let owner = fs::read(&sidecar)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-            if let Some(owner) = owner {
-                let run_id = owner["run_id"].as_str().unwrap();
-                assert!(bench.runs(run_id, "state.json").is_file(), "{owner}");
-                return Holder {
-                    child,
-                    release,
-                    run_id: owner["run_id"].as_str().unwrap().to_string(),
-                    pid: owner["pid"].as_u64().unwrap(),
-                };
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("the first gate never took the lock");
-            }
-            sleep(Duration::from_millis(20));
+        // Byte by byte: a buffered read would swallow what follows the first line.
+        let out = child.stdout.as_mut().unwrap();
+        let mut marker = Vec::new();
+        let mut byte = [0];
+        while out.read(&mut byte).unwrap() == 1 && byte[0] != b'\n' {
+            marker.push(byte[0]);
+        }
+        let marker = String::from_utf8_lossy(&marker).into_owned();
+        let Some(run_id) = marker
+            .strip_prefix("dokimasia gate: run ")
+            .and_then(|rest| rest.split_once(" started"))
+            .map(|(run_id, _)| run_id.to_string())
+        else {
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "the gate never started: {marker} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let pid = u64::from(child.id());
+        Holder {
+            child,
+            release,
+            run_id,
+            pid,
         }
     }
 
@@ -464,7 +468,6 @@ impl Drop for Holder {
 fn second_gate_names_the_holder_waits_and_then_acquires() {
     let bench = Bench::new("busy", "");
     let holder = Holder::start(&bench);
-    assert_eq!(holder.pid, u64::from(holder.child.id()));
 
     let busy = bench.run(&["gate", "--no-lot"]);
     assert_eq!(busy.code, 5, "{}", busy.envelope);
@@ -1449,7 +1452,7 @@ fn a_config_without_a_gate_step_is_refused_before_any_run_and_doctor_says_so() {
         assert_eq!(ran.code, 2, "{config:?}: {}", ran.envelope);
         let reason = ran.envelope["reason"].as_str().unwrap();
         assert!(reason.contains("[gate].steps"), "{config:?}: {reason}");
-        for made in ["runs", "work", "gate.lock", "gate.lock.json"] {
+        for made in ["runs", "work", "gate.lock", "gate.lock.json", "admission"] {
             assert!(!bench.home.join(made).exists(), "{config:?}: {made}");
         }
 
@@ -2312,4 +2315,215 @@ fn the_switch_to_the_base_follows_neither_a_new_link_nor_a_moved_worktree() {
         "{}",
         ran.envelope
     );
+}
+
+/// Which gates may run at once.
+mod admission {
+    use super::*;
+
+    /// Another repository with its own `dokimasia.toml`, sharing the state home of `bench`.
+    fn neighbour(bench: &Bench, name: &str) -> Bench {
+        Bench {
+            repo: Bench::new(name, &one_step()).repo,
+            home: bench.home.clone(),
+        }
+    }
+
+    fn places(home: &Path, count: u32) {
+        fs::write(
+            home.join("config.toml"),
+            format!("[gate]\nmax_parallel = {count}\n"),
+        )
+        .unwrap();
+    }
+
+    /// A linked worktree of the repository of `bench`, sharing its state home.
+    fn worktree(bench: &Bench, name: &str) -> Bench {
+        let tree = scratch(name).join("tree");
+        git(
+            &bench.repo,
+            &["worktree", "add", "-q", tree.to_str().unwrap()],
+        );
+        Bench {
+            repo: tree,
+            home: bench.home.clone(),
+        }
+    }
+
+    fn refusal(bench: &Bench) -> String {
+        let ran = bench.run(&["gate", "--no-lot"]);
+        assert_eq!(ran.code, 5, "{}", ran.envelope);
+        ran.envelope["reason"].as_str().unwrap().to_string()
+    }
+
+    fn assert_green(bench: &Bench) {
+        let ran = bench.run(&["gate", "--no-lot"]);
+        assert_eq!(ran.code, 0, "{}", ran.envelope);
+    }
+
+    fn names(reason: &str, holder: &Holder) -> bool {
+        reason.contains(&holder.run_id) && reason.contains(&format!("pid {}", holder.pid))
+    }
+
+    #[test]
+    fn one_place_by_default_refuses_a_second_repository_naming_the_holder() {
+        let bench = Bench::new("one-place", &one_step());
+        let other = neighbour(&bench, "one-place-other");
+        let holder = Holder::start(&bench);
+        let reason = refusal(&other);
+        assert!(reason.contains("[capacity]"), "{reason}");
+        assert!(names(&reason, &holder), "{reason}");
+        assert_eq!(holder.release(), 0);
+        assert_green(&other);
+    }
+
+    #[test]
+    fn as_many_repositories_as_places_run_together_and_no_more() {
+        let bench = Bench::new("two-places", &one_step());
+        places(&bench.home, 2);
+        let second = neighbour(&bench, "two-places-second");
+        let third = neighbour(&bench, "two-places-third");
+        let first_holder = Holder::start(&bench);
+        let second_holder = Holder::start(&second);
+        let reason = refusal(&third);
+        assert!(reason.contains("[capacity]"), "{reason}");
+        assert!(names(&reason, &first_holder), "{reason}");
+        assert!(names(&reason, &second_holder), "{reason}");
+        assert_eq!(first_holder.release(), 0);
+        assert_green(&third);
+        assert_eq!(second_holder.release(), 0);
+    }
+
+    #[test]
+    fn a_repository_runs_one_gate_whatever_the_worktree_or_state_home() {
+        let bench = Bench::new("per-repository", &one_step());
+        places(&bench.home, 2);
+        let tree = worktree(&bench, "per-repository-tree");
+        let elsewhere = |repo: &Path| Bench {
+            repo: repo.to_path_buf(),
+            home: scratch("per-repository-home"),
+        };
+        let holder = Holder::start(&bench);
+
+        let reason = refusal(&tree);
+        assert!(reason.contains("[repository]"), "{reason}");
+        assert!(names(&reason, &holder), "{reason}");
+        for repo in [&bench.repo, &tree.repo] {
+            let reason = refusal(&elsewhere(repo));
+            assert!(reason.contains("[repository]"), "{reason}");
+        }
+
+        assert_eq!(holder.release(), 0);
+        assert_green(&elsewhere(&tree.repo));
+    }
+
+    #[test]
+    fn two_projects_of_one_repository_do_not_run_together() {
+        let bench = Bench::new("monorepo", &one_step());
+        places(&bench.home, 2);
+        let sub = bench.repo.join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(
+            sub.join("dokimasia.toml"),
+            format!("schema = 1\n{}", one_step()),
+        )
+        .unwrap();
+        git(&bench.repo, &["add", "-A"]);
+        git(&bench.repo, &["commit", "-q", "-m", "second project"]);
+        let project = Bench {
+            repo: sub,
+            home: bench.home.clone(),
+        };
+        let holder = Holder::start(&bench);
+        let reason = refusal(&project);
+        assert!(reason.contains("[repository]"), "{reason}");
+        assert_eq!(holder.release(), 0);
+        assert_green(&project);
+    }
+
+    #[test]
+    fn two_clones_of_one_repository_run_together() {
+        let bench = Bench::new("clones", &one_step());
+        places(&bench.home, 2);
+        let top = scratch("clones-copy");
+        let clone = top.join("clone");
+        git(
+            &top,
+            &[
+                "clone",
+                "-q",
+                bench.repo.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        let holder = Holder::start(&bench);
+        assert_green(&Bench {
+            repo: clone,
+            home: bench.home.clone(),
+        });
+        assert_eq!(holder.release(), 0);
+    }
+
+    #[test]
+    fn the_place_of_a_killed_gate_is_taken_back() {
+        let bench = Bench::new("killed-place", &one_step());
+        let other = neighbour(&bench, "killed-place-other");
+        let mut holder = Holder::start(&bench);
+        // Killed while it starts a git, the gate would leave that child suspended for good.
+        status_while(&bench, &holder.run_id, "hold");
+        holder.child.kill().unwrap();
+        holder.child.wait().unwrap();
+        assert_green(&other);
+        bench.configure(&one_step());
+        assert_green(&bench);
+    }
+
+    #[test]
+    fn a_gate_leaves_the_work_directory_of_another_alone() {
+        let bench = Bench::new("work-dirs", &one_step());
+        let (root, trash) = (scratch("work-dirs-root"), scratch("work-dirs-trash"));
+        fs::write(
+            bench.home.join("config.toml"),
+            format!(
+                "[scratch]\ncreate = [{p}, 'scratch-create', '{}']\nremove = [{p}, 'scratch-remove', '{}']\n[gate]\nmax_parallel = 2\n",
+                root.display(),
+                trash.display(),
+                p = probe()
+            ),
+        )
+        .unwrap();
+        let other = neighbour(&bench, "work-dirs-other");
+        let same = worktree(&bench, "work-dirs-tree");
+        let holder = Holder::start(&bench);
+        status_while(&bench, &holder.run_id, "hold");
+        let state: Value =
+            serde_json::from_slice(&fs::read(bench.runs(&holder.run_id, "state.json")).unwrap())
+                .unwrap();
+        let held = PathBuf::from(state["work_dir"].as_str().unwrap()).join("repo");
+
+        let ran = other.run(&["gate", "--no-lot"]);
+        assert_eq!(ran.code, 0, "{}", ran.envelope);
+        assert_eq!(ran.envelope["cleanup"]["status"], "removed");
+        refusal(&same);
+        assert!(held.join("a.txt").is_file(), "{}", held.display());
+        assert_eq!(holder.release(), 0);
+        assert!(!held.exists());
+    }
+
+    #[test]
+    fn an_admission_folder_linked_into_the_source_is_refused() {
+        let bench = Bench::new("linked-admission", &one_step());
+        let target = bench.repo.join("inside");
+        fs::create_dir(&target).unwrap();
+        let linked = Command::new(probe_exe())
+            .arg("link")
+            .arg(bench.home.join("admission"))
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(linked.success());
+        let ran = bench.run(&["gate", "--no-lot"]);
+        assert_eq!(ran.code, 2, "{}", ran.envelope);
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+    }
 }

@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use schemars::JsonSchema;
@@ -20,6 +21,8 @@ pub struct UserConfig {
     pub scratch: Option<Scratch>,
     /// Machine-local limits for mutation runs.
     pub mutate: Option<Mutate>,
+    /// What this state directory admits.
+    pub gate: Option<GateLimits>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -28,6 +31,23 @@ pub struct Mutate {
     /// Explicit mutant command cap in MiB. The baseline is never capped.
     #[schemars(range(min = 1))]
     pub memory_cap_mib: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GateLimits {
+    /// Gates that may run at once, each on a repository of its own. 1 when absent.
+    pub max_parallel: Option<NonZeroU32>,
+}
+
+impl UserConfig {
+    /// How many gates may run at once.
+    pub fn places(&self) -> NonZeroU32 {
+        self.gate
+            .as_ref()
+            .and_then(|gate| gate.max_parallel)
+            .unwrap_or(NonZeroU32::MIN)
+    }
 }
 
 /// Both or neither. `create` prints the absolute path of a new empty directory on stdout;
@@ -245,6 +265,16 @@ mod tests {
             reason("[mutate]\nmemory_cap_mib = 0"),
             "mutate.memory_cap_mib must be greater than zero"
         );
+    }
+
+    #[test]
+    fn a_gate_has_one_place_unless_the_file_says_otherwise() {
+        assert_eq!(parse(b"").unwrap().places().get(), 1);
+        assert_eq!(parse(b"[gate]").unwrap().places().get(), 1);
+        let three = parse(b"[gate]\nmax_parallel = 3").unwrap();
+        assert_eq!(three.places().get(), 3);
+        assert!(reason("[gate]\nmax_parallel = 0").contains("nonzero"));
+        assert!(reason("[gate]\nmax_paralel = 2").contains("unknown field"));
     }
 
     #[test]

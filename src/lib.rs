@@ -1,3 +1,4 @@
+mod admission;
 pub mod affected;
 pub mod attest;
 pub mod battery;

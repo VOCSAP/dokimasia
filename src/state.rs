@@ -91,7 +91,16 @@ pub(crate) fn inside_source(path: &Path, source: &Path) -> bool {
 /// itself or through one of its folders. `hooks` is not listed: where it lands in a checkout
 /// the hook state is skipped and the command still answers.
 pub(crate) fn refuse_home_in_source(home: &Path, clients: &[&Path]) -> Result<(), Failure> {
-    for folder in ["", "runs", "lots", "work", "mirrors", "graph"] {
+    for folder in [
+        "",
+        "runs",
+        "lots",
+        "work",
+        "mirrors",
+        "graph",
+        "admission",
+        "admission/gates",
+    ] {
         let path = home.join(folder);
         if inside_repository_of(&path, clients) {
             let what = match folder {

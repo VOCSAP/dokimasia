@@ -2,6 +2,19 @@
 
 Command-line tool that makes isolated gates, mutation batteries, affected-test selection and CI reads deterministic and cheap in context for coding agents. Work in progress.
 
+## Several gates at once
+
+One gate runs per repository, all its worktrees and projects together, whatever the state directory. Across repositories, a state directory admits one gate at a time unless its `config.toml` (in `DOKIMASIA_HOME`, else `%LOCALAPPDATA%\dokimasia`) says otherwise:
+
+```toml
+[gate]
+max_parallel = 2
+```
+
+A refused gate exits 5 and says why: `gate busy [repository]` while a gate of the same repository runs, `gate busy [capacity]` when every place is taken. `--wait <seconds>` retries for that long. A build without this rule only excludes the other gates of its own state directory.
+
+Gates of different repositories still share the machine: a test that needs a fixed port or a shared cache can fail while another gate runs.
+
 ## Failed tests of a gate
 
 A gate needs at least one entry in `[gate].steps`: without one, `dokimasia gate` exits 2 before anything runs, and `dokimasia doctor` says so. The other commands accept such a config.
