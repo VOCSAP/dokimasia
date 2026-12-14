@@ -218,7 +218,7 @@ pub fn parse_failures(output: &str) -> Vec<FailedTest> {
 }
 
 /// `line` without ANSI colour sequences.
-fn uncoloured(line: &str) -> String {
+pub(crate) fn uncoloured(line: &str) -> String {
     let escape = char::from(0x1b);
     let mut parts = line.split(escape);
     let mut text = parts.next().unwrap_or_default().to_string();

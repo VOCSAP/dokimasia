@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "verdict": "pass",
+  "complete": true,
+  "steps": [
+    {
+      "id": "native/build",
+      "name": "build (native)",
+      "status": "pass",
+      "logs": [],
+      "substeps": [
+        { "id": "native/build/toolchain", "name": "toolchain", "status": "pass", "logs": [], "substeps": [] },
+        {
+          "id": "native/build/step/0",
+          "name": "Bun tests (integration)",
+          "status": "pass",
+          "logs": [],
+          "substeps": [
+            { "id": "native/build/step/0/bin/0", "name": "bin 0", "status": "pass", "logs": ["00-integration-bin0.stderr.log", "00-integration-bin0.log"], "substeps": [] }
+          ]
+        },
+        { "id": "native/build/tracked-files", "name": "tracked files", "status": "pass", "logs": [], "substeps": [] }
+      ]
+    }
+  ],
+  "failures": []
+}

@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "verdict": "fail",
+  "complete": true,
+  "steps": [
+    {
+      "id": "native/build",
+      "name": "build (native)",
+      "status": "fail",
+      "logs": [],
+      "substeps": [
+        { "id": "native/build/toolchain", "name": "toolchain", "status": "pass", "logs": [], "substeps": [] },
+        {
+          "id": "native/build/step/0",
+          "name": "Bun tests (integration)",
+          "status": "fail",
+          "logs": [],
+          "substeps": [
+            { "id": "native/build/step/0/bin/0", "name": "bin 0", "status": "fail", "logs": ["00-integration-bin0.stderr.log", "00-integration-bin0.log"], "substeps": [] }
+          ]
+        },
+        { "id": "native/build/tracked-files", "name": "tracked files", "status": "pass", "logs": [], "substeps": [] }
+      ]
+    }
+  ],
+  "failures": [
+    {
+      "step": "native/build/step/0/bin/0",
+      "file": "tests/p2.test.ts",
+      "name": "expects a clean global",
+      "error_lines": ["error: expect(received).toBeUndefined()", "Received: 1"]
+    }
+  ]
+}
