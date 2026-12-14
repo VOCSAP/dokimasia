@@ -449,6 +449,20 @@ fn a_work_dir_inside_the_source_is_refused_before_anything_is_written() {
             .is_some_and(|command| command.ends_with(&folder)),
         "no remove command for {folder}"
     );
+    // Nothing records a persistent folder, so its refusal has to carry the command.
+    let failure = dokimasia::temp::create_persistent(
+        Some(&provider),
+        &source,
+        LIMIT,
+        Some(&source),
+        &Cancel::new(),
+    )
+    .unwrap_err();
+    assert!(
+        failure.reason.contains("; remove by hand: "),
+        "{}",
+        failure.reason
+    );
 
     let fallback = source.join("work");
     let (files, mut state) = run_state("inside-fallback");

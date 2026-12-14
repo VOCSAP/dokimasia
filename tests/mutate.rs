@@ -814,6 +814,9 @@ fn ctrl_c_while_the_mirror_is_created_kills_the_provider_and_names_the_folder() 
         reason.contains(&format!("folder left at {}", left.display())),
         "{reason}"
     );
+    let (_, command) = reason.split_once("; remove by hand: ").expect(reason);
+    assert!(command.contains("scratch-remove"), "{reason}");
+    assert!(command.contains(left.to_str().unwrap()), "{reason}");
     assert_eq!(envelope["cleanup"]["status"], "removed", "{envelope}");
     assert!(bench.mirror_record().is_none());
 }
@@ -846,6 +849,7 @@ fn ctrl_c_while_a_rejected_mirror_is_discarded_kills_the_provider_and_marks_it_d
     let envelope = interrupt_in_provider(&bench, &pidfile);
 
     assert!(top.join("repo").is_dir());
+    assert_eq!(only_folder(&root), top);
     assert_eq!(bench.mirror_record().unwrap()["status"], "dirty");
     let warnings = envelope["warnings"].to_string();
     assert!(warnings.contains("previous mirror left at"), "{warnings}");

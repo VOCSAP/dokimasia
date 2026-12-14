@@ -273,7 +273,13 @@ pub fn create_persistent(
 ) -> Result<PathBuf, Failure> {
     make(provider, fallback_root, timeout, refuse_under, cancel)
         .map(|(path, _)| path)
-        .map_err(|refused| refused.failure)
+        .map_err(|refused| {
+            let mut failure = refused.failure;
+            if let Some(command) = refused.left.and_then(|left| left.operator_command) {
+                failure.reason = format!("{}; remove by hand: {command}", failure.reason);
+            }
+            failure
+        })
 }
 
 /// Removes a folder through the provider; without one it is left where it is.
@@ -465,7 +471,12 @@ fn provider_create(provider: &Provider, cancel: &Cancel) -> Result<PathBuf, Refu
 /// A create command stopped before it ended may have made its folder already: it is reported,
 /// since nothing else records its path.
 fn interrupted_create(provider: &Provider, printed: &[u8]) -> Refused {
-    let path = PathBuf::from(first_line(printed));
+    // An unfinished line may be a prefix of the path, naming another existing folder.
+    let complete = printed
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(&[][..], |end| &printed[..=end]);
+    let path = PathBuf::from(first_line(complete));
     let mut reason = "scratch provider create: interrupted".to_string();
     let left = path.is_dir().then(|| {
         reason = format!("{reason}, folder left at {}", path.display());
@@ -544,6 +555,27 @@ fn fallback_create(root: &Path) -> Result<PathBuf, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_interrupted_create_ignores_a_path_it_did_not_finish_printing() {
+        let commands = ScratchProvider {
+            create: vec![OsString::from("scratch")],
+            remove: vec![OsString::from("scratch")],
+        };
+        let provider = provider_of(&commands, Duration::from_secs(1));
+        let existing = display(&std::env::temp_dir());
+        assert!(
+            interrupted_create(&provider, existing.as_bytes())
+                .left
+                .is_none()
+        );
+        let finished = format!("{existing}\n");
+        assert!(
+            interrupted_create(&provider, finished.as_bytes())
+                .left
+                .is_some()
+        );
+    }
 
     #[test]
     fn operator_command_appends_the_quoted_path() {
