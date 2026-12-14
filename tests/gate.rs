@@ -1580,9 +1580,7 @@ fn a_replay_step_the_gate_could_not_read_or_rerun_is_refused_before_the_run() {
 
 #[test]
 fn a_document_reached_through_a_link_attributes_nothing() {
-    let outside = scratch("document-outside")
-        .to_string_lossy()
-        .into_owned();
+    let outside = scratch("document-outside").to_string_lossy().into_owned();
     let cases = [
         (
             "link-out",
@@ -1710,12 +1708,11 @@ fn a_red_step_is_not_rerun_on_a_base_it_cannot_be_compared_with() {
 #[test]
 fn no_rerun_runs_under_an_agent_marker_inherited_or_configured() {
     // Exits 1 under the marker: a step rerun that still sees it is red on the base too.
-    let check = step("check", &["env-or-fail", "CLAUDECODE"])
-        .replace(" }", ", rerun_on_base = true }");
+    let check =
+        step("check", &["env-or-fail", "CLAUDECODE"]).replace(" }", ", rerun_on_base = true }");
     let with_step_env = check.replace(" }", ", env = { CLAUDECODE = '1' } }");
-    let config = |check: &str| {
-        replay_config(&[replay_step("1", "doc.json", &[]), check.to_string()])
-    };
+    let config =
+        |check: &str| replay_config(&[replay_step("1", "doc.json", &[]), check.to_string()]);
     let cases = [
         ("inherited", config(&check), Some(("CLAUDECODE", "1"))),
         (
