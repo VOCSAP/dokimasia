@@ -688,6 +688,15 @@ fn status_names_the_reruns_on_the_base_as_the_running_step() {
     let status = status_while(&bench, &holder.run_id, "reruns");
 
     assert!(has_line(&status, "FAIL red "), "{:?}", status.stdout);
+    // Killed while it starts a git, the gate would leave that child suspended for good.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !flag.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "the rerun on the base never hung"
+        );
+        sleep(Duration::from_millis(20));
+    }
     holder.child.kill().unwrap();
 }
 
