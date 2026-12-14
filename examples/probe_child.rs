@@ -172,8 +172,9 @@ fn fake_gh(args: &[String]) {
 /// action taken when a source holds a marker. Reports like `bun test` and exits 1 on a failure.
 /// - `contains <file> <text>`, `absent <path>`: assertions.
 /// - `when <file> <marker> <action> <argument>`: `write`, `mkdir`, `append`, `readonly` a path,
-///   `say` a line and fail, `hang` 60 s unless the argument file exists, creating it first, or
-///   `link` / `hardlink` with the two paths of the subcommand of that name.
+///   `say` a line and fail, `hang` 60 s unless the argument file exists, creating it first,
+///   `link` / `hardlink` with the two paths of the subcommand of that name, or `move` the
+///   second path onto the first.
 fn fake_test(files: &[String]) {
     let (mut pass, mut fail) = (0u32, 0u32);
     for file in files {
@@ -204,12 +205,12 @@ fn fake_test(files: &[String]) {
                         continue;
                     }
                     let path = Path::new(argument);
-                    let plants = matches!(action, "link" | "hardlink");
+                    let plants = matches!(action, "link" | "hardlink" | "move");
                     if let Some(parent) = path.parent().filter(|_| !plants && action != "say") {
                         fs::create_dir_all(parent).ok();
                     }
                     match action {
-                        "link" | "hardlink" => {
+                        "link" | "hardlink" | "move" => {
                             let (at, target) = argument.split_once(' ').expect("two paths");
                             plant(action, at, target);
                         }
@@ -315,16 +316,16 @@ fn link_to(link: &Path, target: &Path) {
 }
 
 /// Puts a link to `target` at `at`, setting aside what was there. `hardlink` gives the file
-/// `target` a second name instead.
+/// `target` a second name instead, and `move` puts `target` itself there.
 fn plant(kind: &str, at: &str, target: &str) {
     let link = Path::new(at);
     if link.exists() {
         fs::rename(link, format!("{at}.aside")).expect("set aside");
     }
-    if kind == "hardlink" {
-        fs::hard_link(target, link).expect("hard link");
-    } else {
-        link_to(link, Path::new(target));
+    match kind {
+        "hardlink" => fs::hard_link(target, link).expect("hard link"),
+        "move" => fs::rename(target, link).expect("move"),
+        _ => link_to(link, Path::new(target)),
     }
 }
 

@@ -146,20 +146,19 @@ pub fn git_within(
         output: Output::Capture { limit },
     };
     let run = runner::run(&spec, cancel);
-    // Leading `-c <setting>` pairs and the pinned folders would hide which command failed.
-    let mut named = args;
-    while let [flag, _, rest @ ..] = named
-        && flag == "-c"
+    // `-c <setting>` pairs and the pinned folders would hide which command failed.
+    let mut words = args.iter().map(|a| a.to_string_lossy());
+    let mut named = Vec::new();
+    while named.len() < 3
+        && let Some(word) = words.next()
     {
-        named = rest;
+        if word == "-c" {
+            words.next();
+        } else if !word.starts_with("--git-dir=") && !word.starts_with("--work-tree=") {
+            named.push(word);
+        }
     }
-    let what = named
-        .iter()
-        .map(|a| a.to_string_lossy().into_owned())
-        .filter(|a| !a.starts_with("--git-dir=") && !a.starts_with("--work-tree="))
-        .take(3)
-        .collect::<Vec<_>>()
-        .join(" ");
+    let what = named.join(" ");
     let failed =
         |detail: String| Failure::new(ExitCode::Environment, format!("git {what}: {detail}"));
     match run.outcome {
@@ -282,6 +281,40 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+
+    /// The argv of the fetch into a reused mirror, over a folder that does not exist.
+    #[test]
+    fn a_failed_command_is_named_past_its_settings_and_pinned_folders() {
+        let work = std::env::temp_dir();
+        let repo = work.join("dokimasia-no-such-mirror").display().to_string();
+        let git_dir = format!("--git-dir={repo}/.git");
+        let work_tree = format!("--work-tree={repo}");
+        let args = [
+            "-c",
+            "core.hooksPath=none",
+            "-c",
+            "core.fsmonitor=false",
+            "-C",
+            &repo,
+            &git_dir,
+            &work_tree,
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+            "fetch",
+            "-q",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--",
+            "source",
+            "base",
+        ]
+        .map(OsString::from);
+        let failed = git(&work, &work, &args, 1024, &Cancel::new()).unwrap_err();
+        let named = format!("git -C {repo} fetch: ");
+        assert!(failed.reason.starts_with(&named), "{}", failed.reason);
+    }
 
     #[test]
     fn a_git_past_the_time_left_is_stopped() {

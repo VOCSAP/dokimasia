@@ -476,6 +476,61 @@ fn a_mutated_file_is_not_put_back_through_a_link_the_test_left() {
     }
 }
 
+/// A second name of the mutated file, which the baseline run leaves and the restore keeps since
+/// the content did not change, would receive the mutant.
+#[test]
+fn a_mutated_file_with_a_second_name_is_refused_before_any_write() {
+    let bench = Bench::new("two-names", ASSERTS);
+    let (second, written) = (bench.top.join("second"), bench.top.join("written"));
+    bench.write(
+        "tests/a.test.ts",
+        &format!(
+            "{ASSERTS}when {second} PLANT write {written}\n\
+             when src/a.ts limit hardlink {second} src/a.ts\n",
+            second = second.display(),
+            written = written.display(),
+        ),
+    );
+    bench.commit("second name");
+
+    let ran = bench.mutate(&[mutant("plant", "'x'", "'PLANT'"), killing("m02")]);
+
+    assert!(!written.exists(), "the second name received the mutant");
+    assert_eq!(fs::read_to_string(&second).unwrap(), SOURCE);
+    assert_eq!(ran.code, 4, "{}", ran.envelope);
+    assert_eq!(ran.verdicts(), ["error:restore-mismatch", "error:not-run"]);
+    assert_eq!(ran.mutants()[0]["applied"], false);
+    assert_eq!(bench.mirror_record().unwrap()["status"], "poisoned");
+}
+
+/// The put-back writes only the file the mutant was written to.
+#[test]
+fn a_mutated_file_replaced_by_another_is_not_written_over() {
+    let bench = Bench::new("replaced", ASSERTS);
+    let witness = bench.top.join("witness");
+    fs::write(&witness, "witness\n").unwrap();
+    bench.write(
+        "tests/a.test.ts",
+        &format!(
+            "{ASSERTS}when src/a.ts PLANT move src/a.ts {}\n",
+            witness.display()
+        ),
+    );
+    bench.commit("moving test");
+
+    let ran = bench.mutate(&[mutant("move", "'x'", "'PLANT'"), killing("m02")]);
+
+    let moved = PathBuf::from(ran.mirror()["path"].as_str().unwrap()).join("src/a.ts");
+    assert_eq!(
+        fs::read_to_string(moved).unwrap(),
+        "witness\n",
+        "written over another file"
+    );
+    assert_eq!(ran.code, 4, "{}", ran.envelope);
+    assert_eq!(ran.verdicts(), ["error:restore-mismatch", "error:not-run"]);
+    assert_eq!(bench.mirror_record().unwrap()["status"], "poisoned");
+}
+
 #[test]
 fn a_test_past_its_timeout_is_an_error_and_the_battery_goes_on() {
     let bench = Bench::new("timeout", ASSERTS);

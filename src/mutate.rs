@@ -578,11 +578,28 @@ fn mutant(
     };
     let mutated = battery::splice(&original, at, anchor.len(), &replacement);
     let failed = |e: std::io::Error| environment(format!("{}: {e}", target.display()));
-    let names = temp::link_count(&target).map_err(failed)?;
+    let Some(file) = links::sole_file(&mirror.repo(), &target) else {
+        mirror.mark(mirror::Status::Poisoned)?;
+        let why = format!(
+            "{}: not a file of the mirror under one name, left unwritten",
+            spec.file
+        );
+        result.mutants.push(Mutant {
+            occurrences: found.len(),
+            error: Some(MutantError::RestoreMismatch),
+            decisive_line: why.clone(),
+            reusable_state_ok: false,
+            ..blank(spec)
+        });
+        return Ok(Some(Failure::new(
+            ExitCode::Integrity,
+            format!("ATTEST-FAIL: {why}"),
+        )));
+    };
     fs::write(&target, &mutated).map_err(failed)?;
     let applied = fs::read(&target).map_err(failed)? == mutated && mutated != original;
     let execution = tests.execute(&project)?;
-    let restored = links::writes_in_place(&mirror.repo(), &target, names)
+    let restored = links::sole_file(&mirror.repo(), &target) == Some(file)
         && fs::write(&target, &original).is_ok()
         && fs::read(&target).is_ok_and(|bytes| bytes == original);
     let reusable = if restored {

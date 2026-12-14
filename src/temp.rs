@@ -348,8 +348,20 @@ pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
     }
 }
 
+/// Which file a path names, and how many names that file has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileId {
+    volume: u64,
+    index: u64,
+    pub(crate) names: u64,
+}
+
 /// How many names the file at `path` has: more than one means hard links.
 pub(crate) fn link_count(path: &Path) -> io::Result<u64> {
+    file_id(path).map(|file| file.names)
+}
+
+pub(crate) fn file_id(path: &Path) -> io::Result<FileId> {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
@@ -363,12 +375,20 @@ pub(crate) fn link_count(path: &Path) -> io::Result<u64> {
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(info.nNumberOfLinks.into())
+        Ok(FileId {
+            volume: info.dwVolumeSerialNumber.into(),
+            index: u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+            names: info.nNumberOfLinks.into(),
+        })
     }
     #[cfg(not(windows))]
     {
         use std::os::unix::fs::MetadataExt;
-        fs::symlink_metadata(path).map(|meta| meta.nlink())
+        fs::symlink_metadata(path).map(|meta| FileId {
+            volume: meta.dev(),
+            index: meta.ino(),
+            names: meta.nlink(),
+        })
     }
 }
 

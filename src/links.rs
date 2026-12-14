@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::temp;
+use crate::temp::{self, FileId};
 
 /// The file of `git_dir` naming another repository, where git would then write its objects,
 /// `--git-dir` or not. A clone has none.
@@ -54,19 +54,17 @@ pub(crate) fn linked_folder<'a>(
         .find(|folder| fs::symlink_metadata(folder).is_ok_and(|m| temp::is_link(&m)))
 }
 
-/// Whether writing `path` in place stays under `root`: no link above it, and the file is neither
-/// a link nor known by more than the `names` it had.
-pub(crate) fn writes_in_place(root: &Path, path: &Path, names: u64) -> bool {
-    let Ok(rel) = path.strip_prefix(root) else {
-        return false;
-    };
+/// The file at `path` when writing it in place changes it and nothing else: under `root` with no
+/// link above it, no link itself, and known by this name only.
+pub(crate) fn sole_file(root: &Path, path: &Path) -> Option<FileId> {
+    let rel = path.strip_prefix(root).ok()?;
     if linked_folder(root, [rel.to_string_lossy().as_ref()]).is_some() {
-        return false;
+        return None;
     }
-    match fs::symlink_metadata(path) {
-        Ok(meta) => !temp::is_link(&meta) && temp::link_count(path).is_ok_and(|now| now <= names),
-        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    if temp::is_link(&fs::symlink_metadata(path).ok()?) {
+        return None;
     }
+    temp::file_id(path).ok().filter(|file| file.names == 1)
 }
 
 #[cfg(test)]
@@ -76,20 +74,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_file_is_written_in_place_while_it_gains_no_name() {
+    fn a_sole_file_is_the_same_until_another_stands_there_or_it_gains_a_name() {
         let nanos = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let root =
-            std::env::temp_dir().join(format!("dokimasia-names-{}-{nanos}", std::process::id()));
+            std::env::temp_dir().join(format!("dokimasia-sole-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         let file = root.join("first");
         fs::write(&file, "bytes").unwrap();
-        fs::hard_link(&file, root.join("second")).unwrap();
+        let written = sole_file(&root, &file);
+        assert!(written.is_some());
 
-        assert!(writes_in_place(&root, &file, 2));
-        assert!(!writes_in_place(&root, &file, 1));
-        assert!(writes_in_place(&root, &root.join("removed"), 1));
+        fs::write(&file, "other bytes").unwrap();
+        assert_eq!(sole_file(&root, &file), written);
+        fs::rename(&file, root.join("aside")).unwrap();
+        assert_eq!(sole_file(&root, &file), None);
+        fs::write(&file, "bytes").unwrap();
+        assert_ne!(sole_file(&root, &file), written);
+        fs::hard_link(&file, root.join("second")).unwrap();
+        assert_eq!(sole_file(&root, &file), None);
     }
 }
