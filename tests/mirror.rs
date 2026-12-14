@@ -1355,6 +1355,39 @@ fn drop_by_id_refuses_a_record_that_names_no_project() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn drop_by_id_erases_an_unowned_record_only_once_nothing_is_at_its_path() {
+    let mut bench = project("drop-id-unowned-gone");
+    let trash = provider(&mut bench, "scratch-remove");
+    let top = built(&bench);
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(record_file(&bench)).unwrap()).unwrap();
+    record.as_object_mut().unwrap().remove("project");
+    fs::write(record_file(&bench), record.to_string()).unwrap();
+    let id = bench.project_id.clone();
+    let args = ["mirror", "drop", "--id", id.as_str()];
+    project_gone(&bench);
+
+    let elsewhere = bench.top.join("elsewhere");
+    fs::rename(&top, &elsewhere).unwrap();
+    junction(&top, &elsewhere);
+    fs::rename(&elsewhere, bench.top.join("moved-again")).unwrap();
+    let dangling = cli(&bench, &bench.top, &args);
+    assert_eq!(dangling.code, 3, "{} {}", dangling.stdout, dangling.stderr);
+    assert!(record_file(&bench).exists());
+
+    // `remove_dir` takes the junction itself, never its target.
+    fs::remove_dir(&top).unwrap();
+    let ran = cli(&bench, &bench.top, &args);
+
+    assert_eq!(ran.code, 0, "{} {}", ran.stdout, ran.stderr);
+    assert!(ran.stdout.contains("already gone"), "{}", ran.stdout);
+    assert!(!record_file(&bench).exists());
+    assert!(!manifest_file(&bench).exists());
+    assert_eq!(count(&trash), 0);
+}
+
 #[test]
 fn doctor_warns_when_the_mirror_records_cannot_be_listed() {
     let bench = project("list-broken");

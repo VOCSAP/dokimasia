@@ -802,8 +802,9 @@ struct DropTarget {
 }
 
 /// Without `id`, the mirror of the project of `cwd`. With it, no project is opened: a record
-/// naming no project is refused, since nothing then says which checkout to protect; what is
-/// protected is the recorded checkout, when it exists, and the repository of `cwd`.
+/// naming no project is refused while something is at its path, since nothing then says which
+/// checkout to protect; what is protected is the recorded checkout, when it exists, and the
+/// repository of `cwd`.
 fn drop_target(
     cwd: &Path,
     id: Option<&str>,
@@ -824,7 +825,10 @@ fn drop_target(
     mirror::check_recorded(&home, id)?;
     // An unreadable record is left to `drop_recorded`, which refuses it.
     let record = mirror::record(&home, id);
-    if let Some(unowned) = record.as_ref().filter(|r| r.project.is_none()) {
+    // `symlink_metadata`: a dangling link at the path is still something there.
+    if let Some(unowned) = record.as_ref().filter(|r| r.project.is_none())
+        && !matches!(fs::symlink_metadata(&unowned.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
         return Err(Failure::new(
             ExitCode::Environment,
             format!(
