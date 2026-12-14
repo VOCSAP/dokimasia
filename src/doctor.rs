@@ -8,6 +8,7 @@ use serde::Serialize;
 
 use crate::config::{self, Config};
 use crate::contract::{ExitCode, TOOL_VERSION};
+use crate::mirror::Listed;
 use crate::runner;
 use crate::state::{LogKind, RunFiles};
 use crate::user_config::{self, Scratch};
@@ -123,6 +124,20 @@ pub fn run(
     Report {
         checks,
         invalid_config,
+    }
+}
+
+/// Adds a line for the mirrors no checkout can reach any more; it fails nothing.
+pub fn orphan_mirrors(report: &mut Report, mirrors: &[Listed]) {
+    let gone = mirrors
+        .iter()
+        .filter(|m| m.project_exists == Some(false))
+        .count();
+    if gone > 0 {
+        report.checks.push(warning(
+            "mirrors",
+            format!("{gone} of a project that is gone: see mirror list, then mirror drop --id"),
+        ));
     }
 }
 

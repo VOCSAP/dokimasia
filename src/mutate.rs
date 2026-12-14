@@ -282,6 +282,7 @@ pub fn run(
             let request = mirror::Request {
                 home: &home,
                 project_id: &target.project.id,
+                project_root: target.root,
                 source: &source,
                 source_top: &source_top,
                 prefix: &prefix,

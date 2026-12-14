@@ -483,6 +483,16 @@ pub fn project_id(root: &Path) -> String {
     format!("{name}-{hex}")
 }
 
+/// Whether `id` has the shape `project_id` gives, which holds no path separator.
+pub fn is_project_id(id: &str) -> bool {
+    id.rsplit_once('-').is_some_and(|(name, hex)| {
+        name.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            && hex.len() == 8
+            && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 pub fn md5_hex(bytes: &[u8]) -> String {
     Md5::digest(bytes)
         .iter()

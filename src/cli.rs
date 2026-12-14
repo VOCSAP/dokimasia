@@ -58,8 +58,14 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum MirrorCommand {
+    /// List the recorded mirrors.
+    List,
     /// Hand the mirror to the scratch provider and forget it.
-    Drop,
+    Drop {
+        /// Release the mirror `mirror list` names, whether its project exists or not.
+        #[arg(long, value_name = "ID")]
+        id: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -180,6 +186,7 @@ pub enum CiCommand {
 }
 
 const MIRROR_DROP_KIND: &str = "mirror-drop";
+const MIRROR_LIST_KIND: &str = "mirror-list";
 
 /// Milliseconds between two polls of `ci status --wait`, replacing the default.
 const CI_POLL_ENV: &str = "DOKIMASIA_CI_POLL_MS";
@@ -200,7 +207,7 @@ Usage
   dokimasia gate status <run_id>                      state or final summary of a run
   dokimasia mutate (--mutants <f.json> | --mutant '<file>:<anchor>=><new>') --test <./t>...
                    [--sep <s>] [--wait <s>] [--base <sha>] [--manifest <lot> | --files <f>...]
-  dokimasia mirror drop                               hand the mutate mirror to the provider
+  dokimasia mirror list | mirror drop [--id <id>]     list the mutate mirrors, hand one back
   dokimasia affected <file>... [--from-lot <lot>] [--symbol <s>]... [--wide] [--run]
   dokimasia doctor                                    toolchain, CLI version, gh
   dokimasia ci status [--sha <rev>] [--wait [--timeout <min>]]  CI runs of HEAD via gh
@@ -222,7 +229,7 @@ Files
   config     dokimasia.toml, searched from the cwd upward
   user       $DOKIMASIA_HOME/config.toml: machine-local [scratch] create/remove
   state      $DOKIMASIA_HOME, else the local data dir; lots/<project-id>.<name>.json
-  results    lot, doctor, mirror drop write their envelope only where --json points;
+  results    lot, doctor, mirror write their envelope only where --json points;
              a failed command still writes it, with verdict error and reason
   runs       gate, mutate write runs/<run_id>.verdict.json, .summary.txt, .done;
              ci status, affected write runs/<run_id>.verdict.json; its path ends the output
@@ -330,11 +337,16 @@ fn execute(
                     .map(|o| doctor::env_policy(&o.config.env))
                     .unwrap_or_default(),
             };
-            let report = doctor::run(
+            let mut report = doctor::run(
                 project.as_ref().map(Option::as_ref).map_err(|r| *r),
                 &user,
                 &probe,
             );
+            if let Ok(home) = &home
+                && let Ok(recorded) = mirror::list(home)
+            {
+                doctor::orphan_mirrors(&mut report, &recorded.mirrors);
+            }
             let code = if cancel.is_cancelled() {
                 ExitCode::Interrupted
             } else {
@@ -393,24 +405,43 @@ fn execute(
                 cancel,
             )
         }
-        Command::Mirror(MirrorCommand::Drop) => {
-            let opened = open_project(&cwd, project)?;
+        Command::Mirror(MirrorCommand::List) => {
             let home = state::home()?;
-            state::refuse_home_in_source(&home, &[&cwd, &opened.root])?;
-            let provider = user_config::load(&home)?
+            state::refuse_home_in_source(&home, &[&cwd])?;
+            let recorded = mirror::list(&home)?;
+            finish(
+                cli.json.as_deref(),
+                MIRROR_LIST_KIND,
+                run_id.to_string(),
+                None,
+                started,
+                Outcome {
+                    lines: mirror::list_summary(&recorded),
+                    code: ExitCode::Green,
+                    warnings: vec![],
+                    cleanup: Cleanup::none(),
+                    reason: None,
+                    result: recorded,
+                },
+                None,
+            )
+        }
+        Command::Mirror(MirrorCommand::Drop { id }) => {
+            let target = drop_target(&cwd, id.as_deref(), project)?;
+            let provider = user_config::load(&target.home)?
                 .and_then(|loaded| loaded.config.scratch)
                 .and_then(|scratch| scratch.provider());
             let _lock = lock::acquire(
-                &mirror::dir(&home),
-                &opened.project.id,
+                &mirror::dir(&target.home),
+                &target.project.id,
                 "mirror",
                 None,
                 cancel,
             )?;
             let dropped = mirror::drop_recorded(
-                &home,
-                &opened.project.id,
-                &opened.root,
+                &target.home,
+                &target.project.id,
+                &target.sources,
                 provider.as_ref(),
                 cancel,
             )?;
@@ -423,7 +454,7 @@ fn execute(
                 cli.json.as_deref(),
                 MIRROR_DROP_KIND,
                 run_id.to_string(),
-                Some(opened.project),
+                Some(target.project),
                 started,
                 Outcome {
                     lines: mirror::drop_summary(&dropped),
@@ -765,6 +796,53 @@ fn open_config(path: &Path) -> Result<Opened, Failure> {
     })
 }
 
+/// The mirror `mirror drop` releases.
+struct DropTarget {
+    home: PathBuf,
+    project: Project,
+    /// A mirror under one of these, or in its repository, is left alone.
+    sources: Vec<PathBuf>,
+}
+
+/// Without `id`, the mirror of the project of `cwd`. With it, no project is opened: what is
+/// protected is the recorded checkout, when it exists, and the repository of `cwd`.
+fn drop_target(
+    cwd: &Path,
+    id: Option<&str>,
+    project: &mut Option<Project>,
+) -> Result<DropTarget, Failure> {
+    let Some(id) = id else {
+        let opened = open_project(cwd, project)?;
+        let home = state::home()?;
+        state::refuse_home_in_source(&home, &[cwd, &opened.root])?;
+        return Ok(DropTarget {
+            home,
+            project: opened.project,
+            sources: vec![opened.root],
+        });
+    };
+    let home = state::home()?;
+    state::refuse_home_in_source(&home, &[cwd])?;
+    mirror::check_recorded(&home, id)?;
+    let root = mirror::record(&home, id).and_then(|record| record.project);
+    let mut sources = state::protected_dirs(cwd);
+    if let Some(root) = root.as_deref().map(Path::new).filter(|r| r.is_dir()) {
+        state::refuse_home_in_source(&home, &[root])?;
+        sources.push(root.to_path_buf());
+    }
+    let target = Project {
+        root: root.unwrap_or_default(),
+        id: id.to_string(),
+        config_md5: String::new(),
+    };
+    *project = Some(target.clone());
+    Ok(DropTarget {
+        home,
+        project: target,
+        sources,
+    })
+}
+
 fn current_dir() -> Result<PathBuf, Failure> {
     std::env::current_dir()
         .map_err(|e| Failure::new(ExitCode::Environment, format!("current directory: {e}")))
@@ -900,7 +978,8 @@ fn kind(command: &Command) -> &'static str {
         Command::Lot(LotCommand::Check { .. }) => "lot-check",
         Command::Gate(_) => gate::KIND,
         Command::Mutate(_) => mutate::KIND,
-        Command::Mirror(MirrorCommand::Drop) => MIRROR_DROP_KIND,
+        Command::Mirror(MirrorCommand::Drop { .. }) => MIRROR_DROP_KIND,
+        Command::Mirror(MirrorCommand::List) => MIRROR_LIST_KIND,
         Command::Affected(_) => affected::KIND,
         Command::Schema { .. } => "schema",
         Command::Doctor => "doctor",

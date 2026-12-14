@@ -55,6 +55,9 @@ pub struct Record {
     pub path: String,
     pub status: Status,
     pub stamp: String,
+    /// Root of the checkout the mirror serves; a record may not hold it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 fn record_path(home: &Path, project_id: &str) -> PathBuf {
@@ -90,12 +93,107 @@ pub struct Dropped {
     pub cleanup: Cleanup,
 }
 
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ListResult {
+    pub mirrors: Vec<Listed>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Listed {
+    /// What `mirror drop --id` takes.
+    pub id: String,
+    /// Absent when the record does not tell it.
+    pub project: Option<String>,
+    /// Absent when the project is unknown or cannot be examined.
+    pub project_exists: Option<bool>,
+    /// Absent when the record cannot be read.
+    pub mirror: Option<RecordedMirror>,
+}
+
+/// The mirrors recorded under `home`, by id.
+pub fn list(home: &Path) -> Result<ListResult, Failure> {
+    let folder = dir(home);
+    let mut mirrors = Vec::new();
+    let entries = match fs::read_dir(&folder) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ListResult { mirrors }),
+        read => read.map_err(|e| environment(&folder, e))?,
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| environment(&folder, e))?;
+        // Manifests, locks and lock owners are named `<id>.<kind>...`, which is no id.
+        let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_suffix(".json"))
+            .filter(|id| config::is_project_id(id))
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let record = record(home, &id);
+        let project = record.as_ref().and_then(|r| r.project.clone());
+        mirrors.push(Listed {
+            project_exists: project.as_deref().and_then(is_folder),
+            project,
+            mirror: record.map(RecordedMirror::from),
+            id,
+        });
+    }
+    mirrors.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(ListResult { mirrors })
+}
+
+fn is_folder(path: &str) -> Option<bool> {
+    match fs::metadata(path) {
+        Ok(meta) => Some(meta.is_dir()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
+pub fn list_summary(result: &ListResult) -> Vec<String> {
+    if result.mirrors.is_empty() {
+        return vec!["mirror list: no mirror recorded".to_string()];
+    }
+    result
+        .mirrors
+        .iter()
+        .map(|listed| {
+            let id = &listed.id;
+            let Some(mirror) = &listed.mirror else {
+                return format!("{id}  unreadable record");
+            };
+            let status = mirror.status.word();
+            match (&listed.project, listed.project_exists) {
+                (None, _) => format!("{id}  {status}  project unknown"),
+                (Some(root), Some(true)) => format!("{id}  {status}  {root}"),
+                (Some(root), Some(false)) => format!("{id}  {status}  {root}  (project gone)"),
+                (Some(root), None) => format!("{id}  {status}  {root}  (cannot be examined)"),
+            }
+        })
+        .collect()
+}
+
+/// `mirror drop --id`: refuses an id under which nothing is recorded, before anything is
+/// written.
+pub fn check_recorded(home: &Path, id: &str) -> Result<(), Failure> {
+    let usage = |why: &str| Failure::new(ExitCode::Usage, format!("--id {id:?}: {why}"));
+    if !config::is_project_id(id) {
+        return Err(usage("not a mirror id, see `mirror list`"));
+    }
+    if !record_path(home, id).is_file() {
+        return Err(usage("no mirror recorded under it, see `mirror list`"));
+    }
+    Ok(())
+}
+
 /// Hands the recorded mirror to the provider and forgets it; the caller holds the mirror
-/// lock. The record stays as long as the folder does, so that its path is not lost.
+/// lock. The record stays as long as the folder does, so that its path is not lost. A mirror
+/// under one of `sources` or in its repository is left alone.
 pub fn drop_recorded(
     home: &Path,
     project_id: &str,
-    source_root: &Path,
+    sources: &[PathBuf],
     provider: Option<&ScratchProvider>,
     cancel: &Cancel,
 ) -> Result<Dropped, Failure> {
@@ -120,7 +218,7 @@ pub fn drop_recorded(
         Err(e) => return Err(environment(&top, e)),
         Ok(_) => {
             mirror_folders(&top).map_err(refused)?;
-            if state::inside_source(&top, source_root) {
+            if sources.iter().any(|s| state::inside_source(&top, s)) {
                 return Err(refused(format!(
                     "mirror {} is inside the source: left alone",
                     top.display()
@@ -150,26 +248,38 @@ pub fn drop_recorded(
     }
     Ok(Dropped {
         result: DropResult {
-            mirror: Some(RecordedMirror {
-                path: record.path,
-                status: record.status,
-                stamp: record.stamp,
-            }),
+            mirror: Some(record.into()),
             record_erased,
         },
         cleanup,
     })
 }
 
+impl From<Record> for RecordedMirror {
+    fn from(record: Record) -> Self {
+        RecordedMirror {
+            path: record.path,
+            status: record.status,
+            stamp: record.stamp,
+        }
+    }
+}
+
+impl Status {
+    fn word(self) -> &'static str {
+        match self {
+            Status::Clean => "clean",
+            Status::Dirty => "dirty",
+            Status::Poisoned => "poisoned",
+        }
+    }
+}
+
 pub fn drop_summary(dropped: &Dropped) -> Vec<String> {
     let Some(mirror) = &dropped.result.mirror else {
         return vec!["mirror drop: no mirror recorded for this project".to_string()];
     };
-    let was = match mirror.status {
-        Status::Clean => "clean",
-        Status::Dirty => "dirty",
-        Status::Poisoned => "poisoned",
-    };
+    let was = mirror.status.word();
     let path = &mirror.path;
     let cleanup = &dropped.cleanup;
     let mut lines = vec![match cleanup.status {
@@ -288,6 +398,7 @@ impl Overlay {
 pub struct Request<'a> {
     pub home: &'a Path,
     pub project_id: &'a str,
+    pub project_root: &'a Path,
     pub source: &'a Source,
     pub source_top: &'a Path,
     /// The project root below the git top level.
@@ -618,6 +729,7 @@ impl Mirror<'_> {
             path: self.top.to_string_lossy().into_owned(),
             status,
             stamp: self.stamp.clone(),
+            project: Some(self.request.project_root.to_string_lossy().into_owned()),
         };
         fs::create_dir_all(dir(self.request.home))
             .and_then(|()| contract::write_json_atomic(&path, &record))

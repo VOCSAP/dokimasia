@@ -150,6 +150,7 @@ impl Bench {
         let request = Request {
             home: &self.home,
             project_id: &self.project_id,
+            project_root: &self.repo,
             source: &source,
             source_top: &source_top,
             prefix: Path::new(""),
@@ -906,12 +907,18 @@ struct DropRun {
 }
 
 fn drop_mirror(bench: &Bench) -> DropRun {
+    cli(bench, &bench.repo, &["mirror", "drop"])
+}
+
+/// A `dokimasia` command run from `cwd`, with its `--json` envelope.
+fn cli(bench: &Bench, cwd: &Path, args: &[&str]) -> DropRun {
     let run = bench.runs.fetch_add(1, Ordering::SeqCst);
-    let json = bench.top.join(format!("drop-{run}.json"));
+    let json = bench.top.join(format!("cli-{run}.json"));
     let output = Command::new(env!("CARGO_BIN_EXE_dokimasia"))
-        .args(["mirror", "drop", "--json"])
+        .args(args)
+        .arg("--json")
         .arg(&json)
-        .current_dir(&bench.repo)
+        .current_dir(cwd)
         .env("DOKIMASIA_HOME", &bench.home)
         .output()
         .unwrap();
@@ -1133,6 +1140,200 @@ fn drop_never_hands_a_link_or_a_folder_of_the_source_to_the_provider() {
     }
     assert!(top.join("repo").is_dir());
     assert!(inside.join("b.txt").is_file());
+}
+
+/// The source checkout moved away, its mirror left behind.
+fn project_gone(bench: &Bench) -> PathBuf {
+    let moved = bench.top.join("moved-project");
+    fs::rename(&bench.repo, &moved).unwrap();
+    moved
+}
+
+fn listed(ran: &DropRun) -> &Vec<serde_json::Value> {
+    ran.envelope["result"]["mirrors"].as_array().unwrap()
+}
+
+/// The doctor line about mirrors, and the exit code.
+fn doctor_mirrors(bench: &Bench) -> (Option<String>, i32) {
+    let ran = cli(bench, &bench.top, &["doctor"]);
+    let line = ran.stdout.lines().find(|l| l.contains(" mirrors "));
+    (line.map(str::to_string), ran.code)
+}
+
+#[test]
+fn list_shows_each_record_with_its_project_and_doctor_flags_a_gone_one() {
+    let bench = project("list");
+    built(&bench);
+    // Lock, manifest and owner files are not records.
+    fs::write(mirror::dir(&bench.home).join("other.json"), "{}").unwrap();
+    let id = bench.project_id.clone();
+    let root = bench.repo.to_string_lossy().into_owned();
+
+    let ran = cli(&bench, &bench.top, &["mirror", "list"]);
+    assert_eq!(ran.code, 0, "{} {}", ran.stdout, ran.stderr);
+    assert_eq!(ran.envelope["schema"], "dokimasia.mirror-list/1");
+    let lines: Vec<&str> = ran.stdout.lines().collect();
+    assert_eq!(lines, [format!("{id}  clean  {root}")]);
+    let entry = &listed(&ran)[0];
+    assert_eq!(entry["id"], id.as_str());
+    assert_eq!(entry["project"], root.as_str());
+    assert_eq!(entry["project_exists"], true);
+    assert_eq!(entry["mirror"]["status"], "clean");
+    let (line, code) = doctor_mirrors(&bench);
+    assert_eq!(line, None);
+
+    project_gone(&bench);
+    let ran = cli(&bench, &bench.top, &["mirror", "list"]);
+    assert_eq!(ran.code, 0, "{} {}", ran.stdout, ran.stderr);
+    assert_eq!(
+        ran.stdout.lines().collect::<Vec<_>>(),
+        [format!("{id}  clean  {root}  (project gone)")]
+    );
+    assert_eq!(listed(&ran)[0]["project_exists"], false);
+    let (line, code_gone) = doctor_mirrors(&bench);
+    let line = line.expect("a doctor line about the mirror");
+    assert!(line.starts_with("WARN mirrors "), "{line}");
+    assert!(line.contains("1 of a project that is gone"), "{line}");
+    assert!(line.contains("mirror drop --id"), "{line}");
+    assert_eq!(code_gone, code, "the line changes no exit code");
+}
+
+#[test]
+fn list_reports_what_a_record_does_not_tell_and_creates_nothing() {
+    let bench = project("list-unknown");
+
+    let empty = cli(&bench, &bench.top, &["mirror", "list"]);
+    assert_eq!(empty.code, 0, "{} {}", empty.stdout, empty.stderr);
+    assert_eq!(empty.stdout.trim(), "mirror list: no mirror recorded");
+    assert!(listed(&empty).is_empty());
+    assert!(!mirror::dir(&bench.home).exists());
+
+    built(&bench);
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(record_file(&bench)).unwrap()).unwrap();
+    record.as_object_mut().unwrap().remove("project");
+    fs::write(record_file(&bench), record.to_string()).unwrap();
+    let broken = mirror::dir(&bench.home).join("zz-00000000.json");
+    fs::write(&broken, "{").unwrap();
+    project_gone(&bench);
+
+    let ran = cli(&bench, &bench.top, &["mirror", "list"]);
+    assert_eq!(ran.code, 0, "{} {}", ran.stdout, ran.stderr);
+    assert_eq!(
+        ran.stdout.lines().collect::<Vec<_>>(),
+        [
+            format!("{}  clean  project unknown", bench.project_id),
+            "zz-00000000  unreadable record".to_string(),
+        ]
+    );
+    assert_eq!(listed(&ran)[0]["project_exists"], serde_json::Value::Null);
+    assert_eq!(listed(&ran)[1]["mirror"], serde_json::Value::Null);
+    assert_eq!(doctor_mirrors(&bench).0, None);
+}
+
+#[test]
+fn drop_by_id_releases_the_mirror_of_a_project_that_is_gone() {
+    let mut bench = project("drop-id");
+    let trash = provider(&mut bench, "scratch-remove");
+    let top = built(&bench);
+    let id = bench.project_id.clone();
+    project_gone(&bench);
+
+    let ran = cli(&bench, &bench.top, &["mirror", "drop", "--id", &id]);
+
+    assert_eq!(ran.code, 0, "{} {}", ran.stdout, ran.stderr);
+    assert!(!top.exists());
+    assert_eq!(count(&trash), 1);
+    assert!(!record_file(&bench).exists());
+    assert!(!manifest_file(&bench).exists());
+    assert_eq!(ran.envelope["schema"], "dokimasia.mirror-drop/1");
+    assert_eq!(ran.envelope["project"]["id"], id.as_str());
+    assert_eq!(ran.envelope["result"]["record_erased"], true);
+}
+
+#[test]
+fn drop_by_id_is_busy_under_the_lock_and_keeps_the_record_without_a_provider() {
+    let bench = project("drop-id-kept");
+    let top = built(&bench);
+    let id = bench.project_id.clone();
+    project_gone(&bench);
+    let record = fs::read(record_file(&bench)).unwrap();
+    let args = ["mirror", "drop", "--id", id.as_str()];
+
+    let held = lock::acquire(
+        &mirror::dir(&bench.home),
+        &id,
+        "mirror",
+        None,
+        &Cancel::new(),
+    )
+    .unwrap();
+    let busy = cli(&bench, &bench.top, &args);
+    assert_eq!(busy.code, 5, "{} {}", busy.stdout, busy.stderr);
+    drop(held);
+
+    let ran = cli(&bench, &bench.top, &args);
+    assert_eq!(ran.code, 3, "{} {}", ran.stdout, ran.stderr);
+    assert!(top.join("repo").is_dir());
+    assert_eq!(fs::read(record_file(&bench)).unwrap(), record);
+    assert!(ran.stdout.contains("record kept"), "{}", ran.stdout);
+}
+
+#[test]
+fn drop_by_an_unknown_or_malformed_id_is_refused_without_effect() {
+    let mut bench = project("drop-id-unknown");
+    let trash = provider(&mut bench, "scratch-remove");
+    // A record reachable only through a path in the id.
+    fs::write(bench.home.join("evil-00000000.json"), "{}").unwrap();
+    for (id, why) in [
+        ("source-00000000", "no mirror recorded"),
+        ("../evil-00000000", "not a mirror id"),
+        ("x", "not a mirror id"),
+        ("name-0000000g", "not a mirror id"),
+        ("", "not a mirror id"),
+    ] {
+        let ran = cli(&bench, &bench.top, &["mirror", "drop", "--id", id]);
+        assert_eq!(ran.code, 2, "{id:?}: {} {}", ran.stdout, ran.stderr);
+        assert!(ran.stderr.contains(why), "{id:?}: {}", ran.stderr);
+        assert!(!mirror::dir(&bench.home).exists(), "{id:?}");
+    }
+    assert!(bench.home.join("evil-00000000.json").is_file());
+    assert_eq!(count(&trash), 0);
+}
+
+#[test]
+fn drop_by_id_never_hands_a_folder_of_the_project_or_of_the_cwd_repository_to_the_provider() {
+    let mut bench = project("drop-id-unsafe");
+    let trash = provider(&mut bench, "scratch-remove");
+    built(&bench);
+    let inside = bench.repo.join("src");
+    let id = bench.project_id.clone();
+    let args = ["mirror", "drop", "--id", id.as_str()];
+    let recorded: serde_json::Value =
+        serde_json::from_slice(&fs::read(record_file(&bench)).unwrap()).unwrap();
+    for (project, cwd) in [
+        // Found through the recorded project, from outside it.
+        (Some(bench.repo.clone()), bench.top.clone()),
+        // A record without a project: the repository of the cwd.
+        (None, inside.clone()),
+    ] {
+        let mut record = recorded.clone();
+        record["path"] = serde_json::json!(inside);
+        match &project {
+            Some(root) => record["project"] = serde_json::json!(root),
+            None => {
+                record.as_object_mut().unwrap().remove("project");
+            }
+        }
+        fs::write(record_file(&bench), record.to_string()).unwrap();
+
+        let ran = cli(&bench, &cwd, &args);
+
+        assert_eq!(ran.code, 3, "{} {}", ran.stdout, ran.stderr);
+        assert!(ran.stderr.contains("inside the source"), "{}", ran.stderr);
+        assert_eq!(count(&trash), 0);
+        assert!(inside.join("b.txt").is_file());
+    }
 }
 
 #[cfg(windows)]
