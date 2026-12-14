@@ -2,6 +2,44 @@
 
 Command-line tool that makes isolated gates, mutation batteries, affected-test selection and CI reads deterministic and cheap in context for coding agents. Work in progress.
 
+## Failed tests of a gate
+
+A gate step that publishes a result document has its failing tests named and classed, instead of only a red step:
+
+```toml
+[mirror]
+stamp_files = ["bun.lock", "package.json"]
+
+[gate]
+rerun_argv = ["bun", "test", "--timeout", "30000", "{files}"]
+steps = [
+  { name = "replay", argv = ["bun", "scripts/replay.ts", "--json", "{work}/replay.json"], report = "ci-replay-json" },
+  { name = "typecheck", argv = ["npm", "run", "typecheck"], rerun_on_base = true },
+]
+```
+
+With `report = "ci-replay-json"`, the path after `--json` must be under `{work}`, and the command must write there a result document with `schema_version: 1`: `verdict` (`pass`, `fail`, `interrupted`), `complete`, a tree of `steps` (`id`, `name`, `status`, `logs`, `substeps`) and `failures` (`step`, `file`, `name`, `error_lines`). The command exits 0 exactly when the verdict is `pass`. An exit code that contradicts the document makes the step fail and says so. A document that is missing or refused leaves the step to its exit code, with a warning.
+
+Each failing test is rerun alone with `rerun_argv`, at the project root, then, when it fails there too, on the base in the same clone:
+
+- red on the base: `pre-existing`;
+- green on the base: `regression`;
+- green alone (`passes-alone`), or anything that could not be compared: `unknown`.
+
+How a rerun test ended is read from its own `(pass)` or `(fail)` line, never from the exit code, so two tests of one file under one name, and a name holding a line break, stay `unknown`. The class never changes the exit code of the gate, and the reruns share `timeout_min` with the steps.
+
+The installs are not redone on the base. Nothing is compared when the lot changes a `mirror.stamp_files` entry or a toolchain `equals_file`, or when no stamp file is declared. `baseline.reasons` says why.
+
+`rerun_on_base = true` on a step read by its exit code runs that step again on the base when it is red, and notes `red on base too`. It is not counted among the failures.
+
+Limits:
+
+- Ignored files built from the lot, such as build outputs, stay in the clone when it returns to the base: a comparison can run over them, and this is not detected.
+- The substeps of the document are only counted in the step note, as `N substeps, k red`. The envelope does not list them.
+- Failures of a command run with `--docker` are not rerun on the host.
+- A clone where a step put a link over a tracked folder is not compared.
+- `report = "bun-log"` is accepted and read by exit code only.
+
 ## Mutant batteries
 
 ```sh
