@@ -1355,9 +1355,8 @@ fn drop_by_id_refuses_a_record_that_names_no_project() {
     );
 }
 
-#[cfg(windows)]
 #[test]
-fn drop_by_id_erases_an_unowned_record_only_once_nothing_is_at_its_path() {
+fn drop_by_id_erases_an_unowned_record_once_nothing_is_at_its_path() {
     let mut bench = project("drop-id-unowned-gone");
     let trash = provider(&mut bench, "scratch-remove");
     let top = built(&bench);
@@ -1366,26 +1365,73 @@ fn drop_by_id_erases_an_unowned_record_only_once_nothing_is_at_its_path() {
     record.as_object_mut().unwrap().remove("project");
     fs::write(record_file(&bench), record.to_string()).unwrap();
     let id = bench.project_id.clone();
-    let args = ["mirror", "drop", "--id", id.as_str()];
     project_gone(&bench);
+    fs::rename(&top, bench.top.join("removed-by-hand")).unwrap();
 
-    let elsewhere = bench.top.join("elsewhere");
-    fs::rename(&top, &elsewhere).unwrap();
-    junction(&top, &elsewhere);
-    fs::rename(&elsewhere, bench.top.join("moved-again")).unwrap();
-    let dangling = cli(&bench, &bench.top, &args);
-    assert_eq!(dangling.code, 3, "{} {}", dangling.stdout, dangling.stderr);
-    assert!(record_file(&bench).exists());
-
-    // `remove_dir` takes the junction itself, never its target.
-    fs::remove_dir(&top).unwrap();
-    let ran = cli(&bench, &bench.top, &args);
+    let ran = cli(&bench, &bench.top, &["mirror", "drop", "--id", &id]);
 
     assert_eq!(ran.code, 0, "{} {}", ran.stdout, ran.stderr);
     assert!(ran.stdout.contains("already gone"), "{}", ran.stdout);
     assert!(!record_file(&bench).exists());
     assert!(!manifest_file(&bench).exists());
     assert_eq!(count(&trash), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn drop_by_id_keeps_an_unowned_record_while_a_dangling_junction_is_at_its_path() {
+    let bench = project("drop-id-unowned-dangling");
+    let top = built(&bench);
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(record_file(&bench)).unwrap()).unwrap();
+    record.as_object_mut().unwrap().remove("project");
+    fs::write(record_file(&bench), record.to_string()).unwrap();
+    let elsewhere = bench.top.join("elsewhere");
+    fs::rename(&top, &elsewhere).unwrap();
+    junction(&top, &elsewhere);
+    fs::rename(&elsewhere, bench.top.join("moved-again")).unwrap();
+
+    let id = bench.project_id.clone();
+    let ran = cli(&bench, &bench.top, &["mirror", "drop", "--id", &id]);
+
+    assert_eq!(ran.code, 3, "{} {}", ran.stdout, ran.stderr);
+    assert!(record_file(&bench).exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn drop_removes_nothing_through_a_linked_mirrors_folder() {
+    let mut bench = project("drop-linked-folder");
+    let trash = provider(&mut bench, "scratch-remove");
+    let top = built(&bench);
+    let id = bench.project_id.clone();
+    let folder = mirror::dir(&bench.home);
+    let outside = bench.top.join("outside");
+    fs::rename(&folder, &outside).unwrap();
+    junction(&folder, &outside);
+    // Taking the mirror lock removes this file.
+    let owner = outside.join(format!("{id}.lock.json"));
+    fs::write(&owner, "{}").unwrap();
+    let record = fs::read(record_file(&bench)).unwrap();
+
+    for (cwd, args) in [
+        (&bench.repo, vec!["mirror", "drop"]),
+        (&bench.top, vec!["mirror", "drop", "--id", id.as_str()]),
+    ] {
+        let ran = cli(&bench, cwd, &args);
+
+        assert_eq!(ran.code, 3, "{args:?}: {} {}", ran.stdout, ran.stderr);
+        let said = folder.to_str().unwrap();
+        assert!(ran.stderr.contains(said), "{args:?}: {}", ran.stderr);
+        assert_eq!(
+            fs::read(outside.join(format!("{id}.json"))).unwrap(),
+            record
+        );
+        assert!(outside.join(format!("{id}.manifest.json")).is_file());
+        assert!(owner.is_file(), "{args:?}");
+    }
+    assert_eq!(count(&trash), 0);
+    assert!(top.join("repo").is_dir());
 }
 
 #[test]

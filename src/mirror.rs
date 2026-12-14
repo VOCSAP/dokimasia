@@ -173,6 +173,15 @@ pub fn list_summary(result: &ListResult) -> Vec<String> {
         .collect()
 }
 
+/// Refuses a records folder that is a link: what is removed through it lies elsewhere.
+pub fn check_folder(home: &Path) -> Result<(), Failure> {
+    let folder = dir(home);
+    match fs::symlink_metadata(&folder) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ => real_folder(&folder).map_err(refused),
+    }
+}
+
 /// `mirror drop --id`: refuses an id under which nothing is recorded, before anything is
 /// written.
 pub fn check_recorded(home: &Path, id: &str) -> Result<(), Failure> {
