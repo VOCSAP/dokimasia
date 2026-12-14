@@ -643,7 +643,12 @@ fn a_long_status_keeps_the_running_step_and_the_verdict_path() {
 
 #[test]
 fn a_progress_that_cannot_be_recorded_stops_the_gate_before_the_next_step() {
-    for (how, followed) in [("readonly", true), ("folder", true), ("readonly", false)] {
+    let cases: &[(&str, bool)] = if cfg!(windows) {
+        &[("readonly", true), ("folder", true), ("readonly", false)]
+    } else {
+        &[("folder", true)]
+    };
+    for &(how, followed) in cases {
         let bench = Bench::new(&format!("state-{how}-{followed}"), "");
         let marker = bench.home.join("next-ran");
         let runs = bench.home.join("runs");
@@ -664,6 +669,31 @@ fn a_progress_that_cannot_be_recorded_stops_the_gate_before_the_next_step() {
             assert_eq!(statuses(&ran)[2], ("next".into(), "skipped".into()));
         }
     }
+}
+
+#[test]
+fn a_log_left_in_the_work_directory_is_kept_when_the_progress_then_fails() {
+    let bench = Bench::new("state-kept-log", "");
+    let runs = bench.home.join("runs");
+    let runs = runs.to_str().unwrap();
+    bench.configure(&format!(
+        "[gate]\nsteps = [{}, {}]\n",
+        step("occupy", &["occupy-log", runs, "occupy"]),
+        step("spoil", &["spoil-state", runs, "folder"]),
+    ));
+
+    let ran = bench.run(&["gate", "--no-lot"]);
+
+    assert_eq!(ran.code, 3, "{}", ran.envelope);
+    let warnings = ran.envelope["warnings"].to_string();
+    assert!(warnings.contains("not copied"), "{warnings}");
+    assert_eq!(
+        ran.envelope["cleanup"]["status"], "kept",
+        "{}",
+        ran.envelope
+    );
+    // Panics when the work directory holds no log of the step.
+    work_log(&ran, "step-occupy");
 }
 
 #[test]

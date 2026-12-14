@@ -388,20 +388,26 @@ fn main() {
             fs::create_dir(files.log(dokimasia::state::LogKind::Step, &rest[1])).expect("occupy");
             std::process::exit(1);
         }
-        // Makes the run state unwritable (`readonly`) or unreadable (`folder`).
+        // Makes the run state unreadable (`folder`) or, on Windows only since a rename replaces
+        // a read-only file elsewhere, unwritable (`readonly`).
         "spoil-state" => {
             let state = fs::read_dir(&rest[0])
                 .expect("runs dir")
                 .map(|e| e.expect("entry").path())
                 .find(|path| path.to_string_lossy().ends_with(".state.json"))
                 .expect("a run state");
-            if rest[1] == "folder" {
-                fs::remove_file(&state).expect("remove");
-                fs::create_dir(&state).expect("folder");
-            } else {
-                let mut permissions = fs::metadata(&state).expect("state").permissions();
-                permissions.set_readonly(true);
-                fs::set_permissions(&state, permissions).expect("readonly");
+            match rest[1].as_str() {
+                "folder" => {
+                    fs::remove_file(&state).expect("remove");
+                    fs::create_dir(&state).expect("folder");
+                }
+                #[cfg(windows)]
+                "readonly" => {
+                    let mut permissions = fs::metadata(&state).expect("state").permissions();
+                    permissions.set_readonly(true);
+                    fs::set_permissions(&state, permissions).expect("readonly");
+                }
+                other => panic!("unknown way {other}"),
             }
         }
         "tree" => {
