@@ -352,7 +352,7 @@ pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FileId {
     volume: u64,
-    index: u64,
+    index: u128,
     pub(crate) names: u64,
 }
 
@@ -366,7 +366,8 @@ pub(crate) fn file_id(path: &Path) -> io::Result<FileId> {
     {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+            BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
+            GetFileInformationByHandleEx,
         };
         let file = fs::File::open(path)?;
         // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is a valid value.
@@ -375,9 +376,23 @@ pub(crate) fn file_id(path: &Path) -> io::Result<FileId> {
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
             return Err(io::Error::last_os_error());
         }
+        // The 64-bit index of `info` is not unique on ReFS, whose identifiers have 128 bits.
+        let mut id = FILE_ID_INFO::default();
+        // SAFETY: the handle is open for the call and `id` has room for the size given.
+        let read = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                (&raw mut id).cast(),
+                size_of::<FILE_ID_INFO>() as u32,
+            )
+        };
+        if read == 0 {
+            return Err(io::Error::last_os_error());
+        }
         Ok(FileId {
-            volume: info.dwVolumeSerialNumber.into(),
-            index: u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+            volume: id.VolumeSerialNumber,
+            index: u128::from_le_bytes(id.FileId.Identifier),
             names: info.nNumberOfLinks.into(),
         })
     }
@@ -386,7 +401,7 @@ pub(crate) fn file_id(path: &Path) -> io::Result<FileId> {
         use std::os::unix::fs::MetadataExt;
         fs::symlink_metadata(path).map(|meta| FileId {
             volume: meta.dev(),
-            index: meta.ino(),
+            index: meta.ino().into(),
             names: meta.nlink(),
         })
     }
@@ -600,6 +615,23 @@ fn fallback_create(root: &Path) -> Result<PathBuf, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_id_is_the_same_for_one_file_and_differs_between_two() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("dokimasia-id-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let (first, second) = (root.join("first"), root.join("second"));
+        fs::write(&first, "bytes").unwrap();
+        fs::write(&second, "bytes").unwrap();
+        let id = file_id(&first).unwrap();
+        assert_eq!(file_id(&first).unwrap(), id);
+        assert_ne!(file_id(&second).unwrap(), id);
+    }
 
     #[test]
     fn an_interrupted_create_ignores_a_path_it_did_not_finish_printing() {
