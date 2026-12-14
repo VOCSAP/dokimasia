@@ -637,10 +637,7 @@ fn execute(
         harvest(ctx, warnings);
     }
     let (code, logs_only_in_work) = (ran.code, ran.logs_only_in_work);
-    // A step that left the clone leaves nothing safe to run in it.
-    if code != ExitCode::Integrity {
-        attribution::attribute(ctx, manifest, ran, result);
-    }
+    attribution::attribute(ctx, manifest, ran, result);
     Ok((code, logs_only_in_work))
 }
 

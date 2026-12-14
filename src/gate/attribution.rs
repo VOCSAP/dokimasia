@@ -11,6 +11,7 @@ use super::{
     BaselineMode, Context, FailureClass, GateResult, Isolated, Observation, OnBase, Step,
     StepStatus, StepsRun, TestFailure, substitute,
 };
+use crate::contract::ExitCode;
 use crate::lot::{self, LotManifest};
 use crate::replay::{self, Seen, Verdict};
 use crate::runner::{self, Outcome, Output, Spec};
@@ -137,12 +138,15 @@ pub(super) fn attribute(
     result: &mut GateResult,
 ) {
     let StepsRun {
+        code,
         replays,
         mut red_on_lot,
         deadline,
         ..
     } = ran;
-    if result.baseline.mode == BaselineMode::None {
+    // A step that left the clone leaves nothing safe to run in it.
+    let escaped = code == ExitCode::Integrity;
+    if result.baseline.mode == BaselineMode::None || escaped {
         red_on_lot.clear();
     }
     let mut reasons = BTreeSet::new();
@@ -160,6 +164,8 @@ pub(super) fn attribute(
         }
         let blocked = if result.baseline.mode == BaselineMode::None {
             Some("baseline none: no rerun".to_string())
+        } else if escaped {
+            Some("a step cwd left the project: nothing is rerun".to_string())
         } else if !replayed.attributable {
             Some(format!(
                 "step {:?}: red or incomplete beyond its own failures, none is rerun",

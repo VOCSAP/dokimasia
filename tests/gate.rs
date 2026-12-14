@@ -1515,6 +1515,24 @@ fn the_exit_code_and_the_document_decide_the_step() {
 }
 
 #[test]
+fn a_step_that_leaves_the_clone_keeps_the_failures_already_read() {
+    let outside = scratch("escape-target").to_string_lossy().into_owned();
+    let escape = step("escape", &["cwd"]).replace(" }", ", cwd = \"out\" }");
+    let config = replay_config(&[
+        replay_step("1", "doc.json", &[]),
+        step("junction", &["link", "out", &outside]),
+        escape,
+    ]);
+    let doc = document("fail", true, &[(Some(P2), "t")]);
+    let bench = Bench::replay("escape", &config, &doc, &[(P2, "// fail t\n")]);
+    let ran = bench.run(&["gate", "--no-lot"]);
+    assert_eq!(ran.code, 4, "{}", ran.envelope);
+    let not_run = expected("not-run", "not-checked", "unknown");
+    assert_eq!(failure(&ran, 0), not_run, "{}", ran.envelope);
+    assert!(reasons(&ran).contains("left"), "{}", reasons(&ran));
+}
+
+#[test]
 fn a_document_left_in_an_adopted_work_directory_is_never_read() {
     let bench = Bench::replay(
         "stale",
