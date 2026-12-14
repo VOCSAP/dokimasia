@@ -251,6 +251,7 @@ fn json_inside_the_checkout_is_refused_and_never_written() {
 fn assert_link_refused(bench: &Bench, link: &Path, home: &Path, args: &[&str]) {
     let mut all = vec!["--json", link.to_str().unwrap()];
     all.extend(args);
+    let linked = fs::read_link(link).unwrap();
     let before = bench.snapshot();
     let (code, stderr) = bench.run(&bench.repo, home, true, &all);
     assert_eq!(code, 2, "{args:?}: {stderr}");
@@ -259,6 +260,7 @@ fn assert_link_refused(bench: &Bench, link: &Path, home: &Path, args: &[&str]) {
         "{args:?}: {stderr}"
     );
     assert!(!home.exists(), "{args:?}");
+    assert_eq!(fs::read_link(link).unwrap(), linked, "{args:?}");
     assert_eq!(bench.snapshot(), before, "{args:?}");
 }
 
