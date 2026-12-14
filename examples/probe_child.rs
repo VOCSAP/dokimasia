@@ -34,6 +34,110 @@ fn unique(prefix: &str) -> String {
     format!("{prefix}-{}-{nanos:x}", std::process::id())
 }
 
+/// Runs each `then`-separated command of this probe through the runner, and prints what this
+/// process has measured before the first and after the last. `keep <mib> <cpu_ms>` is not
+/// launched: this process commits and burns that much itself.
+fn measure(commands: &[String]) {
+    fn report() {
+        match dokimasia::resources::snapshot() {
+            Ok(cost) => println!(
+                "SNAPSHOT {} {} {}",
+                cost.peak_memory_bytes,
+                cost.cpu_user.as_micros(),
+                cost.cpu_kernel.as_micros()
+            ),
+            Err(reason) => println!("UNMEASURED {reason}"),
+        }
+    }
+    report();
+    let mut kept = Vec::new();
+    for command in commands.split(|arg| arg == "then") {
+        if command[0] == "keep" {
+            kept.push(commit(command[1].parse().expect("MiB")));
+            burn(Duration::from_millis(command[2].parse().expect("CPU ms")));
+            continue;
+        }
+        let mut argv = vec![env::current_exe().expect("exe").into_os_string()];
+        argv.extend(command.iter().map(Into::into));
+        let spec = dokimasia::runner::Spec {
+            argv,
+            cwd: env::current_dir().expect("cwd"),
+            env: dokimasia::runner::EnvPolicy {
+                inherit: true,
+                ..Default::default()
+            },
+            timeout: Some(Duration::from_secs(60)),
+            output: dokimasia::runner::Output::Capture { limit: 4096 },
+        };
+        let run = dokimasia::runner::run(&spec, &dokimasia::runner::Cancel::new());
+        assert_eq!(
+            run.outcome,
+            dokimasia::runner::Outcome::Exited { code: 0 },
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        std::io::stdout().write_all(&run.stdout).expect("stdout");
+    }
+    report();
+}
+
+/// Commits `mib` MiB, burns CPU until this process has used `cpu_ms` of it, then runs
+/// `child` as a probe of its own while still holding the memory.
+fn hold(mib: usize, cpu_ms: u64, child: &[String]) {
+    let held = commit(mib);
+    burn(Duration::from_millis(cpu_ms));
+    if !child.is_empty() {
+        let status = Command::new(env::current_exe().expect("exe"))
+            .args(child)
+            .status()
+            .expect("child");
+        assert!(status.success(), "child {child:?}: {status}");
+    }
+    std::hint::black_box(&held);
+}
+
+/// Left untouched on purpose: committed memory counts whether or not it is resident.
+fn commit(mib: usize) -> Vec<u8> {
+    std::hint::black_box(vec![0u8; mib << 20])
+}
+
+fn burn(cpu: Duration) {
+    #[cfg(windows)]
+    while cpu_time() < cpu {
+        for i in 0..100_000u32 {
+            std::hint::black_box(i);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = cpu;
+}
+
+#[cfg(windows)]
+fn cpu_time() -> Duration {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    // SAFETY: an all-zero FILETIME is a valid value.
+    let mut times: [FILETIME; 4] = unsafe { std::mem::zeroed() };
+    let [created, exited, kernel, user] = &mut times;
+    // SAFETY: the pseudo handle names this process and the four outputs are distinct.
+    let read = unsafe { GetProcessTimes(GetCurrentProcess(), created, exited, kernel, user) };
+    assert_ne!(read, 0, "GetProcessTimes");
+    let ticks =
+        |time: &FILETIME| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
+    Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
+}
+
+/// Raises `mine` and waits for `theirs`, so that two probes are alive at the same time.
+fn meet(mine: &Path, theirs: &Path) {
+    fs::write(mine, "").expect("flag");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !theirs.exists() {
+        assert!(Instant::now() < deadline, "no {}", theirs.display());
+        sleep(Duration::from_millis(10));
+    }
+}
+
 /// Never returns in time: records this process and a child of it, then sleeps.
 fn hang(pidfile: &Path) {
     record(pidfile);
@@ -357,6 +461,13 @@ fn main() {
                 .expect("stdout");
         }
         "exit" => std::process::exit(rest[0].parse().expect("exit code")),
+        "measure" => measure(rest),
+        "hold" => hold(
+            rest[0].parse().expect("MiB"),
+            rest[1].parse().expect("CPU ms"),
+            &rest[2..],
+        ),
+        "meet" => meet(Path::new(&rest[0]), Path::new(&rest[1])),
         "write" => fs::write(&rest[0], &rest[1]).expect("write"),
         // A package install: fills a dependency folder and counts itself in a log.
         "install" => {

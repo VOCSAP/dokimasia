@@ -338,3 +338,128 @@ fn runner_inside_a_job_confines_its_own_tree() {
         assert_eq!(survivors(&pids), Vec::<u32>::new(), "{mode}");
     }
 }
+
+#[cfg(windows)]
+const MIB: u64 = 1 << 20;
+
+/// What the few processes of a tree cost on top of what they commit on purpose.
+#[cfg(windows)]
+const OVERHEAD: u64 = 64 * MIB;
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct Measured {
+    peak: u64,
+    cpu: Duration,
+}
+
+/// Runs `probe_child measure <args>` as a process of its own, since the harness also runs the
+/// commands of other tests. Returns its snapshots and those of the measuring probes below it,
+/// innermost first.
+#[cfg(windows)]
+fn measured(dir: &Path, args: &[&str]) -> Vec<Measured> {
+    let mut spec = probe_spec(&[&["measure"], args].concat(), dir, None);
+    spec.output = Output::Capture { limit: 4096 };
+    spec.timeout = Some(Duration::from_secs(60));
+    let result = run(&spec, &Cancel::new());
+    let out = String::from_utf8_lossy(&result.stdout);
+    assert_eq!(
+        result.outcome,
+        Outcome::Exited { code: 0 },
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(out.starts_with("UNMEASURED "), "before any command: {out}");
+    out.lines()
+        .filter_map(|line| line.strip_prefix("SNAPSHOT "))
+        .map(|line| {
+            let mut fields = line.split(' ').map(|field| field.parse::<u64>().unwrap());
+            let peak = fields.next().unwrap();
+            let cpu = Duration::from_micros(fields.sum());
+            println!("{args:?}: peak {peak} B ({} MiB), cpu {cpu:?}", peak / MIB);
+            Measured { peak, cpu }
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn assert_peak(cost: &Measured, committed: u64) {
+    assert!(
+        (committed..committed + OVERHEAD).contains(&cost.peak),
+        "peak {} for {committed} bytes committed",
+        cost.peak
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_child_and_a_grandchild_are_counted_together_and_once() {
+    let dir = scratch("measure-tree");
+    let cost = measured(&dir, &["hold", "128", "1000", "hold", "128", "1000"]);
+    assert_eq!(cost.len(), 1);
+    assert_peak(&cost[0], 256 * MIB);
+    assert!(
+        (Duration::from_secs(2)..Duration::from_secs(3)).contains(&cost[0].cpu),
+        "{:?}",
+        cost[0].cpu
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn exited_commands_stay_counted_and_their_peaks_are_not_summed() {
+    let dir = scratch("measure-exited");
+    let cost = measured(&dir, &["hold", "192", "500", "then", "hold", "128", "500"]);
+    assert_eq!(cost.len(), 1);
+    assert_peak(&cost[0], 192 * MIB);
+    assert!(cost[0].cpu >= Duration::from_secs(1), "{:?}", cost[0].cpu);
+}
+
+#[cfg(windows)]
+#[test]
+fn an_outer_job_counts_an_inner_launcher_which_counts_only_its_own_tree() {
+    let dir = scratch("measure-nested");
+    let cost = measured(&dir, &["hold", "256", "0", "measure", "hold", "64", "0"]);
+    let [inner, outer] = &cost[..] else {
+        panic!("two snapshots expected: {cost:?}");
+    };
+    assert_peak(inner, 64 * MIB);
+    assert_peak(outer, 320 * MIB);
+}
+
+#[cfg(windows)]
+#[test]
+fn two_processes_alive_together_do_not_count_each_other() {
+    let dir = scratch("measure-independent");
+    let (big, small) = std::thread::scope(|scope| {
+        let big = scope.spawn(|| measured(&dir, &["hold", "192", "1000", "meet", "big", "small"]));
+        let small = measured(&dir, &["hold", "64", "0", "meet", "small", "big"]);
+        (big.join().unwrap(), small)
+    });
+    assert_peak(&big[0], 192 * MIB);
+    assert!(big[0].cpu >= Duration::from_secs(1), "{:?}", big[0].cpu);
+    assert_peak(&small[0], 64 * MIB);
+    assert!(
+        small[0].cpu < Duration::from_millis(500),
+        "{:?}",
+        small[0].cpu
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn the_measuring_process_counts_itself_from_before_its_first_command() {
+    let dir = scratch("measure-self");
+    let before = measured(&dir, &["keep", "96", "1000", "then", "hold", "64", "0"]);
+    assert_peak(&before[0], 160 * MIB);
+    let after = measured(
+        &dir,
+        &[
+            "hold", "0", "0", "then", "keep", "96", "1000", "then", "hold", "64", "0",
+        ],
+    );
+    assert_peak(&after[0], 160 * MIB);
+    for cost in [&before[0], &after[0]] {
+        assert!(cost.cpu >= Duration::from_secs(1), "{:?}", cost.cpu);
+    }
+}

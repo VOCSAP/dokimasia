@@ -19,6 +19,7 @@ pub mod lot;
 pub mod mirror;
 pub mod mutate;
 pub mod replay;
+pub mod resources;
 pub mod runner;
 pub mod schema;
 pub mod select;

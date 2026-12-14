@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::contract::ExitCode;
+use crate::resources::ResourceSnapshot;
 
 /// Bytes of combined stdout and stderr kept in a step log; the rest is drained and dropped.
 pub const LOG_LIMIT: u64 = 2 * 1024 * 1024;
@@ -481,13 +482,18 @@ pub fn run(spec: &Spec, cancel: &Cancel) -> Run {
     }
 }
 
+pub(crate) fn own_usage() -> Result<ResourceSnapshot, String> {
+    confine::own_usage()
+}
+
 #[cfg(windows)]
 mod confine {
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
     use std::process::{Child, Command};
-    use std::ptr::null;
+    use std::ptr::{null, null_mut};
     use std::sync::OnceLock;
+    use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -495,15 +501,23 @@ mod confine {
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOBOBJECTINFOCLASS, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::{
         CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess, OpenThread, ResumeThread,
         THREAD_SUSPEND_RESUME,
     };
 
+    use crate::resources::ResourceSnapshot;
+
     struct OwnedHandle(HANDLE);
+
+    // SAFETY: a kernel handle belongs to the process, not to the thread that opened it.
+    unsafe impl Send for OwnedHandle {}
+    // SAFETY: the calls made through a shared handle are thread safe.
+    unsafe impl Sync for OwnedHandle {}
 
     impl Drop for OwnedHandle {
         fn drop(&mut self) {
@@ -596,22 +610,73 @@ mod confine {
         Ok(())
     }
 
+    /// The job this process is in. A static is never dropped: the handle stays open, since
+    /// closing it ends this process.
+    static OWN_JOB: OnceLock<Result<OwnedHandle, String>> = OnceLock::new();
+
     /// Puts this process in a kill-on-close job, once: a child is then born in a job that ends
-    /// with its parent, even before it joins its own. The handle is never closed, since closing
-    /// it ends this process.
+    /// with its parent, even before it joins its own.
     fn confine_own_process() -> Result<(), String> {
-        static CONFINED: OnceLock<Result<(), String>> = OnceLock::new();
-        CONFINED
+        OWN_JOB
             .get_or_init(|| {
                 let job = create_job()?;
                 // SAFETY: the job handle is valid and the pseudo handle names this process.
                 if unsafe { AssignProcessToJobObject(job.0, GetCurrentProcess()) } == 0 {
                     return Err(os_error("AssignProcessToJobObject on this process"));
                 }
-                std::mem::forget(job);
-                Ok(())
+                Ok(job)
             })
-            .clone()
+            .as_ref()
+            .map(|_| ())
+            .map_err(Clone::clone)
+    }
+
+    /// `T` must be the plain-data structure that `class` names.
+    unsafe fn query<T>(job: &OwnedHandle, class: JOBOBJECTINFOCLASS) -> Result<T, String> {
+        // SAFETY: the caller names a structure for which all zeros is a valid value.
+        let mut info: T = unsafe { std::mem::zeroed() };
+        // SAFETY: the handle is open and `info` is writable for exactly the size given.
+        let read = unsafe {
+            QueryInformationJobObject(
+                job.0,
+                class,
+                (&mut info as *mut T).cast(),
+                size_of::<T>() as u32,
+                null_mut(),
+            )
+        };
+        if read == 0 {
+            return Err(os_error("QueryInformationJobObject"));
+        }
+        Ok(info)
+    }
+
+    /// The job of this process also accounts for the jobs nested in it, one per command.
+    pub fn own_usage() -> Result<ResourceSnapshot, String> {
+        let job = match OWN_JOB.get() {
+            Some(Ok(job)) => job,
+            Some(Err(reason)) => return Err(reason.clone()),
+            None => return Err("no command has been run yet".to_string()),
+        };
+        // SAFETY: each structure is the one its information class names.
+        let (limits, accounting) = unsafe {
+            (
+                query::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                )?,
+                query::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>(
+                    job,
+                    JobObjectBasicAccountingInformation,
+                )?,
+            )
+        };
+        let ticks = |count: i64| Duration::from_nanos(count as u64 * 100);
+        Ok(ResourceSnapshot {
+            peak_memory_bytes: limits.PeakJobMemoryUsed as u64,
+            cpu_user: ticks(accounting.TotalUserTime),
+            cpu_kernel: ticks(accounting.TotalKernelTime),
+        })
     }
 
     /// Test injection point, between the spawn of a child and its job assignment.
@@ -654,9 +719,15 @@ mod confine {
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command};
 
+    use crate::resources::ResourceSnapshot;
+
     pub struct Confined {
         pub child: Child,
         group_open: bool,
+    }
+
+    pub fn own_usage() -> Result<ResourceSnapshot, String> {
+        Err("resources are not measured on this platform".to_string())
     }
 
     impl Confined {
