@@ -248,6 +248,10 @@ pub(super) fn attribute(
         reasons.extend(blocked);
     }
 
+    if !alone.is_empty() || !red_on_lot.is_empty() {
+        ctx.record_progress(&result.steps, Some("reruns"));
+    }
+
     let mut reproduced: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (file, failures) in alone {
         let reporter = match rerun(ctx, rerun_argv, &file, deadline) {
@@ -608,6 +612,7 @@ mod tests {
             cancel: &cancel,
             carry: &[],
             budget: None,
+            deadline_unix_s: Cell::new(None),
             log_room: Cell::new(LOG_TOTAL_LIMIT),
         });
     }

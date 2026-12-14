@@ -13,6 +13,7 @@ use crate::contract::{
     Cleanup, CleanupStatus, Envelope, ExitCode, Failure, Project, TOOL_VERSION, Verdict, schema_id,
     write_atomic, write_json_atomic,
 };
+use crate::gate::Progress;
 use crate::temp;
 
 pub const HOME_ENV: &str = "DOKIMASIA_HOME";
@@ -243,7 +244,7 @@ pub fn file_id(kind: LogKind, name: &str) -> String {
 }
 
 /// Durable record of a running instance; `process_created` pins the PID against reuse.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunState {
     pub run_id: String,
     pub kind: String,
@@ -257,6 +258,9 @@ pub struct RunState {
     /// How the work directory was finalized, recorded even when the run ends without a verdict.
     #[serde(default)]
     pub cleanup: Option<Cleanup>,
+    /// Kept by a gate only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Progress>,
 }
 
 impl RunState {
@@ -280,6 +284,7 @@ impl RunState {
             project,
             work_dir: None,
             cleanup: None,
+            progress: None,
         }
     }
 }

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::clone::{self, git_path, plain_relative};
 use crate::config::{self, Config, Report, md5_hex};
@@ -58,7 +58,7 @@ pub struct LotInfo {
     pub removed: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum StepKind {
     Prepare,
@@ -66,7 +66,7 @@ pub enum StepKind {
     Gate,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum StepStatus {
     Pass,
@@ -75,7 +75,7 @@ pub enum StepStatus {
     Skipped,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Step {
     pub name: String,
     pub kind: StepKind,
@@ -163,6 +163,68 @@ pub struct GateResult {
     pub isolation: Isolation,
     /// Flat files kept under `runs/` for the steps that did not pass.
     pub logs: Vec<String>,
+}
+
+/// What a running gate keeps in its state file, rewritten at each change of step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Progress {
+    pub steps: Vec<Step>,
+    pub current: Option<Started>,
+    /// `timeout_min`, in seconds.
+    pub timeout_s: Option<u64>,
+    /// Unix second at which it runs out; unset until the installs and steps start.
+    pub deadline_unix_s: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Started {
+    pub name: String,
+    pub unix_s: u64,
+}
+
+/// The `result` of a `gate status` envelope while the run is alive.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct GateRunning {
+    pub steps: Vec<Step>,
+    pub current: Option<CurrentStep>,
+    /// Seconds left of `timeout_min`, which the installs, steps and reruns share.
+    pub budget_left_s: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct CurrentStep {
+    pub name: String,
+    pub elapsed_s: u64,
+}
+
+/// What `result` holds in a `gate` envelope, for its schema.
+#[derive(JsonSchema)]
+#[schemars(untagged)]
+pub enum GateDocument {
+    Finished(Box<GateResult>),
+    Running(GateRunning),
+}
+
+impl Progress {
+    fn at(&self, now_unix_s: u64) -> GateRunning {
+        GateRunning {
+            steps: self.steps.clone(),
+            current: self.current.as_ref().map(|c| CurrentStep {
+                name: c.name.clone(),
+                elapsed_s: now_unix_s.saturating_sub(c.unix_s),
+            }),
+            budget_left_s: self
+                .deadline_unix_s
+                .map(|d| d.saturating_sub(now_unix_s))
+                .or(self.timeout_s),
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 pub struct Gated<'a> {
@@ -487,6 +549,7 @@ pub fn run(
                     .as_ref()
                     .and_then(|g| g.timeout_min)
                     .map(|m| Duration::from_secs(u64::from(m) * 60)),
+                deadline_unix_s: Cell::new(None),
                 log_room: Cell::new(attribution::LOG_TOTAL_LIMIT),
             };
             let outcome = refuse_metacharacters(work.path()).and_then(|()| {
@@ -564,6 +627,8 @@ struct Context<'a> {
     carry: &'a [String],
     /// Time left to the installs and steps together, from `gate.timeout_min`.
     budget: Option<Duration>,
+    /// End of that budget, once the installs and steps have started.
+    deadline_unix_s: Cell<Option<u64>>,
     /// Bytes of red leaf logs that may still be copied under `runs/`.
     log_room: Cell<u64>,
 }
@@ -609,6 +674,23 @@ impl Context<'_> {
         argv.extend(paths.iter().map(OsString::from));
         self.git(&argv)
     }
+
+    /// Best effort: a progress that cannot be written changes neither the run nor its verdict.
+    fn record_progress(&self, steps: &[Step], current: Option<&str>) {
+        let Ok(mut recorded) = state::read_state(self.files) else {
+            return;
+        };
+        recorded.progress = Some(Progress {
+            steps: steps.to_vec(),
+            current: current.map(|name| Started {
+                name: name.to_string(),
+                unix_s: unix_now(),
+            }),
+            timeout_s: self.budget.map(|b| b.as_secs()),
+            deadline_unix_s: self.deadline_unix_s.get(),
+        });
+        let _ = state::write_state(self.files, &recorded);
+    }
 }
 
 /// Everything between the work directory and the verdict. `Ok` is a run that reached its
@@ -622,6 +704,7 @@ fn execute(
     warnings: &mut Vec<String>,
 ) -> Result<(ExitCode, bool), Failure> {
     let started = Instant::now();
+    ctx.record_progress(&result.steps, Some("clone+overlay"));
     let prepared = prepare(ctx, manifest, result);
     result.steps.push(Step {
         name: "clone+overlay".to_string(),
@@ -638,6 +721,7 @@ fn execute(
         note: prepared.as_ref().err().map(|f| f.reason.clone()),
     });
     prepared?;
+    ctx.record_progress(&result.steps, Some("toolchain"));
     check_toolchain(ctx, result)?;
     let ran = run_steps(ctx, planned, result, warnings);
     if ran.complete {
@@ -838,6 +922,8 @@ fn run_steps(
 ) -> StepsRun {
     let work = ctx.work.to_string_lossy().into_owned();
     let deadline = ctx.budget.map(|budget| Instant::now() + budget);
+    ctx.deadline_unix_s
+        .set(ctx.budget.map(|budget| unix_now() + budget.as_secs()));
     let mut stopped: Option<&'static str> = None;
     let (mut interrupted, mut spawn_failed, mut escaped) = (false, false, false);
     let mut logs_only_in_work = false;
@@ -903,6 +989,7 @@ fn run_steps(
         let existed = document
             .as_ref()
             .is_some_and(|d| fs::symlink_metadata(d).is_ok());
+        ctx.record_progress(&result.steps, Some(&p.name));
         let run = runner::run(&spec, ctx.cancel);
         step.duration_s = run.duration.as_secs_f64();
         match run.outcome {
@@ -972,6 +1059,7 @@ fn run_steps(
         }
         result.steps.push(step);
     }
+    ctx.record_progress(&result.steps, None);
     let failed = result
         .steps
         .iter()
@@ -1177,6 +1265,26 @@ fn exit_code(code: u64) -> ExitCode {
     }
 }
 
+/// A truncation hides finished steps only.
+fn running_lines(head: String, running: Option<&GateRunning>, verdict: String) -> Vec<String> {
+    let mut lines = vec![head];
+    let mut tail = Vec::new();
+    if let Some(running) = running {
+        lines.extend(running.steps.iter().map(step_text));
+        if let Some(current) = &running.current {
+            let elapsed = human(current.elapsed_s as f64);
+            tail.push(format!("RUN {} {elapsed}", current.name));
+        }
+        if let Some(left) = running.budget_left_s {
+            tail.push(format!("budget {} left of timeout_min", human(left as f64)));
+        }
+    }
+    tail.push(verdict);
+    let kept = tail.len();
+    lines.extend(tail);
+    contract::cap_keeping_tail(contract::single_lines(lines), kept)
+}
+
 /// Current state or final summary of a run, read back from `runs/`; a run whose process
 /// is gone without `.done` is reconciled to `error` / `process-disappeared`.
 pub fn status(run_id: &str, json: Option<&Path>) -> Result<ExitCode, Failure> {
@@ -1195,11 +1303,15 @@ pub fn status(run_id: &str, json: Option<&Path>) -> Result<ExitCode, Failure> {
     if reconciled == state::Reconciled::Running {
         let st = state::read_state(&files)
             .map_err(|e| environment(format!("{}: {e}", files.state().display())))?;
-        println!(
+        let running = st.progress.as_ref().map(|p| p.at(unix_now()));
+        let head = format!(
             "dokimasia gate {run_id}  RUNNING  pid {} since {}",
             st.pid, st.started_at
         );
-        println!("verdict  {}", files.verdict().display());
+        let verdict = format!("verdict  {}", files.verdict().display());
+        for line in running_lines(head, running.as_ref(), verdict) {
+            println!("{line}");
+        }
         if let Some(path) = json {
             let now = SystemTime::now();
             let pending = Envelope {
@@ -1216,7 +1328,7 @@ pub fn status(run_id: &str, json: Option<&Path>) -> Result<ExitCode, Failure> {
                 exit_code: ExitCode::Busy,
                 verdict: cli::verdict(ExitCode::Busy),
                 reason: Some(format!("running (pid {})", st.pid)),
-                result: serde_json::Value::Null,
+                result: running,
                 cleanup: st.cleanup.clone().unwrap_or(Cleanup {
                     work_dir: st.work_dir.clone(),
                     status: CleanupStatus::None,
@@ -1379,6 +1491,7 @@ mod tests {
             cancel: &cancel,
             carry: &[],
             budget: Some(Duration::from_secs(1)),
+            deadline_unix_s: Cell::new(None),
             log_room: Cell::new(0),
         };
         let probe = probe_exe().to_string_lossy().into_owned();
@@ -1520,6 +1633,7 @@ mod tests {
             cancel: &cancel,
             carry: &[],
             budget: Some(Duration::from_secs(5)),
+            deadline_unix_s: Cell::new(None),
             log_room: Cell::new(0),
         };
         let argv = [&probe, "replay", "1", "doc.json", "--json", "{work}/r.json"];

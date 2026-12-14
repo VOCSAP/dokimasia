@@ -412,11 +412,16 @@ impl Holder {
             "[gate]\nsteps = [{}]\n",
             step("hold", &["wait-file", release.to_str().unwrap(), "60"])
         ));
+        Holder::over(bench, &["gate", "--no-lot"], release)
+    }
+
+    /// Starts the gate the source config describes, which holds until `release` exists.
+    fn over(bench: &Bench, args: &[&str], release: PathBuf) -> Holder {
         #[allow(
             clippy::zombie_processes,
             reason = "Holder waits for it on release and on drop"
         )]
-        let mut child = bench.spawn(&["gate", "--no-lot"]);
+        let mut child = bench.spawn(args);
         let sidecar = bench.home.join("gate.lock.json");
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
@@ -520,6 +525,182 @@ fn status_of_a_live_run_is_pending_under_its_own_run_id() {
     assert_eq!(status.envelope["run_id"], holder.run_id.as_str());
     assert_eq!(status.envelope["verdict"], "pending");
     assert_eq!(holder.release(), 0);
+}
+
+/// `gate status` of a live run, polled until its running step is `name`.
+fn status_while(bench: &Bench, run_id: &str, name: &str) -> Ran {
+    let wanted = format!("RUN {name} ");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let status = bench.run(&["gate", "status", run_id]);
+        assert_eq!(status.code, 5, "{}", status.envelope);
+        assert!(status.stdout.len() <= 20, "{:?}", status.stdout);
+        if status.stdout.iter().any(|line| line.starts_with(&wanted)) {
+            return status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{name:?} never shown as running: {:?}",
+            status.stdout
+        );
+        sleep(Duration::from_millis(50));
+    }
+}
+
+fn has_line(ran: &Ran, start: &str) -> bool {
+    ran.stdout.iter().any(|line| line.starts_with(start))
+}
+
+#[test]
+fn status_of_a_live_run_shows_finished_steps_the_running_one_and_the_budget() {
+    let bench = Bench::new("status-progress", "");
+    let probed = bench.home.join("probed");
+    let release = bench.home.join("release");
+    bench.configure(&format!(
+        "toolchain = [{{ name = \"tool\", probe = [{}, 'wait-file', '{}', '60'], matches = '^$' }}]\n\
+         [gate]\ntimeout_min = 10\nsteps = [{}, {}, {}]\n",
+        probe(),
+        probed.display(),
+        step("quick", &["exit", "0"]),
+        step("slow", &["wait-file", release.to_str().unwrap(), "60"]),
+        step("after", &["exit", "0"]),
+    ));
+    let holder = Holder::over(&bench, &["gate", "--no-lot"], release);
+
+    let probing = status_while(&bench, &holder.run_id, "toolchain");
+    assert_eq!(probing.envelope["result"]["budget_left_s"], 600);
+    assert!(
+        has_line(&probing, "PASS clone+overlay "),
+        "{:?}",
+        probing.stdout
+    );
+
+    // A reader holding the state open, as `gate status` does, must not stop the next write.
+    let reader = fs::File::open(bench.runs(&holder.run_id, "state.json")).unwrap();
+    fs::write(&probed, "").unwrap();
+    status_while(&bench, &holder.run_id, "slow");
+    drop(reader);
+    sleep(Duration::from_millis(2100));
+    let status = status_while(&bench, &holder.run_id, "slow");
+
+    assert!(has_line(&status, "PASS quick "), "{:?}", status.stdout);
+    assert!(has_line(&status, "budget 9m"), "{:?}", status.stdout);
+    assert!(
+        !status.stdout.iter().any(|line| line.contains("after")),
+        "{:?}",
+        status.stdout
+    );
+    assert_eq!(
+        statuses(&status),
+        [
+            ("clone+overlay".to_string(), "pass".to_string()),
+            ("quick".to_string(), "pass".to_string())
+        ]
+    );
+    let result = &status.envelope["result"];
+    assert!(result["steps"][1]["duration_s"].is_f64(), "{result}");
+    assert_eq!(result["current"]["name"], "slow");
+    let elapsed = result["current"]["elapsed_s"].as_u64().unwrap();
+    assert!((2..60).contains(&elapsed), "{result}");
+    let left = result["budget_left_s"].as_u64().unwrap();
+    assert!((500..600).contains(&left), "{result}");
+    assert_eq!(holder.release(), 0);
+}
+
+#[test]
+fn a_long_status_keeps_the_running_step_and_the_verdict_path() {
+    let bench = Bench::new("status-long", "");
+    let release = bench.home.join("release");
+    let mut steps: Vec<String> = (0..24)
+        .map(|n| step(&format!("s{n}"), &["exit", "0"]))
+        .collect();
+    steps.push(step(
+        "slow",
+        &["wait-file", release.to_str().unwrap(), "60"],
+    ));
+    bench.configure(&format!("[gate]\nsteps = [{}]\n", steps.join(", ")));
+    let holder = Holder::over(&bench, &["gate", "--no-lot"], release);
+
+    let status = status_while(&bench, &holder.run_id, "slow");
+
+    assert_eq!(status.stdout.len(), 20, "{:?}", status.stdout);
+    assert!(
+        status.stdout[19].starts_with("verdict  "),
+        "{:?}",
+        status.stdout
+    );
+    assert!(
+        status.stdout[18].starts_with("RUN slow "),
+        "{:?}",
+        status.stdout
+    );
+    assert!(has_line(&status, "... "), "{:?}", status.stdout);
+    assert!(!has_line(&status, "budget "), "{:?}", status.stdout);
+    let result = &status.envelope["result"];
+    assert_eq!(result["budget_left_s"], Value::Null);
+    assert_eq!(result["steps"].as_array().unwrap().len(), 25);
+    assert_eq!(holder.release(), 0);
+}
+
+#[test]
+fn status_names_the_reruns_on_the_base_as_the_running_step() {
+    let bench = Bench::new("status-reruns", "");
+    let flag = bench.home.join("hanging");
+    bench.write(
+        "t.txt",
+        &format!(
+            "contains a.txt omega\nwhen a.txt alpha hang {}\n",
+            flag.display()
+        ),
+    );
+    bench.commit();
+    bench.write("a.txt", "gamma\n");
+    let red = step("red", &["fake-test", "t.txt"]).replace(" }", ", rerun_on_base = true }");
+    bench.configure(&format!(
+        "[mirror]\nstamp_files = ['.tool-version']\n[gate]\nsteps = [{red}]\n"
+    ));
+    let mut holder = Holder::over(&bench, &["gate", "--files", "a.txt"], flag.clone());
+
+    let status = status_while(&bench, &holder.run_id, "reruns");
+
+    assert!(has_line(&status, "FAIL red "), "{:?}", status.stdout);
+    holder.child.kill().unwrap();
+}
+
+#[test]
+fn status_of_a_live_run_without_recorded_progress_keeps_the_short_form() {
+    let bench = Bench::new("status-old-state", "");
+    let run_id = "20300101T000000-gate-abcd";
+    fs::create_dir_all(bench.home.join("runs")).unwrap();
+    let state = json!({
+        "run_id": run_id,
+        "kind": "gate",
+        "pid": std::process::id(),
+        "process_created": null,
+        "started_at": "2030-01-01T00:00:00Z",
+        "started_unix_s": 1_893_456_000u64,
+        "project": { "root": "r", "id": "i", "config_md5": "m" },
+        "work_dir": null,
+    });
+    fs::write(
+        bench.runs(run_id, "state.json"),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+
+    let status = bench.run(&["gate", "status", run_id]);
+
+    assert_eq!(status.code, 5, "{}", status.envelope);
+    assert_eq!(status.stdout.len(), 2, "{:?}", status.stdout);
+    assert_eq!(
+        status.stdout[0],
+        format!(
+            "dokimasia gate {run_id}  RUNNING  pid {} since 2030-01-01T00:00:00Z",
+            std::process::id()
+        )
+    );
+    assert!(status.stdout[1].starts_with("verdict  "));
+    assert_eq!(status.envelope["result"], Value::Null);
 }
 
 #[cfg(windows)]

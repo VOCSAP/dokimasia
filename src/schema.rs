@@ -6,7 +6,7 @@ use crate::ci::CiResult;
 use crate::config::Config;
 use crate::contract::{Envelope, ExitCode, Failure, schema_id};
 use crate::doctor::Report;
-use crate::gate::GateResult;
+use crate::gate::GateDocument;
 use crate::lot::{LotCheckResult, LotManifest};
 use crate::mirror::DropResult;
 use crate::mutate::MutateResult;
@@ -37,7 +37,7 @@ pub fn schema_for(target: &str) -> Result<Value, Failure> {
         "lot-freeze" => envelope::<LotManifest>(target),
         "lot-check" => envelope::<LotCheckResult>(target),
         "doctor" => envelope::<Report>(target),
-        "gate" => envelope::<GateResult>(target),
+        "gate" => envelope::<GateDocument>(target),
         "ci" => envelope::<CiResult>(target),
         "mutate" => envelope::<MutateResult>(target),
         "mirror-drop" => envelope::<DropResult>(target),
@@ -103,6 +103,16 @@ mod tests {
             "cleanup",
         ] {
             assert!(required.contains(&field), "{field}");
+        }
+    }
+
+    #[test]
+    fn gate_result_is_a_finished_run_or_the_progress_of_a_live_one() {
+        let s = schema_for("gate").unwrap();
+        assert!(s["$defs"]["GateResult"]["properties"]["base"].is_object());
+        let running = &s["$defs"]["GateRunning"]["properties"];
+        for field in ["steps", "current", "budget_left_s"] {
+            assert!(running[field].is_object(), "{field}");
         }
     }
 
