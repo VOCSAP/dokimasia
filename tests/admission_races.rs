@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use common::{probe_exe, scratch};
 use dokimasia::admission::{self, Admission, Claims, Publisher};
 use dokimasia::runner::Cancel;
+use dokimasia::temp::WorkDir;
 use serde_json::Value;
 
 fn git(repo: &Path, args: &[&str]) {
@@ -287,27 +288,6 @@ fn a_gate_handed_a_folder_another_gate_works_in_leaves_what_that_gate_wrote() {
     );
 }
 
-/// Several places are said to be experimental when a gate is admitted, one place says nothing.
-#[test]
-fn a_gate_admitted_among_several_places_says_they_are_experimental() {
-    let bench = Bench::new("experimental");
-    let stderr_of = |bench: &Bench| {
-        let output = bench
-            .spawn(&["gate", "--no-lot"])
-            .wait_with_output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(0));
-        String::from_utf8_lossy(&output.stderr).into_owned()
-    };
-    assert!(!stderr_of(&bench).contains("experimental"));
-
-    fs::write(bench.home.join("config.toml"), "[gate]\nmax_parallel = 2\n").unwrap();
-    let said = stderr_of(&bench);
-    assert_eq!(said.matches("experimental").count(), 1, "{said}");
-    assert_eq!(said.lines().count(), 1, "{said}");
-    assert!(said.trim_end().ends_with("run dokimasia doctor"), "{said}");
-}
-
 #[derive(Clone, Copy)]
 enum Hold {
     Gate,
@@ -462,6 +442,255 @@ fn reserve(
     )
 }
 
+/// A gate of `bench` admitted and announced for the work folder `work`, or for one it will
+/// make under `work_root`; `id` is its run id.
+fn admit_work(
+    home: &Path,
+    bench: &Bench,
+    id: &str,
+    work: Option<&Path>,
+    work_root: Option<&Path>,
+) -> Result<Box<Admission>, dokimasia::contract::Failure> {
+    let claims = Claims {
+        work,
+        work_root,
+        output: None,
+    };
+    let mut admitted = admission::admit(
+        home,
+        &common_dir(bench),
+        &claims,
+        NonZeroU32::new(4).unwrap(),
+        None,
+        &Cancel::new(),
+        &mut || id.to_string(),
+    )?;
+    admitted.announce()?;
+    Ok(admitted)
+}
+
+fn assert_work_busy(refused: Result<Box<Admission>, dokimasia::contract::Failure>, what: &str) {
+    let refused = refused.err().unwrap_or_else(|| panic!("{what}: admitted"));
+    assert!(
+        refused.reason.contains("gate busy [work]"),
+        "{what}: {}",
+        refused.reason
+    );
+}
+
+/// A gate that will make its work folder under a root, and has not made it yet, already holds
+/// it: another gate cannot adopt the root or that folder in the meantime, and two gates under
+/// one root do not meet.
+#[test]
+fn a_gate_holds_the_work_folder_it_has_not_made_yet() {
+    let home = scratch("unmade-home");
+    let root = scratch("unmade-root");
+    let benches: Vec<Bench> = ["unmade-a", "unmade-b", "unmade-c"]
+        .into_iter()
+        .map(Bench::new)
+        .collect();
+    let _first = admit_work(&home, &benches[0], "first", None, Some(&root)).unwrap();
+
+    for (what, adopted) in [
+        ("the root", root.clone()),
+        ("the folder the gate will make", root.join("work-first")),
+    ] {
+        assert_work_busy(
+            admit_work(&home, &benches[1], "adopter", Some(&adopted), None),
+            what,
+        );
+    }
+    let _sibling = admit_work(
+        &home,
+        &benches[1],
+        "sibling",
+        Some(&root.join("work-other")),
+        None,
+    )
+    .unwrap();
+    let _second = admit_work(&home, &benches[2], "second", None, Some(&root)).unwrap();
+    assert!(entries(&root).is_empty());
+}
+
+/// The same pair of gates, the adoption first: the root is the other gate's, nothing is made
+/// under it.
+#[test]
+fn a_folder_adopted_first_keeps_another_gate_from_making_its_work_folder_under_it() {
+    let home = scratch("adopted-first-home");
+    let root = scratch("adopted-first-root");
+    let (adopter, maker) = (Bench::new("adopted-first-a"), Bench::new("adopted-first-b"));
+    let _adopted = admit_work(&home, &adopter, "adopter", Some(&root), None).unwrap();
+
+    assert_work_busy(
+        admit_work(&home, &maker, "maker", None, Some(&root)),
+        "a root inside an adopted folder",
+    );
+    assert!(entries(&root).is_empty());
+}
+
+/// The path a provider handed out names another folder by the time the gate claims it: the
+/// claim is refused, the folder at the path is left as it is, and no other gate is kept out.
+#[test]
+fn a_folder_replaced_before_it_is_claimed_is_not_claimed() {
+    let home = scratch("replaced-home");
+    let root = scratch("replaced-root");
+    let (bench, other) = (Bench::new("replaced"), Bench::new("replaced-other"));
+    let mut gate = admit_work(&home, &bench, "gate", None, None).unwrap();
+    let found = WorkDir::obtain_reserved(&root, "handed", None).unwrap();
+    let handed = found.path().to_path_buf();
+    fs::rename(&handed, root.join("moved")).unwrap();
+    fs::create_dir(&handed).unwrap();
+    fs::write(handed.join("sentinel"), "another gate's").unwrap();
+
+    let refused = gate.claim_work(&found, &Cancel::new()).unwrap_err();
+
+    assert!(
+        refused.reason.contains("gate busy [work]"),
+        "{}",
+        refused.reason
+    );
+    assert_eq!(entries(&handed), ["sentinel"]);
+    assert_eq!(
+        fs::read_to_string(handed.join("sentinel")).unwrap(),
+        "another gate's"
+    );
+    admit_work(&home, &other, "other", Some(&handed), None).unwrap();
+}
+
+/// A claim whose entry cannot be rewritten leaves the gate holding what it held before.
+#[test]
+fn a_claim_that_cannot_be_written_holds_nothing() {
+    let home = scratch("unwritten-home");
+    let root = scratch("unwritten-root");
+    let (bench, other) = (Bench::new("unwritten"), Bench::new("unwritten-other"));
+    let mut gate = admit_work(&home, &bench, "gate", None, None).unwrap();
+    let entry = home.join("admission").join("gates").join("gate.json");
+    let mut readonly = fs::metadata(&entry).unwrap().permissions();
+    readonly.set_readonly(true);
+    fs::set_permissions(&entry, readonly).unwrap();
+    let found = WorkDir::obtain_reserved(&root, "handed", None).unwrap();
+
+    assert!(gate.claim_work(&found, &Cancel::new()).is_err());
+
+    admit_work(&home, &other, "other", Some(found.path()), None).unwrap();
+}
+
+/// A candidate that meets an admission in progress gets no place and no run id from it, and
+/// finds both once the admission is given up.
+#[test]
+fn a_candidate_meeting_an_admission_in_progress_gets_neither_its_id_nor_a_place() {
+    let home = scratch("in-progress-home");
+    let (first, second) = (Bench::new("in-progress-a"), Bench::new("in-progress-b"));
+    let admit = |bench: &Bench| {
+        admission::admit(
+            &home,
+            &common_dir(bench),
+            &Claims::default(),
+            NonZeroU32::new(1).unwrap(),
+            None,
+            &Cancel::new(),
+            &mut || "same".to_string(),
+        )
+    };
+    let in_progress = admit(&first).unwrap();
+
+    let refused = admit(&second).err().expect("admitted during an admission");
+    assert!(
+        refused.reason.contains("gate busy [admission]"),
+        "{}",
+        refused.reason
+    );
+
+    drop(in_progress);
+    assert_eq!(admit(&second).unwrap().run_id(), "same");
+}
+
+/// A gate is removing its folder through the provider, which has not answered yet: another
+/// gate handed the same folder is refused and removes nothing, and the first removes it once.
+#[test]
+fn a_folder_being_removed_is_not_claimed_by_another_gate() {
+    let bench = Bench::new("closing");
+    let flags = scratch("closing-flags");
+    let given = flags.join("given");
+    let (created, create_release, arrived, release, removed) = (
+        flags.join("created"),
+        flags.join("create-release"),
+        flags.join("arrived"),
+        flags.join("release"),
+        flags.join("removed.log"),
+    );
+    let text = |path: &Path| path.to_str().unwrap().to_string();
+    fs::write(&create_release, "").unwrap();
+    bench.provide(
+        &[
+            "scratch-create-held",
+            &text(&given),
+            &text(&created),
+            &text(&create_release),
+        ],
+        &[
+            "scratch-remove-held",
+            &text(&arrived),
+            &text(&release),
+            &text(&removed),
+        ],
+    );
+    let other = Bench {
+        repo: Bench::new("closing-other").repo,
+        home: bench.home.clone(),
+    };
+
+    let mut first = bench.spawn(&["gate", "--no-lot"]);
+    announced(&mut first);
+    wait_for(&arrived);
+    let second = other
+        .spawn(&["gate", "--no-lot"])
+        .wait_with_output()
+        .unwrap();
+
+    let report = String::from_utf8_lossy(&second.stdout);
+    assert_eq!(second.status.code(), Some(5), "{report}");
+    assert!(report.contains("[work]"), "{report}");
+    assert!(!removed.exists(), "the provider removed the folder");
+    fs::write(&release, "").unwrap();
+    assert_eq!(first.wait().unwrap().code(), Some(0));
+    let removals = fs::read_to_string(&removed).unwrap();
+    assert_eq!(removals.lines().count(), 1, "{removals}");
+}
+
+/// The `--work` folder is adoptable when the gate first looks at it and is not by the time
+/// the gate is admitted: the check that follows the admission refuses it, and nothing is
+/// written in it.
+#[test]
+fn a_work_folder_that_changed_while_the_gate_waited_is_checked_again_once_admitted() {
+    let bench = Bench::new("work-changed");
+    let work = scratch("work-changed-dir");
+    let transaction = TransactionHeld::take(&bench.home);
+    let gate = bench.spawn(&[
+        "gate",
+        "--no-lot",
+        "--wait",
+        "60",
+        "--work",
+        work.to_str().unwrap(),
+    ]);
+    // The shared lock is taken after the folder was looked at and before the transaction.
+    wait_for(&bench.home.join("gate.lock"));
+    fs::create_dir(work.join("repo")).unwrap();
+    transaction.release();
+
+    let output = gate.wait_with_output().unwrap();
+
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(2), "{said}");
+    assert!(said.contains("repo already exists"), "{said}");
+    assert!(entries(&work.join("repo")).is_empty());
+}
+
 /// A gate refused while another one has reserved its `--json` and not yet announced it must
 /// not write the failure over that file: the transaction the other holds keeps it out.
 #[test]
@@ -583,7 +812,9 @@ fn a_writer_overwrites_nothing_that_belongs_to_another_run_or_to_the_state_direc
     let bench = Bench::new("writer-targets");
     let home = scratch("writer-targets-home");
     let out = scratch("writer-targets-out");
-    let work = scratch("writer-targets-work");
+    let obtained =
+        WorkDir::obtain_reserved(&scratch("writer-targets-work"), "claimed", None).unwrap();
+    let work = obtained.path().to_path_buf();
     fs::create_dir(work.join("sub")).unwrap();
     let reserved = out.join("reserved.json");
     fs::write(&reserved, "reserved").unwrap();
@@ -595,7 +826,7 @@ fn a_writer_overwrites_nothing_that_belongs_to_another_run_or_to_the_state_direc
     fs::write(&temporary, "another writer's").unwrap();
     let mut held = reserve(&home, &common_dir(&bench), &reserved, None).unwrap();
     held.announce().unwrap();
-    held.claim_work(&work, &Cancel::new()).unwrap();
+    held.claim_work(&obtained, &Cancel::new()).unwrap();
 
     let alias = PathBuf::from(reserved.to_str().unwrap().to_uppercase());
     for (name, path, why) in [

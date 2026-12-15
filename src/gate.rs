@@ -461,7 +461,8 @@ pub fn run(
     let planned_root = match &request.work {
         Some(dir) => {
             // A folder another gate holds is refused as busy by the admission, not as used.
-            if admission::claimed(&home, dir).is_none() {
+            // The check after the admission is the one that decides.
+            if admission::held_by(&home, dir).is_none() {
                 check_work(dir, &source_top)?;
             }
             dir.clone()
@@ -547,6 +548,10 @@ pub fn run(
     let env = doctor::env_policy(&gated.config.env);
     let work = match &request.work {
         Some(dir) => WorkDir::adopt(dir, Some(&source_top), &files, &mut run_state),
+        None if provider.is_none() => {
+            WorkDir::obtain_reserved(&planned_root, &run_id, Some(&source_top))
+                .and_then(|found| found.start(&files, &mut run_state))
+        }
         None => WorkDir::obtain(
             provider.as_ref(),
             &planned_root,
@@ -557,7 +562,7 @@ pub fn run(
             cancel,
         )
         .and_then(|found| {
-            if let Err(failure) = admission.claim_work(found.path(), cancel) {
+            if let Err(failure) = admission.claim_work(&found, cancel) {
                 found.leave(&files, &mut run_state);
                 return Err(failure);
             }

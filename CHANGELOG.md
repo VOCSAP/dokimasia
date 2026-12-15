@@ -2,6 +2,15 @@
 
 All notable changes to Dokimasia are documented in this file.
 
+## Unreleased
+
+### Changed
+
+- `[gate] max_parallel` above 1 is no longer experimental: the warning on stderr and in `dokimasia doctor` is gone. It holds on Windows, for one `DOKIMASIA_HOME`, with a scratch provider that gives every gate a new folder of its own.
+- A gate without a scratch provider creates `work-<run id>` under its work root and reserves that path when it is admitted, so another gate cannot adopt the root or the folder before it exists.
+- A work folder is claimed only if its path still names the folder the provider handed out.
+- A gate removes its admission entry under the admission transaction, and a work claim that cannot be written leaves the gate holding what it held before.
+
 ## 0.1.1
 
 ### Added

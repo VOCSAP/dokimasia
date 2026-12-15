@@ -25,10 +25,6 @@ use crate::temp;
 
 const POLL: Duration = Duration::from_millis(200);
 
-/// What a state directory that admits several gates at once is warned of.
-pub const EXPERIMENTAL: &str = "gate.max_parallel above 1 is experimental: it needs Windows, \
-     one DOKIMASIA_HOME, and a scratch provider that gives each gate a new folder of its own";
-
 /// How long a writer outside the gates waits for the admission transaction.
 const PUBLISH_WAIT: Duration = Duration::from_secs(3);
 
@@ -192,14 +188,14 @@ impl Admission {
     /// Records the place. Called once the run state exists, so that whoever is refused can
     /// ask for the status of the run it is told about.
     pub fn announce(&mut self) -> Result<(), Failure> {
-        self.record()?;
+        self.record(&self.holder)?;
         self.transaction = None;
         Ok(())
     }
 
-    /// Takes the work directory `path`, unless another gate writes there. Refused, nothing
-    /// is to be written in it.
-    pub fn claim_work(&mut self, path: &Path, cancel: &Cancel) -> Result<(), Failure> {
+    /// Takes the work directory `found`, unless another gate writes there or the path no
+    /// longer names the folder that was obtained. Refused, nothing is to be written in it.
+    pub fn claim_work(&mut self, found: &temp::Obtained, cancel: &Cancel) -> Result<(), Failure> {
         let _transaction = loop {
             match transaction(&self.home, cancel)? {
                 Some(transaction) => break transaction,
@@ -211,34 +207,52 @@ impl Admission {
         };
         let mut others = places(&gates(&self.home), COUNTED)?;
         others.retain(|other| other.run_id != self.holder.run_id);
-        let path = temp::resolved(path);
+        let path = temp::resolved(found.path());
         if let Some((code, why)) = conflict(&others, Some(&path), None, None) {
             return Err(code.refusal(&why));
         }
-        self.holder.work = Some(path);
-        self.record()
+        if !found.is_unchanged() {
+            let why = format!("{} is not the folder that was handed out", path.display());
+            return Err(RefusalCode::Work.refusal(&why));
+        }
+        let claimed = Holder {
+            work: Some(path),
+            ..self.holder.clone()
+        };
+        self.record(&claimed)?;
+        self.holder = claimed;
+        Ok(())
     }
 
     fn entry(&self) -> PathBuf {
         entry(&gates(&self.home), &self.holder.run_id)
     }
 
-    fn record(&self) -> Result<(), Failure> {
+    fn record(&self, holder: &Holder) -> Result<(), Failure> {
         let entry = self.entry();
-        contract::write_json_atomic(&entry, &self.holder).map_err(|e| environment(&entry, e))
+        contract::write_json_atomic(&entry, holder).map_err(|e| environment(&entry, e))
     }
 }
 
 impl Drop for Admission {
     fn drop(&mut self) {
-        if self.transaction.is_some() {
+        let unannounced = self.transaction.is_some();
+        // Left behind for want of the transaction, a place goes with the next gate, this
+        // process being gone.
+        let Some(_transaction) = self
+            .transaction
+            .take()
+            .or_else(|| publication_transaction(&self.home).ok())
+        else {
+            return;
+        };
+        if unannounced {
             // Never announced: the id is given back unless the run wrote its state.
             let state = run_files(&self.home, &self.holder.run_id).state();
             if fs::metadata(&state).is_ok_and(|meta| meta.len() == 0) {
                 let _ = fs::remove_file(&state);
             }
         }
-        // Only this place: left behind, it goes with the next gate, this process being gone.
         let entry = self.entry();
         if read_place(&entry).is_ok_and(|held| held.as_ref() == Some(&self.holder)) {
             let _ = fs::remove_file(entry);
@@ -274,9 +288,6 @@ pub fn admit(
     next_run_id: &mut dyn FnMut() -> String,
 ) -> Result<Box<Admission>, Failure> {
     check_places(places, COUNTED)?;
-    if places.get() > 1 {
-        eprintln!("dokimasia: {EXPERIMENTAL}; run dokimasia doctor");
-    }
     if let Some(output) = claims.output {
         refuse_in_home(home, &target(output))?;
     }
@@ -309,7 +320,9 @@ pub fn admit(
 }
 
 /// The running gate of `home` whose work directory or `--json` destination `path` touches.
-pub fn claimed(home: &Path, path: &Path) -> Option<String> {
+/// Read without the transaction: it only says which refusal to show, nothing is allowed or
+/// written on its word.
+pub fn held_by(home: &Path, path: &Path) -> Option<String> {
     let path = target(path);
     running(home, COUNTED)
         .into_iter()
@@ -533,6 +546,11 @@ impl Candidate<'_> {
         let pid = std::process::id();
         let process_created = stamped(state::process_created(pid), COUNTED)?;
         let run_id = reserve(self.home, next_run_id)?;
+        // The folder a gate without provider will make is its own from here on, before it exists.
+        let work = self.work.clone().or_else(|| {
+            let root = self.work_root.as_deref()?;
+            Some(temp::reserved_child(root, &run_id))
+        });
         Ok(Turn::Admitted(Box::new(Admission {
             home: self.home.to_path_buf(),
             holder: Holder {
@@ -542,7 +560,7 @@ impl Candidate<'_> {
                 process_created,
                 repository: self.repository.clone(),
                 common_dir: self.common_dir.clone(),
-                work: self.work.clone(),
+                work,
                 output: self.output.clone(),
             },
             deadline: self.deadline,
@@ -918,6 +936,21 @@ mod tests {
         drop(admission);
 
         assert!(path.is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_place_is_left_when_the_transaction_is_not_to_be_had() {
+        let home = folder("left-home");
+        let mut admission = admit_as(&home, &folder("left-a"), &["mine"]);
+        admission.announce().unwrap();
+        let path = entry(&gates(&home), "mine");
+        let held = transaction(&home, &Cancel::new()).unwrap().unwrap();
+
+        drop(admission);
+
+        assert!(path.is_file());
+        drop(held);
     }
 
     #[cfg(windows)]

@@ -39,11 +39,32 @@ pub struct WorkDir {
 pub struct Obtained {
     path: PathBuf,
     origin: Origin,
+    /// Which folder the path named when it was obtained; `None` when that cannot be read.
+    identity: Option<FileId>,
 }
 
 impl Obtained {
+    fn new(path: PathBuf, origin: Origin) -> Obtained {
+        let identity = directory_id(&path).ok();
+        Obtained {
+            path,
+            origin,
+            identity,
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether the path still names the folder that was obtained. A folder whose identity
+    /// was never read is not the same as any.
+    pub fn is_unchanged(&self) -> bool {
+        let named = directory_id(&self.path).ok();
+        match (self.identity, named) {
+            (Some(was), Some(is)) => was.volume == is.volume && was.index == is.index,
+            _ => false,
+        }
     }
 
     /// Records the folder as `left` and removes nothing: being handed a folder says nothing
@@ -144,7 +165,7 @@ impl WorkDir {
         cancel: &Cancel,
     ) -> Result<Obtained, Failure> {
         match make(provider, fallback_root, timeout, refuse_under, cancel) {
-            Ok((path, origin)) => Ok(Obtained { path, origin }),
+            Ok((path, origin)) => Ok(Obtained::new(path, origin)),
             Err(refused) => {
                 if let Some(left) = refused.left {
                     state.work_dir = left.work_dir.clone();
@@ -154,6 +175,20 @@ impl WorkDir {
                 Err(refused.failure)
             }
         }
+    }
+
+    /// The folder `reserved_child(root, run_id)`, made where the gate has already published
+    /// it as its own: no other gate adopts it or writes in it before it exists.
+    pub fn obtain_reserved(
+        root: &Path,
+        run_id: &str,
+        refuse_under: Option<&Path>,
+    ) -> Result<Obtained, Failure> {
+        refuse_inside(root, refuse_under)?;
+        Ok(Obtained::new(
+            create_child(root, &reserved_name(run_id))?,
+            Origin::Fallback,
+        ))
     }
 
     /// An existing directory given by the caller; every finalization reports it `kept`. Its
@@ -167,11 +202,7 @@ impl WorkDir {
         state: &mut RunState,
     ) -> Result<WorkDir, Failure> {
         check_adoptable(path, refuse_under)?;
-        Obtained {
-            path: path.to_path_buf(),
-            origin: Origin::Caller,
-        }
-        .start(run, state)
+        Obtained::new(path.to_path_buf(), Origin::Caller).start(run, state)
     }
 
     pub fn path(&self) -> &Path {
@@ -731,7 +762,24 @@ fn operator_command(remove: &[OsString], path: &Path) -> String {
         .join(" ")
 }
 
+/// Where the gate `run_id` creates its work directory when no provider gives one.
+pub fn reserved_child(root: &Path, run_id: &str) -> PathBuf {
+    root.join(reserved_name(run_id))
+}
+
+fn reserved_name(run_id: &str) -> String {
+    format!("work-{run_id}")
+}
+
 fn fallback_create(root: &Path) -> Result<PathBuf, Failure> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    create_child(root, &format!("work-{}-{nanos:x}", std::process::id()))
+}
+
+fn create_child(root: &Path, name: &str) -> Result<PathBuf, Failure> {
     let failed = |e: std::io::Error| {
         Failure::new(
             ExitCode::Environment,
@@ -742,11 +790,7 @@ fn fallback_create(root: &Path) -> Result<PathBuf, Failure> {
         )
     };
     fs::create_dir_all(root).map_err(failed)?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let path = root.join(format!("work-{}-{nanos:x}", std::process::id()));
+    let path = root.join(name);
     fs::create_dir(&path).map_err(failed)?;
     Ok(path)
 }

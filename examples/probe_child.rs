@@ -686,6 +686,21 @@ fn main() {
             }
             println!("{}", dir.display());
         }
+        // `<arrived> <release> <log> <dir>`: tells it is there by writing `arrived`, answers
+        // once `release` exists, then takes note of the call and removes nothing.
+        "scratch-remove-held" => {
+            fs::write(&rest[0], "").expect("arrived");
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !Path::new(&rest[1]).exists() && Instant::now() < deadline {
+                sleep(Duration::from_millis(20));
+            }
+            let mut log = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&rest[2])
+                .expect("remove log");
+            writeln!(log, "{}", rest[3]).expect("remove log");
+        }
         // `<log> <dir>`: takes note of the call and removes nothing.
         "scratch-remove-count" => {
             let mut log = OpenOptions::new()

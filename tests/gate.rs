@@ -2552,7 +2552,7 @@ mod admission {
         let bench = Bench::new("claim-busy", &one_step());
         let (holder, given, trash) = before_the_folder(&bench, &["gate", "--no-lot"]);
         let transaction = LockHeld::start(&bench.home.join("admission"));
-        let run_id = holder.run_id.clone();
+        let (run_id, pid) = (holder.run_id.clone(), holder.pid);
 
         let started = Instant::now();
         assert_eq!(holder.release(), 5);
@@ -2565,7 +2565,28 @@ mod admission {
 
         let status = bench.run(&["gate", "status", &run_id]);
         assert_eq!(status.envelope["admission"]["reason_code"], "admission");
-        assert!(entries(&bench.home.join("admission").join("gates")).is_empty());
+        // The transaction was held while the gate left, so its place stays for the next
+        // admission to reap: it names the process that is gone.
+        let gates = bench.home.join("admission").join("gates");
+        assert_eq!(entries(&gates), [format!("{run_id}.json")]);
+        let place: Value =
+            serde_json::from_slice(&fs::read(gates.join(format!("{run_id}.json"))).unwrap())
+                .unwrap();
+        assert_eq!(place["pid"].as_u64(), Some(pid));
+        let created = place["process_created"].as_u64();
+        assert!(!dokimasia::state::process_alive(pid as u32, created));
+        let mut offered = ["next".to_string()].into_iter();
+        dokimasia::admission::admit(
+            &bench.home,
+            &bench.repo.join(".git"),
+            &dokimasia::admission::Claims::default(),
+            std::num::NonZeroU32::new(2).unwrap(),
+            None,
+            &dokimasia::runner::Cancel::new(),
+            &mut || offered.next().unwrap(),
+        )
+        .unwrap();
+        assert!(entries(&gates).is_empty());
         // Being handed the folder is no proof that nobody else is about to write in it.
         assert!(given.exists());
         assert!(entries(&trash).is_empty());
