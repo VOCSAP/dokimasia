@@ -275,7 +275,7 @@ pub fn admit(
 ) -> Result<Box<Admission>, Failure> {
     check_places(places, COUNTED)?;
     if places.get() > 1 {
-        eprintln!("dokimasia: {EXPERIMENTAL}");
+        eprintln!("dokimasia: {EXPERIMENTAL}; run dokimasia doctor");
     }
     if let Some(output) = claims.output {
         refuse_in_home(home, &target(output))?;

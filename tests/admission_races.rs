@@ -241,6 +241,7 @@ fn a_gate_admitted_among_several_places_says_they_are_experimental() {
     let said = stderr_of(&bench);
     assert_eq!(said.matches("experimental").count(), 1, "{said}");
     assert_eq!(said.lines().count(), 1, "{said}");
+    assert!(said.trim_end().ends_with("run dokimasia doctor"), "{said}");
 }
 
 /// The shared git directory of `bench`.
