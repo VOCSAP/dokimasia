@@ -39,32 +39,35 @@ pub struct WorkDir {
 pub struct Obtained {
     path: PathBuf,
     origin: Origin,
-    /// Which folder the path named when it was obtained; `None` when that cannot be read.
-    identity: Option<FileId>,
+    /// Open on the folder obtained, `None` when it cannot be opened. While it is open the
+    /// folder keeps its record, so no other folder can take its identifier.
+    held: Option<fs::File>,
 }
 
 impl Obtained {
     fn new(path: PathBuf, origin: Origin) -> Obtained {
-        let identity = directory_id(&path).ok();
-        Obtained {
-            path,
-            origin,
-            identity,
-        }
+        let held = open_directory(&path).ok();
+        Obtained { path, origin, held }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Whether the path still names the folder that was obtained. A folder whose identity
-    /// was never read is not the same as any.
+    /// Whether the path still names the folder that was obtained: the folder held open and
+    /// the one opened now have the same identity and stand at the same place. Whatever
+    /// cannot be opened or read is not the same.
     pub fn is_unchanged(&self) -> bool {
-        let named = directory_id(&self.path).ok();
-        match (self.identity, named) {
-            (Some(was), Some(is)) => was.volume == is.volume && was.index == is.index,
-            _ => false,
-        }
+        let Some(held) = &self.held else {
+            return false;
+        };
+        let Ok(named) = open_directory(&self.path) else {
+            return false;
+        };
+        let (Ok(was), Ok(is)) = (handle_identity(held), path_side_identity(&named)) else {
+            return false;
+        };
+        was.volume == is.volume && was.index == is.index && same_place(held, &named)
     }
 
     /// Records the folder as `left` and removes nothing: being handed a folder says nothing
@@ -496,19 +499,100 @@ pub(crate) fn file_id(path: &Path) -> io::Result<FileId> {
 pub(crate) fn directory_id(path: &Path) -> io::Result<FileId> {
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
-        // Without backup semantics Windows refuses to open a directory. No access right
-        // is needed to identify it.
-        let handle = fs::OpenOptions::new()
-            .access_mode(0)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path)?;
-        handle_id(&handle)
+        handle_id(&open_directory(path)?)
     }
     #[cfg(not(windows))]
     {
         file_id(&fs::canonicalize(path)?)
+    }
+}
+
+/// The directory `path` leads to, links followed, opened for nothing but to identify it.
+fn open_directory(path: &Path) -> io::Result<fs::File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        // Without backup semantics Windows refuses to open a directory. No access right
+        // is needed to identify it.
+        fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::File::open(path)
+    }
+}
+
+fn handle_identity(file: &fs::File) -> io::Result<FileId> {
+    #[cfg(windows)]
+    {
+        handle_id(file)
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().map(|meta| FileId {
+            volume: meta.dev(),
+            index: meta.ino().into(),
+            names: meta.nlink(),
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What the next `Obtained::is_unchanged` reads as the identity of the path, in place of
+    /// the real one: a file system that gives a replaced folder the identifier of the old.
+    static PATH_IDENTITY: std::cell::Cell<Option<FileId>> = const { std::cell::Cell::new(None) };
+}
+
+fn path_side_identity(named: &fs::File) -> io::Result<FileId> {
+    #[cfg(test)]
+    if let Some(forced) = PATH_IDENTITY.with(std::cell::Cell::get) {
+        return Ok(forced);
+    }
+    handle_identity(named)
+}
+
+/// Whether two open folders stand at the same place. Where the system cannot tell, the
+/// identity decides alone.
+fn same_place(a: &fs::File, b: &fs::File) -> bool {
+    #[cfg(windows)]
+    {
+        matches!((final_path(a), final_path(b)), (Ok(a), Ok(b)) if a == b)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (a, b);
+        true
+    }
+}
+
+#[cfg(windows)]
+fn final_path(file: &fs::File) -> io::Result<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let mut buffer = vec![0u16; 512];
+    loop {
+        // SAFETY: the handle is open for the call and `buffer` has room for its length.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                0,
+            )
+        } as usize;
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if len < buffer.len() {
+            return Ok(String::from_utf16_lossy(&buffer[..len]).to_lowercase());
+        }
+        buffer.resize(len + 1, 0);
     }
 }
 
@@ -814,6 +898,51 @@ mod tests {
         let id = file_id(&first).unwrap();
         assert_eq!(file_id(&first).unwrap(), id);
         assert_ne!(file_id(&second).unwrap(), id);
+    }
+
+    /// A folder under the temp dir for one test, which leaves it there.
+    fn obtained_in(name: &str) -> (PathBuf, Obtained) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "dokimasia-obtained-{}-{nanos}-{name}",
+            std::process::id()
+        ));
+        let found = WorkDir::obtain_reserved(&root, "handed", None).unwrap();
+        (root, found)
+    }
+
+    #[test]
+    fn an_untouched_folder_is_the_one_obtained() {
+        let (_, found) = obtained_in("untouched");
+        assert!(found.is_unchanged());
+    }
+
+    #[test]
+    fn a_folder_that_was_never_opened_is_not_the_one_obtained() {
+        let (_, mut found) = obtained_in("unopened");
+        found.held = None;
+        assert!(!found.is_unchanged());
+    }
+
+    /// The system gives the replacement the identifier of the folder obtained: the folder
+    /// held open tells them apart by the place it stands at.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_replaced_by_one_with_the_same_identifier_is_not_the_one_obtained() {
+        let (root, found) = obtained_in("reused");
+        let first = directory_id(found.path()).unwrap();
+        fs::rename(found.path(), root.join("moved")).unwrap();
+        fs::create_dir(found.path()).unwrap();
+        assert!(!found.is_unchanged());
+
+        PATH_IDENTITY.with(|forced| forced.set(Some(first)));
+        let unchanged = found.is_unchanged();
+        PATH_IDENTITY.with(|forced| forced.set(None));
+
+        assert!(!unchanged);
     }
 
     #[test]
