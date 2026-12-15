@@ -940,6 +940,25 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn a_work_claim_that_cannot_be_written_is_not_held() {
+        let home = folder("claim-failed-home");
+        let mut admission = admit_as(&home, &folder("claim-failed-a"), &["mine"]);
+        admission.announce().unwrap();
+        let path = entry(&gates(&home), "mine");
+        let mut readonly = fs::metadata(&path).unwrap().permissions();
+        readonly.set_readonly(true);
+        fs::set_permissions(&path, readonly).unwrap();
+        let found =
+            temp::WorkDir::obtain_reserved(&folder("claim-failed-work"), "handed", None).unwrap();
+
+        let claimed = admission.claim_work(&found, &Cancel::new());
+
+        assert!(claimed.is_err());
+        assert_eq!(admission.holder.work, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn a_place_is_left_when_the_transaction_is_not_to_be_had() {
         let home = folder("left-home");
         let mut admission = admit_as(&home, &folder("left-a"), &["mine"]);
