@@ -299,8 +299,6 @@ fn killed_survived_and_unappliable_mutants_are_reported_and_exit_4() {
     assert!(ran.stdout.last().unwrap().starts_with("verdict  "));
 }
 
-/// The export of a battery goes through the same rule as any other writer: it writes nothing
-/// where a running gate holds the file, and the command says so instead of passing.
 #[cfg(windows)]
 #[test]
 fn the_export_of_a_battery_leaves_the_output_of_a_running_gate_alone() {

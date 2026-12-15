@@ -58,7 +58,6 @@ impl Bench {
         Bench::with_step(name, &["exit", "0"])
     }
 
-    /// A bench whose only step runs the probe with `step`.
     fn with_step(name: &str, step: &[&str]) -> Bench {
         let top = scratch(name);
         let (repo, home) = (top.join("repo"), top.join("home"));
@@ -309,16 +308,12 @@ fn a_gate_admitted_among_several_places_says_they_are_experimental() {
     assert!(said.trim_end().ends_with("run dokimasia doctor"), "{said}");
 }
 
-/// What keeps a writer from the file it is aimed at.
 #[derive(Clone, Copy)]
 enum Hold {
-    /// A running gate reserved the file.
     Gate,
-    /// Another process holds the admission transaction.
     Transaction,
 }
 
-/// The run id that the gate announces on its first line.
 fn run_id_of(stdout: &str) -> String {
     stdout
         .lines()
@@ -330,7 +325,6 @@ fn run_id_of(stdout: &str) -> String {
         .unwrap_or_else(|| panic!("no run announced: {stdout}"))
 }
 
-/// Runs the command `args` of `bench` with `--json out`, and returns its exit code and stderr.
 fn json_run(bench: &Bench, out: &Path, args: &[&str]) -> (i32, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_dokimasia"))
         .arg("--json")
@@ -517,7 +511,6 @@ fn a_writer_that_found_the_output_free_keeps_it_until_it_has_written() {
     writer_keeps_the_output("writer-first", true);
 }
 
-/// The same in a state directory that never admitted a gate, so has no transaction file yet.
 #[test]
 fn a_writer_in_a_new_state_directory_keeps_the_output_just_the_same() {
     writer_keeps_the_output("writer-fresh", false);
@@ -635,8 +628,6 @@ fn a_writer_overwrites_nothing_that_belongs_to_another_run_or_to_the_state_direc
     );
 }
 
-/// A gate writes the output it reserved under the transaction like any other writer, and
-/// nothing else.
 #[test]
 fn a_gate_writes_its_reserved_output_under_the_transaction_and_nothing_else() {
     let (bench, other) = (Bench::new("gate-writes"), Bench::new("gate-writes-other"));
@@ -669,7 +660,6 @@ fn a_gate_writes_its_reserved_output_under_the_transaction_and_nothing_else() {
     assert_eq!(fs::read_to_string(&out).unwrap(), "own");
 }
 
-/// The destination of a gate that another run holds is not written, whoever asks.
 #[test]
 fn a_gate_does_not_write_where_another_run_holds_the_output() {
     let bench = Bench::new("gate-clash");
@@ -700,7 +690,6 @@ fn a_gate_does_not_write_where_another_run_holds_the_output() {
     assert_eq!(fs::read_to_string(&out).unwrap(), "sentinel");
 }
 
-/// Places that cannot be read are no places to pass over, transaction file or not.
 #[test]
 fn a_writer_finding_the_places_unreadable_writes_nothing() {
     let home = scratch("unreadable-home");
@@ -730,8 +719,6 @@ fn link(link: &Path, target: &Path) {
     assert!(made.success(), "{}", link.display());
 }
 
-/// What was allowed is what is written: a link on the way that is pointed elsewhere between
-/// the check and the write changes nothing.
 #[test]
 fn the_write_lands_where_it_was_allowed_whatever_a_link_becomes_meanwhile() {
     let home = scratch("retarget-home");
@@ -764,8 +751,6 @@ fn the_write_lands_where_it_was_allowed_whatever_a_link_becomes_meanwhile() {
     assert!(!elsewhere.join("out.json").exists());
 }
 
-/// The state directory holds dokimasia's own files: nothing is exported into it, whatever the
-/// name, the folder or the link on the way.
 #[test]
 fn nothing_is_exported_into_the_state_directory() {
     let home = scratch("in-home");
