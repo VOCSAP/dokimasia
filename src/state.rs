@@ -399,7 +399,8 @@ pub fn reconcile(files: &RunFiles) -> Result<Reconciled, Failure> {
 mod process {
     use super::Probed;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE, WAIT_TIMEOUT,
+        CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
     };
     use windows_sys::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -436,12 +437,25 @@ mod process {
                     Probed::Unreadable
                 };
             }
-            let result = Probed::Found {
-                created: created(handle),
-                running: WaitForSingleObject(handle, 0) == WAIT_TIMEOUT,
-            };
+            let created = created(handle);
+            let waited = WaitForSingleObject(handle, 0);
             CloseHandle(handle);
-            result
+            after_wait(waited, created)
+        }
+    }
+
+    /// Only a signalled handle says the process ended: a failed wait says nothing.
+    pub fn after_wait(waited: u32, created: Option<u64>) -> Probed {
+        match waited {
+            WAIT_TIMEOUT => Probed::Found {
+                created,
+                running: true,
+            },
+            WAIT_OBJECT_0 => Probed::Found {
+                created,
+                running: false,
+            },
+            _ => Probed::Unreadable,
         }
     }
 }
@@ -509,8 +523,8 @@ fn classify(probed: Probed, recorded: Option<u64>) -> Liveness {
         } => match (recorded, actual) {
             (Some(expected), Some(actual)) if expected == actual => Liveness::Alive,
             (Some(_), Some(_)) => Liveness::Dead,
-            (Some(_), None) => Liveness::Unknown,
-            (None, _) => Liveness::Alive,
+            // Without a recorded creation time a reused PID cannot be told from the process.
+            (Some(_), None) | (None, _) => Liveness::Unknown,
         },
     }
 }
@@ -535,7 +549,22 @@ mod tests {
         assert_eq!(classify(found(other, true), recorded), Liveness::Dead);
         assert_eq!(classify(found(recorded, false), recorded), Liveness::Dead);
         assert_eq!(classify(found(None, true), recorded), Liveness::Unknown);
-        assert_eq!(classify(found(other, true), None), Liveness::Alive);
+        assert_eq!(classify(found(other, true), None), Liveness::Unknown);
+        assert_eq!(classify(Probed::Gone, None), Liveness::Dead);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_signalled_wait_says_the_process_ended() {
+        use windows_sys::Win32::Foundation::{
+            WAIT_ABANDONED, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        };
+        let created = Some(5);
+        let wait = |result| classify(process::after_wait(result, created), created);
+        assert_eq!(wait(WAIT_TIMEOUT), Liveness::Alive);
+        assert_eq!(wait(WAIT_OBJECT_0), Liveness::Dead);
+        assert_eq!(wait(WAIT_FAILED), Liveness::Unknown);
+        assert_eq!(wait(WAIT_ABANDONED), Liveness::Unknown);
     }
 
     #[cfg(windows)]

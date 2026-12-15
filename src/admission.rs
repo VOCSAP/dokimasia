@@ -533,15 +533,16 @@ impl Candidate<'_> {
                 ),
             ));
         }
-        let run_id = reserve(self.home, next_run_id)?;
         let pid = std::process::id();
+        let process_created = stamped(state::process_created(pid), COUNTED)?;
+        let run_id = reserve(self.home, next_run_id)?;
         Ok(Turn::Admitted(Box::new(Admission {
             home: self.home.to_path_buf(),
             holder: Holder {
                 protocol_version: PROTOCOL_VERSION,
                 run_id,
                 pid,
-                process_created: state::process_created(pid),
+                process_created,
                 repository: self.repository.clone(),
                 common_dir: self.common_dir.clone(),
                 work: self.work.clone(),
@@ -586,6 +587,18 @@ fn check_places(places: NonZeroU32, counted: bool) -> Result<(), Failure> {
              is tied to its process"
         ),
     ))
+}
+
+/// Where places are counted a place is written only with the creation time of its process:
+/// without it a reused PID could not be told from the gate.
+fn stamped(created: Option<u64>, counted: bool) -> Result<Option<u64>, Failure> {
+    if counted && created.is_none() {
+        return Err(Failure::new(
+            ExitCode::Environment,
+            "cannot read the creation time of this process: no place can be taken",
+        ));
+    }
+    Ok(created)
 }
 
 /// Why `live` does not let a gate write `work`, create under `work_root` or write `output`.
@@ -1010,6 +1023,19 @@ mod tests {
         drop(held);
         assert!(names(false).is_empty());
         assert_eq!(entries(&gates(&home)).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_counted_place_needs_the_creation_time_of_its_process() {
+        assert_eq!(stamped(Some(3), true).unwrap(), Some(3));
+        let refused = stamped(None, true).unwrap_err();
+        assert_eq!(refused.code, ExitCode::Environment);
+        assert!(
+            refused.reason.contains("creation time"),
+            "{}",
+            refused.reason
+        );
+        assert_eq!(stamped(None, false).unwrap(), None);
     }
 
     #[test]
