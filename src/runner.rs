@@ -112,6 +112,12 @@ pub enum Output {
     /// Combined stdout and stderr in one new file, truncated at `LOG_LIMIT`. Any entry already
     /// at the path, a link included, fails the run with `SpawnFailed`.
     Log(PathBuf),
+    /// stdout and stderr in two new files, each truncated at `LOG_LIMIT`. Any entry already at
+    /// either path, a link included, fails the run with `SpawnFailed`.
+    Split {
+        stdout: PathBuf,
+        stderr: PathBuf,
+    },
     /// stdout and stderr kept apart in memory, each truncated at `limit` bytes.
     Capture {
         limit: usize,
@@ -380,6 +386,17 @@ pub fn run_with_memory_limit(spec: &Spec, cancel: &Cancel, bytes: u64) -> Run {
     run_with_limit(spec, cancel, Some(bytes))
 }
 
+fn new_log(path: &Path) -> Result<File, String> {
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(file) => Ok(file),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Err(format!(
+            "log {} already exists: refused, it may be a link to another file",
+            path.display()
+        )),
+        Err(e) => Err(format!("cannot create log {}: {e}", path.display())),
+    }
+}
+
 fn run_with_limit(spec: &Spec, cancel: &Cancel, memory_limit: Option<u64>) -> Run {
     let started = Instant::now();
     let failed = |reason: String| Run {
@@ -422,18 +439,19 @@ fn run_with_limit(spec: &Spec, cancel: &Cancel, memory_limit: Option<u64>) -> Ru
         .stdin(Stdio::null());
     let (out_sink, err_sink) = match &spec.output {
         Output::Discard => (None, None),
-        Output::Log(path) => match OpenOptions::new().write(true).create_new(true).open(path) {
+        Output::Log(path) => match new_log(path) {
             Ok(file) => {
                 let log = Sink::new(Target::File(file), LOG_LIMIT);
                 (Some(Arc::clone(&log)), Some(log))
             }
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                return failed(format!(
-                    "log {} already exists: refused, it may be a link to another file",
-                    path.display()
-                ));
-            }
-            Err(e) => return failed(format!("cannot create log {}: {e}", path.display())),
+            Err(reason) => return failed(reason),
+        },
+        Output::Split { stdout, stderr } => match (new_log(stdout), new_log(stderr)) {
+            (Ok(out), Ok(err)) => (
+                Some(Sink::new(Target::File(out), LOG_LIMIT)),
+                Some(Sink::new(Target::File(err), LOG_LIMIT)),
+            ),
+            (Err(reason), _) | (_, Err(reason)) => return failed(reason),
         },
         Output::Capture { limit } => (
             Some(Sink::new(Target::Memory(Vec::new()), *limit as u64)),
@@ -499,7 +517,7 @@ fn run_with_limit(spec: &Spec, cancel: &Cancel, memory_limit: Option<u64>) -> Ru
     }
     let (stdout, out_truncated) = out_sink.map(Sink::finish).unwrap_or_default();
     let (stderr, err_truncated) = err_sink.map(Sink::finish).unwrap_or_default();
-    let is_log = matches!(spec.output, Output::Log(_));
+    let is_log = matches!(spec.output, Output::Log(_) | Output::Split { .. });
     Run {
         outcome,
         duration: started.elapsed(),

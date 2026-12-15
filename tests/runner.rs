@@ -292,6 +292,60 @@ fn a_log_path_that_already_exists_is_refused_and_its_target_kept() {
     assert_eq!(fs::read(&target).unwrap(), b"original bytes");
 }
 
+fn split_spec(args: &[&str], dir: &Path) -> Spec {
+    let mut spec = probe_spec(args, dir, None);
+    spec.output = Output::Split {
+        stdout: dir.join("out.log"),
+        stderr: dir.join("err.log"),
+    };
+    spec
+}
+
+#[test]
+fn a_split_log_keeps_stdout_and_stderr_in_two_files() {
+    let dir = scratch("split");
+    let result = run(&split_spec(&["both-streams"], &dir), &Cancel::new());
+    assert_eq!(result.outcome, Outcome::Exited { code: 0 });
+    assert!(!result.log_truncated);
+    assert_eq!(
+        fs::read_to_string(dir.join("out.log")).unwrap().trim(),
+        "from stdout"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("err.log")).unwrap().trim(),
+        "from stderr"
+    );
+    assert!(result.stdout.is_empty() && result.stderr.is_empty());
+}
+
+#[test]
+fn a_split_log_refuses_a_path_that_already_exists_on_either_side() {
+    for taken in ["out.log", "err.log"] {
+        let dir = scratch("split-taken");
+        let target = dir.join("outside.txt");
+        fs::write(&target, b"original bytes").unwrap();
+        fs::hard_link(&target, dir.join(taken)).unwrap();
+        let result = run(&split_spec(&["both-streams"], &dir), &Cancel::new());
+        assert!(
+            matches!(&result.outcome, Outcome::SpawnFailed { reason } if reason.contains("already exists")),
+            "{taken}: {:?}",
+            result.outcome
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"original bytes", "{taken}");
+    }
+}
+
+#[test]
+fn a_split_log_cut_on_one_stream_is_flagged_and_the_other_stream_is_whole() {
+    let dir = scratch("split-truncate");
+    let size = (LOG_LIMIT + 1024 * 1024).to_string();
+    let result = run(&split_spec(&["print", &size], &dir), &Cancel::new());
+    assert_eq!(result.outcome, Outcome::Exited { code: 0 });
+    assert!(result.log_truncated);
+    assert_eq!(fs::metadata(dir.join("out.log")).unwrap().len(), LOG_LIMIT);
+    assert_eq!(fs::metadata(dir.join("err.log")).unwrap().len(), 0);
+}
+
 #[test]
 fn capture_keeps_stdout_and_stderr_apart() {
     let dir = scratch("capture");
