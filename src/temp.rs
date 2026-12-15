@@ -54,20 +54,13 @@ impl Obtained {
         &self.path
     }
 
-    /// Whether the path still names the folder that was obtained: the folder held open and
-    /// the one opened now have the same identity and stand at the same place. Whatever
-    /// cannot be opened or read is not the same.
-    pub fn is_unchanged(&self) -> bool {
-        let Some(held) = &self.held else {
-            return false;
-        };
-        let Ok(named) = open_directory(&self.path) else {
-            return false;
-        };
-        let (Ok(was), Ok(is)) = (handle_identity(held), path_side_identity(&named)) else {
-            return false;
-        };
-        was.volume == is.volume && was.index == is.index && same_place(held, &named)
+    /// The open folder, for whoever claims it: `self` does not keep it, so the folder stays
+    /// open only as long as the returned value lives.
+    pub fn hand_over(&mut self) -> Held {
+        Held {
+            file: self.held.take(),
+            path: self.path.clone(),
+        }
     }
 
     /// Records the folder as `left` and removes nothing: being handed a folder says nothing
@@ -106,6 +99,30 @@ impl Obtained {
             )
         })?;
         Ok(work)
+    }
+}
+
+/// A folder obtained, still open.
+pub struct Held {
+    file: Option<fs::File>,
+    path: PathBuf,
+}
+
+impl Held {
+    /// Whether the path still names the folder that was obtained: the folder held open and
+    /// the one opened now have the same identity and stand at the same place. Whatever
+    /// cannot be opened or read is not the same.
+    pub fn is_unchanged(&self) -> bool {
+        let Some(held) = &self.file else {
+            return false;
+        };
+        let Ok(named) = open_directory(&self.path) else {
+            return false;
+        };
+        let (Ok(was), Ok(is)) = (handle_identity(held), path_side_identity(&named)) else {
+            return false;
+        };
+        was.volume == is.volume && was.index == is.index && same_place(held, &named)
     }
 }
 
@@ -916,15 +933,15 @@ mod tests {
 
     #[test]
     fn an_untouched_folder_is_the_one_obtained() {
-        let (_, found) = obtained_in("untouched");
-        assert!(found.is_unchanged());
+        let (_, mut found) = obtained_in("untouched");
+        assert!(found.hand_over().is_unchanged());
     }
 
     #[test]
     fn a_folder_that_was_never_opened_is_not_the_one_obtained() {
         let (_, mut found) = obtained_in("unopened");
         found.held = None;
-        assert!(!found.is_unchanged());
+        assert!(!found.hand_over().is_unchanged());
     }
 
     /// The system gives the replacement the identifier of the folder obtained: the folder
@@ -932,14 +949,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_folder_replaced_by_one_with_the_same_identifier_is_not_the_one_obtained() {
-        let (root, found) = obtained_in("reused");
+        let (root, mut found) = obtained_in("reused");
         let first = directory_id(found.path()).unwrap();
+        let held = found.hand_over();
         fs::rename(found.path(), root.join("moved")).unwrap();
         fs::create_dir(found.path()).unwrap();
-        assert!(!found.is_unchanged());
+        assert!(!held.is_unchanged());
 
         PATH_IDENTITY.with(|forced| forced.set(Some(first)));
-        let unchanged = found.is_unchanged();
+        let unchanged = held.is_unchanged();
         PATH_IDENTITY.with(|forced| forced.set(None));
 
         assert!(!unchanged);

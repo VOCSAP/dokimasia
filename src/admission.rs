@@ -195,7 +195,13 @@ impl Admission {
 
     /// Takes the work directory `found`, unless another gate writes there or the path no
     /// longer names the folder that was obtained. Refused, nothing is to be written in it.
-    pub fn claim_work(&mut self, found: &temp::Obtained, cancel: &Cancel) -> Result<(), Failure> {
+    /// The folder is held open until this returns, whatever the answer.
+    pub fn claim_work(
+        &mut self,
+        found: &mut temp::Obtained,
+        cancel: &Cancel,
+    ) -> Result<(), Failure> {
+        let held = found.hand_over();
         let _transaction = loop {
             match transaction(&self.home, cancel)? {
                 Some(transaction) => break transaction,
@@ -211,7 +217,7 @@ impl Admission {
         if let Some((code, why)) = conflict(&others, Some(&path), None, None) {
             return Err(code.refusal(&why));
         }
-        if !found.is_unchanged() {
+        if !held.is_unchanged() {
             let why = format!("{} is not the folder that was handed out", path.display());
             return Err(RefusalCode::Work.refusal(&why));
         }
@@ -948,10 +954,10 @@ mod tests {
         let mut readonly = fs::metadata(&path).unwrap().permissions();
         readonly.set_readonly(true);
         fs::set_permissions(&path, readonly).unwrap();
-        let found =
+        let mut found =
             temp::WorkDir::obtain_reserved(&folder("claim-failed-work"), "handed", None).unwrap();
 
-        let claimed = admission.claim_work(&found, &Cancel::new());
+        let claimed = admission.claim_work(&mut found, &Cancel::new());
 
         assert!(claimed.is_err());
         assert_eq!(admission.holder.work, None);

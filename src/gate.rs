@@ -561,8 +561,8 @@ pub fn run(
             &mut run_state,
             cancel,
         )
-        .and_then(|found| {
-            if let Err(failure) = admission.claim_work(&found, cancel) {
+        .and_then(|mut found| {
+            if let Err(failure) = admission.claim_work(&mut found, cancel) {
                 found.leave(&files, &mut run_state);
                 return Err(failure);
             }
