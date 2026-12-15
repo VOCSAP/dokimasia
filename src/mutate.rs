@@ -9,6 +9,7 @@ use regex::Regex;
 use schemars::JsonSchema;
 use serde::Serialize;
 
+use crate::admission::{self, Publisher};
 use crate::battery::{self, Execution, Judged, MutantError, Spec as MutantSpec, Status};
 use crate::clone::{self, LotRequest};
 use crate::config::{Config, Mutate};
@@ -356,7 +357,7 @@ pub fn run(
     let mut text = lines.join("\n");
     text.push('\n');
     let summary_written = contract::write_atomic(&files.summary(), text.as_bytes());
-    let json_written = json.map(|path| (path, contract::write_json_atomic(path, &envelope)));
+    let json_written = json.map(|path| admission::publish_json(path, Publisher::Other, &envelope));
     state::mark_done(&files).map_err(|e| environment(format!("cannot write .done: {e}")))?;
     for line in &lines {
         println!("{line}");
@@ -364,8 +365,8 @@ pub fn run(
     if let Err(e) = summary_written {
         eprintln!("dokimasia: cannot write {}: {e}", files.summary().display());
     }
-    if let Some((path, Err(e))) = json_written {
-        return Err(environment(format!("{}: {e}", path.display())));
+    if let Some(Err(failure)) = json_written {
+        return Err(failure);
     }
     Ok(code)
 }

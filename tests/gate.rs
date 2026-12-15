@@ -2498,7 +2498,8 @@ mod admission {
         let transaction = LockHeld::start(&bench.home.join("admission"));
 
         let started = Instant::now();
-        let reason = refusal(&bench);
+        let (code, reason) = bench.bare(&["gate", "--no-lot"]);
+        assert_eq!(code, 5, "{reason}");
         assert!(reason.contains("[admission]"), "{reason}");
         assert!(
             started.elapsed() < Duration::from_secs(8),
@@ -2828,8 +2829,11 @@ mod admission {
             fs::write(gates.join("r.json"), entry).unwrap();
             let ran = bench.run(&["gate", "--no-lot"]);
             assert_eq!(ran.code, 3, "{name}: {}", ran.envelope);
-            let reason = ran.envelope["reason"].as_str().unwrap();
-            assert!(reason.contains("protocol"), "{name}: {reason}");
+            // The places cannot be read, so the failure is written nowhere they might lie.
+            assert_eq!(ran.envelope, json!({"stale": true}), "{name}");
+            let (code, stderr) = bench.bare(&["gate", "--no-lot"]);
+            assert_eq!(code, 3, "{name}: {stderr}");
+            assert!(stderr.contains("protocol"), "{name}: {stderr}");
             assert!(gates.join("r.json").is_file(), "{name}");
         }
     }

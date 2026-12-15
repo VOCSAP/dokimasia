@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 use clap::{CommandFactory, Parser, Subcommand};
 use serde::Serialize;
 
+use crate::admission::Publisher;
 use crate::config::{self, Config};
 use crate::contract::{
     self, Cleanup, CleanupStatus, Envelope, ExitCode, Failure, Project, TOOL_VERSION, Verdict,
@@ -267,9 +268,7 @@ pub fn run(cli: Cli) -> Result<ExitCode, Failure> {
         .map_err(|e| Failure::new(ExitCode::Environment, e))
         .and_then(|cancel| execute(cli, started, &run_id, &mut project, &cancel))
         .inspect_err(|failure| {
-            if let Some(path) = &failure_json
-                && !admission::keeps_off(failure, state::home().ok().as_deref(), path)
-            {
+            if let Some(path) = &failure_json {
                 write_failure(path, kind, &run_id, project.clone(), started, failure);
             }
         })
@@ -894,8 +893,7 @@ fn finish<R: Serialize>(
     envelope.warnings = outcome.warnings;
     envelope.cleanup = outcome.cleanup;
     let write_json = || match json {
-        Some(path) => contract::write_json_atomic(path, &envelope)
-            .map_err(|e| Failure::new(ExitCode::Environment, format!("{}: {e}", path.display()))),
+        Some(path) => admission::publish_json(path, Publisher::Other, &envelope),
         None => Ok(()),
     };
     let Some(files) = verdict else {
@@ -938,18 +936,23 @@ fn write_failure(
 ) {
     let envelope = failure_envelope(kind, run_id, project, started, failure);
     let written = match admission::refusal_report(&failure.reason) {
-        Some(report) => contract::write_json_atomic(
+        Some(report) => admission::publish_json(
             path,
+            Publisher::Other,
             &gate::GateEnvelope {
                 envelope,
                 progress: None,
                 admission: Some(report),
             },
         ),
-        None => contract::write_json_atomic(path, &envelope),
+        None => admission::publish_json(path, Publisher::Other, &envelope),
     };
-    if let Err(e) = written {
-        eprintln!("dokimasia: cannot write {}: {e}", path.display());
+    if let Err(refused) = written {
+        eprintln!(
+            "dokimasia: cannot write {}: {}",
+            path.display(),
+            refused.reason
+        );
     }
 }
 

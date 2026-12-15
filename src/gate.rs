@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::admission::Publisher;
 use crate::clone::{self, git_path, plain_relative};
 use crate::config::{self, Config, Report, md5_hex};
 use crate::contract::{
@@ -651,7 +652,8 @@ pub fn run(
     let mut text = lines.join("\n");
     text.push('\n');
     let summary_written = contract::write_atomic(&files.summary(), text.as_bytes());
-    let json_written = json.map(|path| (path, contract::write_json_atomic(path, &envelope)));
+    let json_written =
+        json.map(|path| admission::publish_json(path, Publisher::Gate(&admission), &envelope));
     state::mark_done(&files).map_err(|e| environment(format!("cannot write .done: {e}")))?;
     for line in &lines {
         println!("{line}");
@@ -659,8 +661,8 @@ pub fn run(
     if let Err(e) = summary_written {
         eprintln!("dokimasia: cannot write {}: {e}", files.summary().display());
     }
-    if let Some((path, Err(e))) = json_written {
-        return Err(environment(format!("{}: {e}", path.display())));
+    if let Some(Err(failure)) = json_written {
+        return Err(failure);
     }
     Ok(code)
 }
@@ -1362,11 +1364,6 @@ pub fn status(run_id: &str, json: Option<&Path>) -> Result<ExitCode, Failure> {
         )));
     }
     let home = state::home()?;
-    if let Some(path) = json
-        && let Some(holder) = admission::claimed(&home, path)
-    {
-        return Err(admission::output_busy(path, &holder));
-    }
     let files = RunFiles::new(&state::runs_dir(&home), run_id);
     let reconciled = state::reconcile(&files)?;
     if reconciled == state::Reconciled::Running {
@@ -1411,8 +1408,7 @@ pub fn status(run_id: &str, json: Option<&Path>) -> Result<ExitCode, Failure> {
                 progress: running,
                 admission: admission::running_report(&home, run_id),
             };
-            contract::write_json_atomic(path, &pending)
-                .map_err(|e| environment(format!("{}: {e}", path.display())))?;
+            admission::publish_json(path, Publisher::Other, &pending)?;
         }
         return Ok(ExitCode::Busy);
     }
@@ -1447,8 +1443,7 @@ pub fn status(run_id: &str, json: Option<&Path>) -> Result<ExitCode, Failure> {
         println!("{line}");
     }
     if let Some(path) = json {
-        contract::write_atomic(path, &bytes)
-            .map_err(|e| environment(format!("{}: {e}", path.display())))?;
+        admission::publish(path, Publisher::Other, &bytes)?;
     }
     Ok(code)
 }

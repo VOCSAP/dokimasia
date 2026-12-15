@@ -1,7 +1,7 @@
 //! Which gates may run at once: one per repository whatever the state directory, and a
 //! number of places per state directory. The gates of one state directory never write the
-//! same work directory or `--json` file; the successful `--json` of another command is not
-//! reserved.
+//! same work directory or `--json` file, and every other writer of a `--json` file goes
+//! through `publish`, which writes nowhere a gate holds.
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -23,6 +23,23 @@ use crate::state::{self, RunFiles};
 use crate::temp;
 
 const POLL: Duration = Duration::from_millis(200);
+
+/// How long a writer outside the gates waits for the admission transaction.
+const PUBLISH_WAIT: Duration = Duration::from_secs(3);
+
+const PUBLISH_POLL: Duration = Duration::from_millis(20);
+
+/// What `home` holds of its own, by name: `--json` never lands in or over them.
+const INTERNAL: [&str; 8] = [
+    "runs",
+    "admission",
+    "lots",
+    "graph",
+    "mirrors",
+    "gate.lock",
+    "gate.lock.json",
+    "config.toml",
+];
 
 const GATE: &str = "gate";
 
@@ -264,6 +281,9 @@ pub fn admit(
     next_run_id: &mut dyn FnMut() -> String,
 ) -> Result<Box<Admission>, Failure> {
     check_places(places, COUNTED)?;
+    if let Some(output) = claims.output {
+        refuse_internal(home, &target(output))?;
+    }
     let deadline = lock::deadline(wait)?;
     let candidate = Candidate {
         home,
@@ -306,10 +326,131 @@ pub fn output_busy(output: &Path, holder: &str) -> Failure {
     RefusalCode::Output.refusal(&format!("{} is in use by {holder}", output.display()))
 }
 
-/// Whether `failure` must leave `json` untouched, its destination being in use.
-pub fn keeps_off(failure: &Failure, home: Option<&Path>, json: &Path) -> bool {
-    RefusalCode::of(&failure.reason) == Some(RefusalCode::Output)
-        || home.is_some_and(|home| claimed(home, json).is_some())
+/// What writes a file outside the run files.
+pub enum Publisher<'a> {
+    /// A gate writing the `--json` it reserved, which is its own until it is dropped.
+    Gate(&'a Admission),
+    /// Anything else: status, the writer of a failure, the other commands.
+    Other,
+}
+
+/// Writes `value` as JSON at `output`; see `publish`.
+pub fn publish_json<T: Serialize>(
+    output: &Path,
+    publisher: Publisher<'_>,
+    value: &T,
+) -> Result<(), Failure> {
+    let bytes = contract::json_bytes(value).map_err(|e| environment(output, e))?;
+    publish(output, publisher, &bytes)
+}
+
+/// Writes `bytes` at `output` unless that would write over something that is not the
+/// writer's. Where nothing is written the reason is the failure; nothing is waited for
+/// beyond `PUBLISH_WAIT`.
+pub fn publish(output: &Path, publisher: Publisher<'_>, bytes: &[u8]) -> Result<(), Failure> {
+    let home = state::home()?;
+    publish_in(&home, output, publisher, bytes, &mut || {})
+}
+
+/// `publish` in the state directory `home`; `checked` runs once the destination is found
+/// free and before the write, so a test can place another gate there.
+pub fn publish_in(
+    home: &Path,
+    output: &Path,
+    publisher: Publisher<'_>,
+    bytes: &[u8],
+    checked: &mut dyn FnMut(),
+) -> Result<(), Failure> {
+    let target = target(output);
+    refuse_internal(home, &target)?;
+    // The transaction is kept through the write: a gate that reserves `output` meanwhile
+    // waits for it, and one that reserved it earlier is read here.
+    let _transaction = match publisher {
+        Publisher::Gate(admission) => {
+            let reserved = admission.holder.output.as_deref();
+            if !reserved.is_some_and(|reserved| folded(reserved) == folded(&target)) {
+                return Err(Failure::new(
+                    ExitCode::Environment,
+                    format!("{}: this gate did not reserve it", output.display()),
+                ));
+            }
+            None
+        }
+        // A state directory without its transaction file never admitted a gate: there is
+        // nothing to wait for or read, and taking the transaction would create it, perhaps
+        // behind a link.
+        Publisher::Other if !home.join("admission").join(format!("{GATE}.lock")).exists() => None,
+        Publisher::Other => {
+            let transaction = publication_transaction(home)?;
+            let reserved = registered(home)?
+                .into_iter()
+                .find(|holder| holder.claims().any(|claim| overlaps(claim, &target)));
+            if let Some(holder) = reserved {
+                return Err(output_busy(output, &holder.to_string()));
+            }
+            Some(transaction)
+        }
+    };
+    checked();
+    contract::write_atomic(output, bytes).map_err(|e| environment(output, e))
+}
+
+/// Where a file may not be written: the places, records, locks and stores of `home`, and
+/// the temporary file of another writer.
+fn refuse_internal(home: &Path, target: &Path) -> Result<(), Failure> {
+    let name = target.file_name().and_then(|name| name.to_str());
+    if name.is_some_and(contract::is_temporary_name) {
+        return Err(Failure::new(
+            ExitCode::Usage,
+            format!("{}: the name is a temporary file's", target.display()),
+        ));
+    }
+    let inside = INTERNAL
+        .into_iter()
+        .find(|internal| folded(target).starts_with(folded(&temp::resolved(&home.join(internal)))));
+    match inside {
+        Some(internal) => Err(Failure::new(
+            ExitCode::Usage,
+            format!(
+                "{}: inside {internal} of the state directory, which holds dokimasia's own files",
+                target.display()
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The transaction, waited for at most `PUBLISH_WAIT`.
+fn publication_transaction(home: &Path) -> Result<Lock, Failure> {
+    let deadline = Instant::now() + PUBLISH_WAIT;
+    let cancel = Cancel::new();
+    loop {
+        if let Some(transaction) = transaction(home, &cancel)? {
+            return Ok(transaction);
+        }
+        if Instant::now() >= deadline {
+            return Err(RefusalCode::Admission.refusal(BEING_ADMITTED));
+        }
+        thread::sleep(PUBLISH_POLL);
+    }
+}
+
+/// The places of running gates, read without removing any. A place that cannot be read is
+/// no place that can be passed over: the error is the caller's. Only under the transaction.
+fn registered(home: &Path) -> Result<Vec<Holder>, Failure> {
+    if !COUNTED && !lock::held_exclusively(home, GATE) {
+        return Ok(Vec::new());
+    }
+    let mut live = Vec::new();
+    for path in entries(&gates(home))? {
+        let Some(holder) = read_place(&path)? else {
+            continue;
+        };
+        if !COUNTED || state::process_alive(holder.pid, holder.process_created) {
+            live.push(holder);
+        }
+    }
+    Ok(live)
 }
 
 impl Candidate<'_> {
