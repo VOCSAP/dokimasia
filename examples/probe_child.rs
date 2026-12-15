@@ -669,6 +669,27 @@ fn main() {
             let target = Path::new(&rest[1]);
             fs::rename(target, trash.join(unique("trashed"))).expect("move to trash");
         }
+        // `<dir> <arrived> <release>`: creates `dir`, tells it is there by writing `arrived`,
+        // and prints `dir` only once `release` exists.
+        "scratch-create-held" => {
+            let dir = Path::new(&rest[0]);
+            fs::create_dir_all(dir).expect("scratch dir");
+            fs::write(&rest[1], "").expect("arrived");
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !Path::new(&rest[2]).exists() && Instant::now() < deadline {
+                sleep(Duration::from_millis(20));
+            }
+            println!("{}", dir.display());
+        }
+        // `<log> <dir>`: takes note of the call and removes nothing.
+        "scratch-remove-count" => {
+            let mut log = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&rest[0])
+                .expect("remove log");
+            writeln!(log, "{}", rest[1]).expect("remove log");
+        }
         #[cfg(windows)]
         "console-events" => console_events(
             &rest[0],

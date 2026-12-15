@@ -2557,9 +2557,13 @@ mod admission {
         let status = bench.run(&["gate", "status", &run_id]);
         assert_eq!(status.envelope["admission"]["reason_code"], "admission");
         assert!(entries(&bench.home.join("admission").join("gates")).is_empty());
-        // Nobody else worked in it: the provider has it back.
-        assert!(!given.exists());
-        assert_eq!(entries(&trash).len(), 1);
+        // Being handed the folder is no proof that nobody else is about to write in it.
+        assert!(given.exists());
+        assert!(entries(&trash).is_empty());
+        let state: Value =
+            serde_json::from_slice(&fs::read(bench.runs(&run_id, "state.json")).unwrap()).unwrap();
+        assert_eq!(state["cleanup"]["status"], "left");
+        assert_eq!(state["cleanup"]["reason"], "ownership not established");
     }
 
     #[test]

@@ -46,17 +46,19 @@ impl Obtained {
         &self.path
     }
 
-    /// Gives back a folder nothing was written in, and records what became of it. One that
-    /// is not empty is kept: something else works in it.
-    pub fn hand_back(self, run: &RunFiles) -> Cleanup {
-        let empty = fs::read_dir(&self.path).is_ok_and(|mut entries| entries.next().is_none());
-        let work = WorkDir {
-            path: self.path,
-            origin: self.origin,
-            run: run.clone(),
-            finished: false,
+    /// Records the folder as `left` and removes nothing: being handed a folder says nothing
+    /// about whether another run is about to write in it.
+    pub fn leave(self, run: &RunFiles, state: &mut RunState) -> Cleanup {
+        let cleanup = Cleanup {
+            work_dir: Some(display(&self.path)),
+            status: CleanupStatus::Left,
+            reason: Some("ownership not established".to_string()),
+            operator_command: remove_command(&self.origin, &self.path),
         };
-        if empty { work.finish() } else { work.keep() }
+        state.work_dir = cleanup.work_dir.clone();
+        state.cleanup = Some(cleanup.clone());
+        let _ = state::write_state(run, state);
+        cleanup
     }
 
     pub fn start(self, run: &RunFiles, state: &mut RunState) -> Result<WorkDir, Failure> {
@@ -205,17 +207,11 @@ impl WorkDir {
     }
 
     fn kept(&self) -> Cleanup {
-        let operator_command = match &self.origin {
-            Origin::Provider(provider) => {
-                Some(operator_command(&provider.commands.remove, &self.path))
-            }
-            Origin::Fallback | Origin::Caller => None,
-        };
         Cleanup {
             work_dir: Some(display(&self.path)),
             status: CleanupStatus::Kept,
             reason: None,
-            operator_command,
+            operator_command: remove_command(&self.origin, &self.path),
         }
     }
 
@@ -708,6 +704,14 @@ fn provider_remove(provider: &Provider, path: &Path, cancel: &Cancel) -> Cleanup
             reason: None,
             operator_command: None,
         },
+    }
+}
+
+/// What the operator runs to remove a folder that was left, when a provider made it.
+fn remove_command(origin: &Origin, path: &Path) -> Option<String> {
+    match origin {
+        Origin::Provider(provider) => Some(operator_command(&provider.commands.remove, path)),
+        Origin::Fallback | Origin::Caller => None,
     }
 }
 
