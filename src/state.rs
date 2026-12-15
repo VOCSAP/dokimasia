@@ -397,7 +397,10 @@ pub fn reconcile(files: &RunFiles) -> Result<Reconciled, Failure> {
 
 #[cfg(windows)]
 mod process {
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_TIMEOUT};
+    use super::Probed;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE, WAIT_TIMEOUT,
+    };
     use windows_sys::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         WaitForSingleObject,
@@ -416,8 +419,9 @@ mod process {
         Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
     }
 
-    /// Creation time (if readable) and liveness of `pid`, or `None` when it cannot be opened.
-    pub fn probe(pid: u32) -> Option<(Option<u64>, bool)> {
+    /// No process of that PID is told apart from a process that cannot be opened, which
+    /// stands for the access being denied.
+    pub fn probe(pid: u32) -> Probed {
         // SAFETY: a failed OpenProcess returns null and is checked; the handle is closed once.
         unsafe {
             let handle = OpenProcess(
@@ -426,50 +430,131 @@ mod process {
                 pid,
             );
             if handle.is_null() {
-                return None;
+                return if GetLastError() == ERROR_INVALID_PARAMETER {
+                    Probed::Gone
+                } else {
+                    Probed::Unreadable
+                };
             }
-            let result = (
-                created(handle),
-                WaitForSingleObject(handle, 0) == WAIT_TIMEOUT,
-            );
+            let result = Probed::Found {
+                created: created(handle),
+                running: WaitForSingleObject(handle, 0) == WAIT_TIMEOUT,
+            };
             CloseHandle(handle);
-            Some(result)
+            result
         }
     }
 }
 
 #[cfg(not(windows))]
 mod process {
+    use super::Probed;
+
     /// No creation time without platform calls: identity falls back to the PID alone.
-    pub fn probe(pid: u32) -> Option<(Option<u64>, bool)> {
-        std::path::Path::new("/proc")
-            .join(pid.to_string())
-            .exists()
-            .then_some((None, true))
+    pub fn probe(pid: u32) -> Probed {
+        if std::path::Path::new("/proc").join(pid.to_string()).exists() {
+            Probed::Found {
+                created: None,
+                running: true,
+            }
+        } else {
+            Probed::Gone
+        }
     }
+}
+
+/// What looking up a PID found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probed {
+    /// No such process.
+    Gone,
+    /// A process that could not be opened, so nothing is known of it.
+    Unreadable,
+    /// `created` is `None` where it could not be read.
+    Found { created: Option<u64>, running: bool },
+}
+
+/// Whether the process an entry recorded still runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Liveness {
+    Alive,
+    Dead,
+    /// Nothing can be told, e.g. the process cannot be opened. Whatever the process holds
+    /// stays held.
+    Unknown,
 }
 
 /// Opaque creation-time stamp of a live process; compares only with values from this function.
 pub fn process_created(pid: u32) -> Option<u64> {
-    process::probe(pid).and_then(|(created, _)| created)
+    match process::probe(pid) {
+        Probed::Found { created, .. } => created,
+        Probed::Gone | Probed::Unreadable => None,
+    }
 }
 
-/// True when `pid` runs and, where both creation times are known, they match, so a reused
-/// PID is not mistaken for it. An unreadable creation time counts as unknown, not as dead.
+/// Whether `pid` is the process that recorded `created`. Where both creation times are
+/// known they must match, so a reused PID is not mistaken for it.
+pub fn liveness(pid: u32, created: Option<u64>) -> Liveness {
+    classify(process::probe(pid), created)
+}
+
+fn classify(probed: Probed, recorded: Option<u64>) -> Liveness {
+    match probed {
+        Probed::Gone => Liveness::Dead,
+        Probed::Unreadable => Liveness::Unknown,
+        Probed::Found { running: false, .. } => Liveness::Dead,
+        Probed::Found {
+            created: actual,
+            running: true,
+        } => match (recorded, actual) {
+            (Some(expected), Some(actual)) if expected == actual => Liveness::Alive,
+            (Some(_), Some(_)) => Liveness::Dead,
+            (Some(_), None) => Liveness::Unknown,
+            (None, _) => Liveness::Alive,
+        },
+    }
+}
+
+/// False only for a process known to be gone: an unknown one still counts.
 pub fn process_alive(pid: u32, created: Option<u64>) -> bool {
-    process::probe(pid).is_some_and(|(actual, running)| {
-        running
-            && match (created, actual) {
-                (Some(expected), Some(actual)) => expected == actual,
-                _ => true,
-            }
-    })
+    liveness(pid, created) != Liveness::Dead
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_process_that_cannot_be_told_is_unknown_and_never_dead() {
+        let found = |created, running| Probed::Found { created, running };
+        let (recorded, other) = (Some(7), Some(8));
+        assert_eq!(classify(Probed::Gone, recorded), Liveness::Dead);
+        assert_eq!(classify(Probed::Unreadable, recorded), Liveness::Unknown);
+        assert_eq!(classify(found(recorded, true), recorded), Liveness::Alive);
+        assert_eq!(classify(found(other, true), recorded), Liveness::Dead);
+        assert_eq!(classify(found(recorded, false), recorded), Liveness::Dead);
+        assert_eq!(classify(found(None, true), recorded), Liveness::Unknown);
+        assert_eq!(classify(found(other, true), None), Liveness::Alive);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_running_a_reused_and_an_ended_process_are_told_apart() {
+        let pid = std::process::id();
+        let created = process_created(pid);
+        assert_eq!(liveness(pid, created), Liveness::Alive);
+        assert_eq!(liveness(pid, created.map(|c| c + 1)), Liveness::Dead);
+
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .unwrap();
+        let (child_pid, child_created) = (child.id(), process_created(child.id()));
+        child.wait().unwrap();
+        assert_eq!(liveness(child_pid, child_created), Liveness::Dead);
+        assert!(!process_alive(child_pid, child_created));
+    }
 
     #[test]
     fn utc_formats_a_known_instant() {

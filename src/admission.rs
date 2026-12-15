@@ -952,6 +952,34 @@ mod tests {
         assert!(!entry(&gates, "reused-pid").exists());
     }
 
+    /// An ordinary user cannot open the System process: nothing is known of the gate that
+    /// names it, and its place is neither counted free nor removed.
+    #[cfg(windows)]
+    #[test]
+    fn a_place_of_a_process_that_cannot_be_opened_stays_a_place() {
+        const SYSTEM: u32 = 4;
+        if state::process_created(SYSTEM).is_some() {
+            eprintln!("skipped: the System process can be opened here");
+            return;
+        }
+        let gates = folder("unreadable-process");
+        fs::create_dir_all(&gates).unwrap();
+        let holder = Holder {
+            protocol_version: PROTOCOL_VERSION,
+            run_id: "unreadable".to_string(),
+            pid: SYSTEM,
+            process_created: Some(1),
+            repository: String::new(),
+            common_dir: PathBuf::new(),
+            work: None,
+            output: None,
+        };
+        contract::write_json_atomic(&entry(&gates, "unreadable"), &holder).unwrap();
+
+        assert_eq!(places(&gates, true).unwrap().len(), 1);
+        assert!(entry(&gates, "unreadable").exists());
+    }
+
     #[test]
     fn where_places_are_not_counted_a_place_runs_as_long_as_gate_lock_is_held() {
         let home = folder("uncounted-running");
