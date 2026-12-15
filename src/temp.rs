@@ -273,26 +273,35 @@ fn make(
     Ok((path, Origin::Provider(Box::new(provider))))
 }
 
-/// Makes the provider root when it is missing. A root under the source, or standing as a link
-/// or junction, is refused: the provider would allocate through it.
+/// Makes the provider root when it is missing. A root under the source is refused, and so is
+/// any link or junction on its path, a parent included: the provider would allocate through
+/// it. Nothing is created before every existing component has been checked.
 fn prepare_root(root: &Path, refuse_under: Option<&Path>) -> Result<(), Failure> {
     refuse_inside(root, refuse_under)?;
+    let mut components: Vec<&Path> = root.ancestors().collect();
+    components.reverse();
+    for component in components {
+        match fs::symlink_metadata(component) {
+            Ok(meta) if is_link(&meta) => {
+                return Err(Failure::new(
+                    ExitCode::Usage,
+                    format!(
+                        "scratch root {}: {} is a link or junction, refused",
+                        root.display(),
+                        component.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
     fs::create_dir_all(root).map_err(|e| {
         Failure::new(
             ExitCode::Environment,
             format!("cannot create the scratch root {}: {e}", root.display()),
         )
-    })?;
-    if fs::symlink_metadata(root).is_ok_and(|meta| is_link(&meta)) {
-        return Err(Failure::new(
-            ExitCode::Usage,
-            format!(
-                "scratch root {}: a link or junction, refused",
-                root.display()
-            ),
-        ));
-    }
-    Ok(())
+    })
 }
 
 /// A folder that outlives the run, created like a work directory and released by `remove`.
@@ -524,13 +533,19 @@ fn invoke(
         let reason = format!("program not found: {}", argv[0].to_string_lossy());
         return Err((reason, Vec::new()));
     };
+    let project = provider.commands.cwd.as_deref().filter(|dir| dir.is_dir());
+    if let Some(project) = project
+        && state::inside_source(&program, project)
+    {
+        let reason = format!(
+            "program {} is inside the project {}: refused, not launched",
+            program.display(),
+            project.display()
+        );
+        return Err((reason, Vec::new()));
+    }
     argv[0] = program.into_os_string();
-    let cwd = provider
-        .commands
-        .cwd
-        .clone()
-        .filter(|dir| dir.is_dir())
-        .unwrap_or(temp);
+    let cwd = project.map_or(temp, Path::to_path_buf);
     let spec = Spec {
         argv,
         cwd,
@@ -715,5 +730,139 @@ mod tests {
     #[test]
     fn first_line_skips_blank_lines() {
         assert_eq!(first_line(b"\n  \nrefused: busy\nmore"), "refused: busy");
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "dokimasia-temp-{}-{nanos}-{name}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A provider that starts in `project` and finds programs only through `path`.
+    fn provider_through(project: &Path, path: &Path) -> Provider {
+        let pathext = ".COM;.EXE;.BAT;.CMD";
+        Provider {
+            commands: ScratchProvider {
+                cwd: Some(project.to_path_buf()),
+                ..ScratchProvider::default()
+            },
+            env: EnvPolicy {
+                set: vec![
+                    ("PATH".into(), path.as_os_str().to_os_string()),
+                    ("PATHEXT".into(), pathext.into()),
+                ],
+                ..EnvPolicy::default()
+            },
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    /// Programs a project could hold, as (file name, bare name that finds it).
+    fn project_programs() -> Vec<(String, String)> {
+        let mut programs = vec![(
+            format!("planted-exe{}", std::env::consts::EXE_SUFFIX),
+            "planted-exe".to_string(),
+        )];
+        if cfg!(windows) {
+            for kind in ["cmd", "bat"] {
+                programs.push((format!("planted-{kind}.{kind}"), format!("planted-{kind}")));
+            }
+        }
+        programs
+    }
+
+    fn plant(dir: &Path) {
+        for (file, _) in project_programs() {
+            let script = "@echo off\r\necho ran> \"%~dp0ran.marker\"\r\n";
+            fs::write(dir.join(file), script).unwrap();
+        }
+    }
+
+    fn refusal(provider: &Provider, program: &OsString) -> String {
+        invoke(
+            provider,
+            std::slice::from_ref(program),
+            None,
+            &Cancel::new(),
+        )
+        .unwrap_err()
+        .0
+    }
+
+    #[test]
+    fn a_program_found_through_an_absolute_path_entry_inside_the_project_is_refused() {
+        let project = folder("project-path");
+        let tools = project.join("node_modules").join(".bin");
+        fs::create_dir_all(&tools).unwrap();
+        plant(&tools);
+        let provider = provider_through(&project, &tools);
+        for (_, bare) in project_programs() {
+            let reason = refusal(&provider, &OsString::from(&bare));
+            assert!(reason.contains("inside the project"), "{bare}: {reason}");
+            assert!(reason.contains("not launched"), "{bare}: {reason}");
+        }
+        assert!(!tools.join("ran.marker").exists());
+    }
+
+    #[test]
+    fn an_absolute_program_path_inside_the_project_is_refused() {
+        let project = folder("project-absolute");
+        plant(&project);
+        let provider = provider_through(&project, &folder("project-absolute-empty"));
+        for (file, _) in project_programs() {
+            let reason = refusal(&provider, &project.join(&file).into_os_string());
+            assert!(reason.contains("inside the project"), "{file}: {reason}");
+        }
+        assert!(!project.join("ran.marker").exists());
+    }
+
+    fn link_dir(link: &Path, target: &Path) {
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "mklink {}", link.display());
+        }
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    #[test]
+    fn a_program_reached_through_a_link_into_the_project_is_refused() {
+        let project = folder("project-linked");
+        plant(&project);
+        let link = folder("project-linked-outside").join("tools");
+        link_dir(&link, &project);
+        let provider = provider_through(&project, &link);
+        for (_, bare) in project_programs() {
+            let reason = refusal(&provider, &OsString::from(&bare));
+            assert!(reason.contains("inside the project"), "{bare}: {reason}");
+        }
+        assert!(!project.join("ran.marker").exists());
+    }
+
+    #[test]
+    fn a_program_outside_the_project_is_not_refused() {
+        let project = folder("project-outside");
+        let tools = folder("project-outside-tools");
+        plant(&tools);
+        let provider = provider_through(&project, &tools);
+        for (_, bare) in project_programs() {
+            let ran = invoke(&provider, &[OsString::from(&bare)], None, &Cancel::new());
+            if let Err((reason, _)) = ran {
+                assert!(!reason.contains("inside the project"), "{bare}: {reason}");
+            }
+        }
     }
 }

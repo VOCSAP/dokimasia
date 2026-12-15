@@ -770,6 +770,35 @@ fn a_provider_root_that_is_a_link_is_refused_before_create() {
 }
 
 #[test]
+fn a_provider_root_below_a_linked_parent_is_refused_and_nothing_is_made_in_its_target() {
+    let (parent, target) = (scratch("root-parent-link"), scratch("root-parent-target"));
+    let made = std::process::Command::new(probe_exe())
+        .args([
+            "scratch-create-link".as_ref(),
+            parent.as_os_str(),
+            target.as_os_str(),
+        ])
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+    let link = PathBuf::from(String::from_utf8(made.stdout).unwrap().trim());
+    let root = link.join("missing").join("scratch-root");
+    let (mut provider, created, _) = recording_provider("root-parent", None, &root);
+    provider.root = Some(root);
+
+    let failure = create(Some(&provider), &parent, LIMIT).unwrap_err();
+
+    assert_eq!(failure.code, ExitCode::Usage, "{}", failure.reason);
+    assert!(
+        failure.reason.contains("link or junction"),
+        "{}",
+        failure.reason
+    );
+    assert!(!created.exists());
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+}
+
+#[test]
 fn a_provider_root_inside_the_source_is_refused_and_not_made() {
     let source = scratch("root-source");
     let root = source.join("scratch-root");
