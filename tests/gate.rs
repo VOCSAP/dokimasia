@@ -1452,7 +1452,8 @@ fn a_config_without_a_gate_step_is_refused_before_any_run_and_doctor_says_so() {
         assert_eq!(ran.code, 2, "{config:?}: {}", ran.envelope);
         let reason = ran.envelope["reason"].as_str().unwrap();
         assert!(reason.contains("[gate].steps"), "{config:?}: {reason}");
-        for made in ["runs", "work", "gate.lock", "gate.lock.json", "admission"] {
+        // The writer of the failure takes the admission transaction, so `admission` exists.
+        for made in ["runs", "work", "gate.lock", "gate.lock.json"] {
             assert!(!bench.home.join(made).exists(), "{config:?}: {made}");
         }
 
@@ -1470,6 +1471,13 @@ fn a_config_without_a_gate_step_is_refused_before_any_run_and_doctor_says_so() {
     bench.configure(&one_step());
     let doctor = bench.run(&["doctor"]);
     assert_eq!(gate_check(&doctor), None);
+
+    let bare = Bench::new("no-step-bare", "");
+    let (code, _) = bare.bare(&["gate", "--no-lot"]);
+    assert_eq!(code, 2);
+    for made in ["runs", "work", "gate.lock", "gate.lock.json", "admission"] {
+        assert!(!bare.home.join(made).exists(), "{made}");
+    }
 }
 
 fn gate_check(doctor: &Ran) -> Option<&Value> {
