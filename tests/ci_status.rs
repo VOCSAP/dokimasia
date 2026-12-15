@@ -130,7 +130,7 @@ impl Bench {
     }
 
     fn run(&self, args: &[&str], with_gh: bool, extra: &[(&str, &str)]) -> Ran {
-        let json = self.home.join("envelope.json");
+        let json = self.home.with_file_name("envelope.json");
         fs::write(&json, "{\"stale\": true}").unwrap();
         let output = self
             .command(with_gh, extra)
@@ -1051,7 +1051,7 @@ fn unwritable_json_destination_leaves_an_error_verdict() {
     let output = bench
         .command(true, &[])
         .arg("--json")
-        .arg(bench.home.join("no-such-dir").join("out.json"))
+        .arg(bench.home.with_file_name("no-such-dir").join("out.json"))
         .args(["ci", "status"])
         .output()
         .unwrap();
@@ -1370,7 +1370,7 @@ fn interrupt(bench: &Bench, count: &str) -> (Vec<String>, Value) {
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
     let pidfile = bench.gh.join("gh.pids");
-    let json = bench.home.join("envelope.json");
+    let json = bench.home.with_file_name("envelope.json");
     let started = Instant::now();
     let output = Command::new(probe_exe())
         .args(["console-events", "clear"])
@@ -1488,7 +1488,7 @@ fn a_ci_status_that_fails_keeps_the_push_count() {
     let output = bench
         .command(true, &[])
         .arg("--json")
-        .arg(bench.home.join("no-such-dir").join("out.json"))
+        .arg(bench.home.with_file_name("no-such-dir").join("out.json"))
         .args(["ci", "status"])
         .output()
         .unwrap();

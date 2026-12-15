@@ -189,7 +189,18 @@ pub(crate) fn cap_keeping_tail(mut lines: Vec<String>, tail: usize) -> Vec<Strin
 
 /// A temporary file `write_atomic` leaves while it writes: `.<name>.<pid>.<n>.tmp`.
 pub(crate) fn is_temporary_name(name: &str) -> bool {
-    name.starts_with('.') && name.ends_with(".tmp")
+    let Some(rest) = name
+        .strip_prefix('.')
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let mut parts = rest.rsplitn(3, '.');
+    let number = |part: Option<&str>| {
+        part.is_some_and(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let (counter, pid, base) = (parts.next(), parts.next(), parts.next());
+    number(counter) && number(pid) && base.is_some_and(|base| !base.is_empty())
 }
 
 /// Writes `bytes` to a sibling temporary file, then renames it over `path`, so a reader
@@ -256,6 +267,23 @@ mod tests {
 
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn only_the_temporary_file_of_an_atomic_write_has_a_temporary_name() {
+        assert!(is_temporary_name(".out.json.4242.0.tmp"));
+        assert!(is_temporary_name("..hidden.4242.17.tmp"));
+        for name in [
+            "out.json",
+            ".gitignore",
+            ".cache.tmp",
+            ".out.json.4242.tmp",
+            ".out.json.x.0.tmp",
+            "..4242.0.tmp",
+            ".out.json.4242.0.tmp.bak",
+        ] {
+            assert!(!is_temporary_name(name), "{name}");
+        }
+    }
 
     /// Removes its files one by one, then the empty directory: no recursive delete.
     struct ScratchDir(PathBuf);

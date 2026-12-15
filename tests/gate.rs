@@ -88,7 +88,7 @@ impl Bench {
     }
 
     fn run_env(&self, args: &[&str], env: &[(&str, &str)]) -> Ran {
-        let json = self.home.join("envelope.json");
+        let json = self.home.with_file_name("envelope.json");
         fs::write(&json, "{\"stale\": true}").unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_dokimasia"))
             .arg("--json")
@@ -955,7 +955,7 @@ fn ctrl_c_stops_the_gate_kills_its_step_tree_and_records_the_cleanup() {
         ),
     )
     .unwrap();
-    let json = bench.home.join("envelope.json");
+    let json = bench.home.with_file_name("envelope.json");
     let started = Instant::now();
     // Its own hidden console: the Ctrl-C reaches the helper and dokimasia, not this test.
     let output = Command::new(probe_exe())
@@ -1154,7 +1154,7 @@ fn project_dir_cased_differently_on_disk_than_in_the_index_runs_its_steps() {
     git(&bench.repo, &["commit", "-q", "-m", "sub project"]);
     fs::rename(&sub, bench.repo.join("moving")).unwrap();
     fs::rename(bench.repo.join("moving"), bench.repo.join("Sub")).unwrap();
-    let json = bench.home.join("envelope.json");
+    let json = bench.home.with_file_name("envelope.json");
     let output = Command::new(env!("CARGO_BIN_EXE_dokimasia"))
         .arg("--json")
         .arg(&json)

@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::config;
 use crate::contract::{self, ExitCode, Failure};
 use crate::lock::{self, Lock};
 use crate::runner::Cancel;
@@ -32,18 +33,6 @@ pub const EXPERIMENTAL: &str = "gate.max_parallel above 1 is experimental: it ne
 const PUBLISH_WAIT: Duration = Duration::from_secs(3);
 
 const PUBLISH_POLL: Duration = Duration::from_millis(20);
-
-/// What `home` holds of its own, by name: `--json` never lands in or over them.
-const INTERNAL: [&str; 8] = [
-    "runs",
-    "admission",
-    "lots",
-    "graph",
-    "mirrors",
-    "gate.lock",
-    "gate.lock.json",
-    "config.toml",
-];
 
 const GATE: &str = "gate";
 
@@ -289,7 +278,7 @@ pub fn admit(
         eprintln!("dokimasia: {EXPERIMENTAL}");
     }
     if let Some(output) = claims.output {
-        refuse_internal(home, &target(output))?;
+        refuse_in_home(home, &target(output))?;
     }
     let deadline = lock::deadline(wait)?;
     let candidate = Candidate {
@@ -369,10 +358,13 @@ pub fn publish_in(
     checked: &mut dyn FnMut(),
 ) -> Result<(), Failure> {
     let target = target(output);
-    refuse_internal(home, &target)?;
+    refuse_in_home(home, &target)?;
+    refuse_lock_in_source(home)?;
     // The transaction is kept through the write: a gate that reserves `output` meanwhile
-    // waits for it, and one that reserved it earlier is read here.
-    let _transaction = match publisher {
+    // waits for it, and one that reserved it earlier is read here. A gate only meets the
+    // destination it reserved itself.
+    let _transaction = publication_transaction(home)?;
+    let own = match &publisher {
         Publisher::Gate(admission) => {
             let reserved = admission.holder.output.as_deref();
             if !reserved.is_some_and(|reserved| folded(reserved) == folded(&target)) {
@@ -381,30 +373,23 @@ pub fn publish_in(
                     format!("{}: this gate did not reserve it", output.display()),
                 ));
             }
-            None
+            Some(admission.holder.run_id.as_str())
         }
-        // A state directory without its transaction file never admitted a gate: there is
-        // nothing to wait for or read, and taking the transaction would create it, perhaps
-        // behind a link.
-        Publisher::Other if !home.join("admission").join(format!("{GATE}.lock")).exists() => None,
-        Publisher::Other => {
-            let transaction = publication_transaction(home)?;
-            let reserved = registered(home)?
-                .into_iter()
-                .find(|holder| holder.claims().any(|claim| overlaps(claim, &target)));
-            if let Some(holder) = reserved {
-                return Err(output_busy(output, &holder.to_string()));
-            }
-            Some(transaction)
-        }
+        Publisher::Other => None,
     };
+    let reserved = registered(home)?.into_iter().find(|holder| {
+        Some(holder.run_id.as_str()) != own && holder.claims().any(|claim| overlaps(claim, &target))
+    });
+    if let Some(holder) = reserved {
+        return Err(output_busy(output, &holder.to_string()));
+    }
     checked();
-    contract::write_atomic(output, bytes).map_err(|e| environment(output, e))
+    contract::write_atomic(&target, bytes).map_err(|e| environment(output, e))
 }
 
-/// Where a file may not be written: the places, records, locks and stores of `home`, and
-/// the temporary file of another writer.
-fn refuse_internal(home: &Path, target: &Path) -> Result<(), Failure> {
+/// Where a file may not be written: the state directory, whatever it holds, and the
+/// temporary file of another writer.
+fn refuse_in_home(home: &Path, target: &Path) -> Result<(), Failure> {
     let name = target.file_name().and_then(|name| name.to_str());
     if name.is_some_and(contract::is_temporary_name) {
         return Err(Failure::new(
@@ -412,19 +397,31 @@ fn refuse_internal(home: &Path, target: &Path) -> Result<(), Failure> {
             format!("{}: the name is a temporary file's", target.display()),
         ));
     }
-    let inside = INTERNAL
-        .into_iter()
-        .find(|internal| folded(target).starts_with(folded(&temp::resolved(&home.join(internal)))));
-    match inside {
-        Some(internal) => Err(Failure::new(
+    if folded(target).starts_with(folded(&temp::resolved(home))) {
+        return Err(Failure::new(
             ExitCode::Usage,
             format!(
-                "{}: inside {internal} of the state directory, which holds dokimasia's own files",
-                target.display()
+                "{}: inside the state directory {}, which holds dokimasia's own files",
+                target.display(),
+                home.display()
             ),
-        )),
-        None => Ok(()),
+        ));
     }
+    Ok(())
+}
+
+/// Taking the transaction creates its folder and file: not where that lands in a checkout.
+fn refuse_lock_in_source(home: &Path) -> Result<(), Failure> {
+    let cwd = std::env::current_dir().map_err(|e| environment(home, e))?;
+    let config = config::discover(&cwd).ok();
+    let clients: Vec<&Path> = [
+        Some(cwd.as_path()),
+        config.as_deref().and_then(Path::parent),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    state::refuse_home_in_source(home, &clients)
 }
 
 /// The transaction, waited for at most `PUBLISH_WAIT`.

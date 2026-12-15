@@ -66,7 +66,7 @@ impl Bench {
     /// Exit code and the `--json` envelope. A stale file sits at that path beforehand, so
     /// a command that writes nothing is caught.
     fn run(&self, args: &[&str]) -> (i32, Value) {
-        let json = self.home.join("envelope.json");
+        let json = self.home.with_file_name("envelope.json");
         fs::write(&json, "{\"stale\": true}").unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_dokimasia"))
             .arg("--json")
@@ -382,7 +382,7 @@ fn interrupt_doctor(name: &str, flag: &str, events: &str, report: &[&str]) {
         pidfile.display().to_string(),
     );
     let bench = Bench::new(name, ".", &config);
-    let json = bench.home.join("envelope.json");
+    let json = bench.home.with_file_name("envelope.json");
     let started = Instant::now();
     // Its own hidden console: the events reach the helper and dokimasia, not this test.
     let output = Command::new(&probe)
@@ -440,7 +440,7 @@ fn git_and_dokimasia_variables_never_reach_a_probe() {
          [[toolchain]]\nname = \"home\"\nprobe = [{probe:?}, \"env\", \"DOKIMASIA_HOME\"]\nmatches = \"^<unset>$\"\n"
     );
     let bench = Bench::new("reserved-env", ".", &config);
-    let json = bench.home.join("envelope.json");
+    let json = bench.home.with_file_name("envelope.json");
     let output = Command::new(env!("CARGO_BIN_EXE_dokimasia"))
         .arg("--json")
         .arg(&json)

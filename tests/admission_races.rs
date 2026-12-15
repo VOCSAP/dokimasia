@@ -318,13 +318,26 @@ fn a_refused_gate_writes_nothing_where_an_unannounced_gate_reserved_its_output()
 /// moment it has written it; the other gate reserves it before or after, never between.
 #[test]
 fn a_writer_that_found_the_output_free_keeps_it_until_it_has_written() {
-    let bench = Bench::new("writer-first");
-    let home = scratch("writer-first-home");
-    let out = scratch("writer-first-out").join("out.json");
+    writer_keeps_the_output("writer-first", true);
+}
+
+/// The same in a state directory that never admitted a gate, so has no transaction file yet.
+#[test]
+fn a_writer_in_a_new_state_directory_keeps_the_output_just_the_same() {
+    writer_keeps_the_output("writer-fresh", false);
+}
+
+fn writer_keeps_the_output(name: &str, admitted_before: bool) {
+    let bench = Bench::new(name);
+    let home = scratch(&format!("{name}-home"));
+    let out = scratch(&format!("{name}-out")).join("out.json");
     let (arrived, arrived_rx) = mpsc::channel();
-    // A state directory that has admitted a gate before has its transaction file.
-    let earlier = scratch("writer-first-earlier").join("out.json");
-    drop(reserve(&home, &common_dir(&bench), &earlier, None).unwrap());
+    if admitted_before {
+        let earlier = scratch(&format!("{name}-earlier")).join("out.json");
+        drop(reserve(&home, &common_dir(&bench), &earlier, None).unwrap());
+    } else {
+        assert!(!home.join("admission").exists());
+    }
 
     thread::scope(|scope| {
         // Dropped with the closure, so a failed assertion frees the writer instead of
@@ -396,15 +409,20 @@ fn a_writer_overwrites_nothing_that_belongs_to_another_run_or_to_the_state_direc
     held.claim_work(&work, &Cancel::new()).unwrap();
 
     let alias = PathBuf::from(reserved.to_str().unwrap().to_uppercase());
-    for (name, path) in [
-        ("the output of a gate", &reserved),
-        ("the same output in other letters", &alias),
-        ("a file in a work directory of a gate", &in_work),
-        ("a run record", &state),
-        ("a temporary file", &out.join(".other.json.1.2.tmp")),
+    for (name, path, why) in [
+        ("the output of a gate", &reserved, "[output]"),
+        ("the same output in other letters", &alias, "[output]"),
+        ("a file in a work directory of a gate", &in_work, "[output]"),
+        ("a run record", &state, "inside the state directory"),
+        (
+            "a temporary file",
+            &out.join(".other.json.1.2.tmp"),
+            "temporary file's",
+        ),
     ] {
-        let result = admission::publish_in(&home, path, Publisher::Other, b"intruder", &mut || {});
-        assert!(result.is_err(), "{name} was written");
+        let refused = admission::publish_in(&home, path, Publisher::Other, b"intruder", &mut || {})
+            .expect_err(name);
+        assert!(refused.reason.contains(why), "{name}: {}", refused.reason);
     }
     assert_eq!(fs::read_to_string(&reserved).unwrap(), "reserved");
     assert!(!in_work.exists());
@@ -419,4 +437,168 @@ fn a_writer_overwrites_nothing_that_belongs_to_another_run_or_to_the_state_direc
         "another writer's",
         "the temporary file of another writer is left alone"
     );
+}
+
+/// A gate writes the output it reserved under the transaction like any other writer, and
+/// nothing else.
+#[test]
+fn a_gate_writes_its_reserved_output_under_the_transaction_and_nothing_else() {
+    let (bench, other) = (Bench::new("gate-writes"), Bench::new("gate-writes-other"));
+    let home = scratch("gate-writes-home");
+    let out = scratch("gate-writes-out").join("out.json");
+    let mut held = reserve(&home, &common_dir(&bench), &out, None).unwrap();
+    held.announce().unwrap();
+
+    let elsewhere = scratch("gate-writes-elsewhere").join("out.json");
+    let refused =
+        admission::publish_in(&home, &elsewhere, Publisher::Gate(&held), b"x", &mut || {})
+            .unwrap_err();
+    assert!(
+        refused.reason.contains("did not reserve"),
+        "{}",
+        refused.reason
+    );
+    assert!(!elsewhere.exists());
+
+    let mut meanwhile = None;
+    admission::publish_in(&home, &out, Publisher::Gate(&held), b"own", &mut || {
+        let probe = scratch("gate-writes-probe").join("out.json");
+        meanwhile = reserve(&home, &common_dir(&other), &probe, None)
+            .err()
+            .map(|failure| failure.reason);
+    })
+    .unwrap();
+    let reason = meanwhile.expect("another gate was admitted while the gate wrote");
+    assert!(reason.contains("[admission]"), "{reason}");
+    assert_eq!(fs::read_to_string(&out).unwrap(), "own");
+}
+
+/// The destination of a gate that another run holds is not written, whoever asks.
+#[test]
+fn a_gate_does_not_write_where_another_run_holds_the_output() {
+    let bench = Bench::new("gate-clash");
+    let home = scratch("gate-clash-home");
+    let out = scratch("gate-clash-out").join("out.json");
+    fs::write(&out, "sentinel").unwrap();
+    let mut held = reserve(&home, &common_dir(&bench), &out, None).unwrap();
+    held.announce().unwrap();
+    let pid = std::process::id();
+    let forged = serde_json::json!({
+        "protocol_version": 1,
+        "run_id": "forged",
+        "pid": pid,
+        "process_created": dokimasia::state::process_created(pid),
+        "repository": "other",
+        "common_dir": "other",
+        "work": null,
+        "output": dokimasia::temp::resolved_write_target(&out),
+    });
+    let gates = home.join("admission").join("gates");
+    fs::write(gates.join("forged.json"), forged.to_string()).unwrap();
+
+    let refused =
+        admission::publish_in(&home, &out, Publisher::Gate(&held), b"own", &mut || {}).unwrap_err();
+
+    assert!(refused.reason.contains("[output]"), "{}", refused.reason);
+    assert!(refused.reason.contains("forged"), "{}", refused.reason);
+    assert_eq!(fs::read_to_string(&out).unwrap(), "sentinel");
+}
+
+/// Places that cannot be read are no places to pass over, transaction file or not.
+#[test]
+fn a_writer_finding_the_places_unreadable_writes_nothing() {
+    let home = scratch("unreadable-home");
+    let out = scratch("unreadable-out").join("out.json");
+    let gates = home.join("admission").join("gates");
+    fs::create_dir_all(&gates).unwrap();
+    fs::write(
+        gates.join("r.json"),
+        r#"{"protocol_version":99,"run_id":"r"}"#,
+    )
+    .unwrap();
+
+    let refused =
+        admission::publish_in(&home, &out, Publisher::Other, b"x", &mut || {}).unwrap_err();
+
+    assert!(refused.reason.contains("protocol"), "{}", refused.reason);
+    assert!(!out.exists());
+}
+
+fn link(link: &Path, target: &Path) {
+    let made = Command::new(probe_exe())
+        .arg("link")
+        .arg(link)
+        .arg(target)
+        .status()
+        .unwrap();
+    assert!(made.success(), "{}", link.display());
+}
+
+/// What was allowed is what is written: a link on the way that is pointed elsewhere between
+/// the check and the write changes nothing.
+#[test]
+fn the_write_lands_where_it_was_allowed_whatever_a_link_becomes_meanwhile() {
+    let home = scratch("retarget-home");
+    let top = scratch("retarget");
+    let (allowed, elsewhere, alias) = (
+        top.join("allowed"),
+        top.join("elsewhere"),
+        top.join("alias"),
+    );
+    fs::create_dir(&allowed).unwrap();
+    fs::create_dir(&elsewhere).unwrap();
+    link(&alias, &allowed);
+
+    admission::publish_in(
+        &home,
+        &alias.join("out.json"),
+        Publisher::Other,
+        b"bytes",
+        &mut || {
+            fs::remove_dir(&alias).unwrap();
+            link(&alias, &elsewhere);
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        fs::read_to_string(allowed.join("out.json")).unwrap(),
+        "bytes"
+    );
+    assert!(!elsewhere.join("out.json").exists());
+}
+
+/// The state directory holds dokimasia's own files: nothing is exported into it, whatever the
+/// name, the folder or the link on the way.
+#[test]
+fn nothing_is_exported_into_the_state_directory() {
+    let home = scratch("in-home");
+    for folder in ["hooks", "work", "runs"] {
+        fs::create_dir(home.join(folder)).unwrap();
+    }
+    let top = scratch("in-home-links");
+    let alias = top.join("alias");
+    link(&alias, &home.join("runs"));
+
+    for (name, path) in [
+        ("the state directory itself", home.clone()),
+        ("hooks", home.join("hooks").join("state.json")),
+        ("work", home.join("work").join("out.json")),
+        ("a folder to come", home.join("fresh").join("out.json")),
+        ("a link to runs", alias.join("out.json")),
+    ] {
+        let refused = admission::publish_in(&home, &path, Publisher::Other, b"x", &mut || {})
+            .expect_err(name);
+        assert_eq!(refused.code, dokimasia::contract::ExitCode::Usage, "{name}");
+        assert!(
+            refused.reason.contains("inside the state directory"),
+            "{name}: {}",
+            refused.reason
+        );
+    }
+
+    for folder in ["hooks", "work", "runs"] {
+        assert!(entries(&home.join(folder)).is_empty(), "{folder}");
+    }
+    assert!(!home.join("fresh").exists());
 }
