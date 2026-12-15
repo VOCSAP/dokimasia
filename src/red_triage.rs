@@ -13,6 +13,9 @@ use crate::replay::{self, Status, Verdict};
 use crate::runner::{Outcome, Run};
 use crate::{battery, bun_log};
 
+pub mod process;
+pub mod runs;
+
 static ERRORS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*\d+ errors?$").unwrap());
 
 /// The cap of the replay producer.
