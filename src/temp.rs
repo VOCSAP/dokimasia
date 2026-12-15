@@ -745,7 +745,6 @@ mod tests {
         dir
     }
 
-    /// A provider that starts in `project` and finds programs only through `path`.
     fn provider_through(project: &Path, path: &Path) -> Provider {
         let pathext = ".COM;.EXE;.BAT;.CMD";
         Provider {
@@ -764,7 +763,6 @@ mod tests {
         }
     }
 
-    /// Programs a project could hold, as (file name, bare name that finds it).
     fn project_programs() -> Vec<(String, String)> {
         let mut programs = vec![(
             format!("planted-exe{}", std::env::consts::EXE_SUFFIX),
