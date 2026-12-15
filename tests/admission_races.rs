@@ -536,13 +536,13 @@ fn a_folder_replaced_before_it_is_claimed_is_not_claimed() {
     let root = scratch("replaced-root");
     let (bench, other) = (Bench::new("replaced"), Bench::new("replaced-other"));
     let mut gate = admit_work(&home, &bench, "gate", None, None).unwrap();
-    let found = WorkDir::obtain_reserved(&root, "handed", None).unwrap();
+    let mut found = WorkDir::obtain_reserved(&root, "handed", None).unwrap();
     let handed = found.path().to_path_buf();
     fs::rename(&handed, root.join("moved")).unwrap();
     fs::create_dir(&handed).unwrap();
     fs::write(handed.join("sentinel"), "another gate's").unwrap();
 
-    let refused = gate.claim_work(&found, &Cancel::new()).unwrap_err();
+    let refused = gate.claim_work(&mut found, &Cancel::new()).unwrap_err();
 
     assert!(
         refused.reason.contains("gate busy [work]"),
@@ -555,6 +555,27 @@ fn a_folder_replaced_before_it_is_claimed_is_not_claimed() {
         "another gate's"
     );
     admit_work(&home, &other, "other", Some(&handed), None).unwrap();
+    assert_folder_not_held(&root.join("moved"));
+}
+
+/// Nothing keeps a folder open once the claim answered: it can be removed and made again.
+fn assert_folder_not_held(folder: &Path) {
+    fs::remove_dir(folder).unwrap();
+    fs::create_dir(folder).unwrap();
+}
+
+/// The caller keeps the folder it obtained after the claim, which holds no handle on it.
+#[test]
+fn a_folder_is_open_only_while_it_is_claimed() {
+    let home = scratch("closed-home");
+    let root = scratch("closed-root");
+    let bench = Bench::new("closed");
+    let mut gate = admit_work(&home, &bench, "gate", None, None).unwrap();
+    let mut found = WorkDir::obtain_reserved(&root, "handed", None).unwrap();
+
+    gate.claim_work(&mut found, &Cancel::new()).unwrap();
+
+    assert_folder_not_held(found.path());
 }
 
 /// A claim whose entry cannot be rewritten leaves the gate holding what it held before.
@@ -568,11 +589,12 @@ fn a_claim_that_cannot_be_written_holds_nothing() {
     let mut readonly = fs::metadata(&entry).unwrap().permissions();
     readonly.set_readonly(true);
     fs::set_permissions(&entry, readonly).unwrap();
-    let found = WorkDir::obtain_reserved(&root, "handed", None).unwrap();
+    let mut found = WorkDir::obtain_reserved(&root, "handed", None).unwrap();
 
-    assert!(gate.claim_work(&found, &Cancel::new()).is_err());
+    assert!(gate.claim_work(&mut found, &Cancel::new()).is_err());
 
     admit_work(&home, &other, "other", Some(found.path()), None).unwrap();
+    assert_folder_not_held(found.path());
 }
 
 /// A candidate that meets an admission in progress gets no place and no run id from it, and
@@ -630,24 +652,34 @@ fn assert_place_given_back(bench: &Bench) {
 }
 
 /// Fault at the reservation of the run id: the state file of an id appears between the
-/// listing of the run files and its creation, and the id is not given twice.
+/// listing of the run files and its creation, and the id is not given twice. The file of
+/// the other writer is left as it is, while the gate runs and once it gave its place back.
 #[test]
 fn an_id_reserved_by_another_while_the_generator_runs_is_not_given_twice() {
     let home = scratch("reserve-race-home");
     let bench = Bench::new("reserve-race");
-    let runs = home.join("runs");
+    let taken = home.join("runs").join("taken.state.json");
     let mut offered = ["taken", "free"].into_iter();
 
     let admitted = admit_one(&home, &bench, &mut || {
         let id = offered.next().unwrap();
         if id == "taken" {
-            fs::write(runs.join("taken.state.json"), "").unwrap();
+            fs::write(&taken, "reserved by another writer").unwrap();
         }
         id.to_string()
     })
     .unwrap();
 
     assert_eq!(admitted.run_id(), "free");
+    assert_eq!(
+        fs::read_to_string(&taken).unwrap(),
+        "reserved by another writer"
+    );
+    drop(admitted);
+    assert_eq!(
+        fs::read_to_string(&taken).unwrap(),
+        "reserved by another writer"
+    );
 }
 
 /// Fault at the publication of the place, with another candidate meanwhile: the failed gate
@@ -1071,7 +1103,7 @@ fn a_writer_overwrites_nothing_that_belongs_to_another_run_or_to_the_state_direc
     let bench = Bench::new("writer-targets");
     let home = scratch("writer-targets-home");
     let out = scratch("writer-targets-out");
-    let obtained =
+    let mut obtained =
         WorkDir::obtain_reserved(&scratch("writer-targets-work"), "claimed", None).unwrap();
     let work = obtained.path().to_path_buf();
     fs::create_dir(work.join("sub")).unwrap();
@@ -1085,7 +1117,7 @@ fn a_writer_overwrites_nothing_that_belongs_to_another_run_or_to_the_state_direc
     fs::write(&temporary, "another writer's").unwrap();
     let mut held = reserve(&home, &common_dir(&bench), &reserved, None).unwrap();
     held.announce().unwrap();
-    held.claim_work(&obtained, &Cancel::new()).unwrap();
+    held.claim_work(&mut obtained, &Cancel::new()).unwrap();
 
     let alias = PathBuf::from(reserved.to_str().unwrap().to_uppercase());
     for (name, path, why) in [

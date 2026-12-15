@@ -573,16 +573,30 @@ mod tests {
         assert!(places_check(places(2), true).is_none());
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn several_places_on_windows_are_no_warning_at_all() {
-        let text = "[gate]\nmax_parallel = 3";
+    /// The report of a user config that allows `count` gates at once.
+    fn report_for_places(count: u32) -> Report {
+        let text = format!("[gate]\nmax_parallel = {count}");
         let user = UserSource::Loaded(user_config::Loaded {
             path: PathBuf::from("/state/config.toml"),
             config: user_config::parse(text.as_bytes()).unwrap(),
         });
-        let report = run(Ok(None), &user, &fake(&[], vec![]));
+        run(Ok(None), &user, &fake(&[], vec![]))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn several_places_on_windows_are_no_warning_at_all() {
+        let report = report_for_places(3);
         assert!(report.checks.iter().all(|c| c.name != "gate places"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn several_places_off_windows_fail_the_report() {
+        let report = report_for_places(2);
+        let places = by_name(&report, "gate places");
+        assert!(!places.ok && !places.warn, "{places:?}");
+        assert_eq!(report.exit_code(), ExitCode::Environment);
     }
 
     #[test]
