@@ -1,5 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -126,6 +127,9 @@ pub fn run(
         probe,
         &mut checks,
     );
+    if let UserSource::Loaded(l) = user {
+        checks.extend(places_check(l.config.places(), cfg!(windows)));
+    }
     Report {
         checks,
         invalid_config,
@@ -208,6 +212,19 @@ fn check(name: &str, ok: bool, detail: impl Into<String>) -> Check {
         warn: false,
         detail: detail.into(),
     }
+}
+
+/// Several places are only taken where a place is tied to its process, which is Windows.
+fn places_check(places: NonZeroU32, counted: bool) -> Option<Check> {
+    (places.get() > 1 && !counted).then(|| {
+        check(
+            "gate places",
+            false,
+            format!(
+                "max_parallel = {places}: more than one place needs Windows, the gate refuses it"
+            ),
+        )
+    })
 }
 
 fn warning(name: &str, detail: impl Into<String>) -> Check {
@@ -539,6 +556,33 @@ mod tests {
         );
         assert!(provider.detail.contains("/state/config.toml"));
         assert!(r.checks.iter().all(|c| c.name != "scratch create"));
+    }
+
+    #[test]
+    fn several_places_off_windows_fail_the_check_and_one_place_says_nothing() {
+        let places = |count: u32| NonZeroU32::new(count).unwrap();
+        let refused = places_check(places(2), false).expect("a check");
+        assert!(!refused.ok && !refused.warn, "{refused:?}");
+        assert!(
+            refused.detail.contains("needs Windows"),
+            "{}",
+            refused.detail
+        );
+        assert!(refused.detail.contains("refuses it"), "{}", refused.detail);
+        assert!(places_check(places(1), false).is_none());
+        assert!(places_check(places(2), true).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn several_places_on_windows_are_no_warning_at_all() {
+        let text = "[gate]\nmax_parallel = 3";
+        let user = UserSource::Loaded(user_config::Loaded {
+            path: PathBuf::from("/state/config.toml"),
+            config: user_config::parse(text.as_bytes()).unwrap(),
+        });
+        let report = run(Ok(None), &user, &fake(&[], vec![]));
+        assert!(report.checks.iter().all(|c| c.name != "gate places"));
     }
 
     #[test]
