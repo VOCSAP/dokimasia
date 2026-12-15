@@ -7,12 +7,12 @@
   "plugins": [
     {
       "name": "dokimasia-windows-x64",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "description": "Deterministic verification runs for coding agents.",
       "source": {
         "source": "archive",
-        "url": "https://github.com/VOCSAP/dokimasia/releases/download/v0.1.0/dokimasia-0.1.0-windows-x64.zip",
-        "sha256": "e013bb0bca02fb776ce49ba3110eb014f567b2081094973205041bb223e6220a"
+        "url": "https://github.com/VOCSAP/dokimasia/releases/download/v0.1.1/dokimasia-0.1.1-windows-x64.zip",
+        "sha256": "408675abca2b89d8c05016c7689aa105f1cff4915947af20a078c3dad72ad40d"
       }
     }
   ]
