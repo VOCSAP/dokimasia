@@ -230,6 +230,64 @@ fn a_gate_that_cannot_claim_the_folder_it_was_handed_removes_nothing() {
     assert!(command.ends_with(given.to_str().unwrap()), "{command}");
 }
 
+/// A provider that hands one folder out twice, which no conforming provider does: the gate
+/// that fails to claim it removes nothing of the files the other gate works on in it.
+#[test]
+fn a_gate_handed_a_folder_another_gate_works_in_leaves_what_that_gate_wrote() {
+    let flags = scratch("same-folder-flags");
+    let (given, arrived, release, removed, release_b) = (
+        flags.join("given"),
+        flags.join("arrived"),
+        flags.join("release"),
+        flags.join("removed.log"),
+        flags.join("release-b"),
+    );
+    let text = |path: &Path| path.to_str().unwrap().to_string();
+    let first_bench = Bench::new("same-folder-a");
+    let second_bench = Bench::with_step("same-folder-b", &["wait-file", &text(&release_b), "60"]);
+    let second_bench = Bench {
+        repo: second_bench.repo,
+        home: first_bench.home.clone(),
+    };
+    first_bench.provide(
+        &[
+            "scratch-create-held",
+            &text(&given),
+            &text(&arrived),
+            &text(&release),
+        ],
+        &["scratch-remove-count", &text(&removed)],
+    );
+
+    let mut first = first_bench.spawn(&["gate", "--no-lot"]);
+    let first_id = announced(&mut first);
+    wait_for(&arrived);
+    let mut second = second_bench.spawn(&["gate", "--no-lot"]);
+    announced(&mut second);
+    let sentinel = given.join("repo").join("a.txt");
+    wait_for(&sentinel);
+    let written = fs::read(&sentinel).unwrap();
+
+    fs::write(&release, "").unwrap();
+    let ended = first.wait_with_output().unwrap();
+    let report = String::from_utf8_lossy(&ended.stdout);
+    assert_eq!(ended.status.code(), Some(5), "{report}");
+    assert!(report.contains("[work]"), "{report}");
+    assert!(!removed.exists(), "the provider removed the folder");
+    assert_eq!(fs::read(&sentinel).unwrap(), written);
+    let cleanup = &first_bench.state(&first_id)["cleanup"];
+    assert_eq!(cleanup["status"], "left", "{cleanup}");
+
+    fs::write(&release_b, "").unwrap();
+    assert_eq!(second.wait().unwrap().code(), Some(0));
+    let removals = fs::read_to_string(&removed).unwrap();
+    assert_eq!(removals.lines().count(), 1, "{removals}");
+    assert_eq!(
+        fs::canonicalize(removals.trim()).unwrap(),
+        fs::canonicalize(&given).unwrap()
+    );
+}
+
 /// Several places are said to be experimental when a gate is admitted, one place says nothing.
 #[test]
 fn a_gate_admitted_among_several_places_says_they_are_experimental() {

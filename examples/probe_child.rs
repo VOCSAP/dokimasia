@@ -669,14 +669,19 @@ fn main() {
             let target = Path::new(&rest[1]);
             fs::rename(target, trash.join(unique("trashed"))).expect("move to trash");
         }
-        // `<dir> <arrived> <release>`: creates `dir`, tells it is there by writing `arrived`,
-        // and prints `dir` only once `release` exists.
+        // `<dir> <arrived> <release>`: always answers `dir`, a folder it hands out again at
+        // every call. The first call tells it is there by writing `arrived` and answers only
+        // once `release` exists; the others answer at once.
         "scratch-create-held" => {
             let dir = Path::new(&rest[0]);
             fs::create_dir_all(dir).expect("scratch dir");
-            fs::write(&rest[1], "").expect("arrived");
+            let first = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&rest[1])
+                .is_ok();
             let deadline = Instant::now() + Duration::from_secs(60);
-            while !Path::new(&rest[2]).exists() && Instant::now() < deadline {
+            while first && !Path::new(&rest[2]).exists() && Instant::now() < deadline {
                 sleep(Duration::from_millis(20));
             }
             println!("{}", dir.display());
