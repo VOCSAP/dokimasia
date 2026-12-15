@@ -1,0 +1,31 @@
+schema = 1
+requires = ">=0.1, <0.2"
+pin = "0.1.0"
+
+[[toolchain]]
+name = "rustc"
+probe = ["rustc", "+1.100.1", "--version"]
+matches = "^rustc 1\\.100\\.1 "
+
+[env]
+purge_exact = ["CARGO_TARGET_DIR", "RUSTUP_TOOLCHAIN"]
+set ={ CARGO_BUILD_JOBS = "12", RUST_TEST_THREADS = "12" }
+
+[gate]
+timeout_min = 30
+
+[[gate.steps]]
+name = "build examples"
+argv = ["cargo", "+1.100.1", "build", "--examples"]
+
+[[gate.steps]]
+name = "tests"
+argv = ["cargo", "+1.100.1", "test", "--locked"]
+
+[[gate.steps]]
+name = "clippy"
+argv = ["cargo", "+1.100.1", "clippy", "--all-targets", "--", "-D", "warnings"]
+
+[[gate.steps]]
+name = "fmt"
+argv = ["cargo", "+1.100.1", "fmt", "--check"]

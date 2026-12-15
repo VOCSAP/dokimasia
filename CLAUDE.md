@@ -14,8 +14,14 @@ commandes `lot`, `gate`, `mutate`, `mirror`, `affected`, `ci`, `doctor` et `sche
 le plugin Claude Code sous `plugin/`. Le plugin n'est empaqueté que pour Windows
 x64 (`scripts/package-plugin.sh`).
 
-Build et vérifications, à lancer avec un `TEMP`, `TMP`, `TMPDIR` et un
-`CARGO_TARGET_DIR` jetables (les tests ne suppriment jamais leurs dossiers) :
+La suite complète passe par `dokimasia gate` (config : `dokimasia.toml`) : elle
+tourne dans un clone jetable et ses quatre étapes sont celles ci-dessous. Le
+`pin` du fichier est une égalité stricte avec la version du binaire : un
+changement de version du CLI demande de le mettre à jour.
+
+Les commandes ciblées restent pour les developers, à lancer avec un `TEMP`,
+`TMP`, `TMPDIR` et un `CARGO_TARGET_DIR` jetables (les tests ne suppriment
+jamais leurs dossiers) :
 
 ```sh
 cargo +1.100.1 build --examples
