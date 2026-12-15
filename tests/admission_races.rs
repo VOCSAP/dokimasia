@@ -605,6 +605,222 @@ fn a_candidate_meeting_an_admission_in_progress_gets_neither_its_id_nor_a_place(
     assert_eq!(admit(&second).unwrap().run_id(), "same");
 }
 
+fn admit_one(
+    home: &Path,
+    bench: &Bench,
+    next_run_id: &mut dyn FnMut() -> String,
+) -> Result<Box<Admission>, dokimasia::contract::Failure> {
+    admission::admit(
+        home,
+        &common_dir(bench),
+        &Claims::default(),
+        NonZeroU32::new(2).unwrap(),
+        None,
+        &Cancel::new(),
+        next_run_id,
+    )
+}
+
+/// What a gate that failed leaves behind: no place that a later admission would count, and
+/// a place that is free for it.
+fn assert_place_given_back(bench: &Bench) {
+    admit_one(&bench.home, bench, &mut || "next".to_string()).unwrap();
+    let gates = bench.home.join("admission").join("gates");
+    assert!(entries(&gates).is_empty(), "{:?}", entries(&gates));
+}
+
+/// Fault at the reservation of the run id: the state file of an id appears between the
+/// listing of the run files and its creation, and the id is not given twice.
+#[test]
+fn an_id_reserved_by_another_while_the_generator_runs_is_not_given_twice() {
+    let home = scratch("reserve-race-home");
+    let bench = Bench::new("reserve-race");
+    let runs = home.join("runs");
+    let mut offered = ["taken", "free"].into_iter();
+
+    let admitted = admit_one(&home, &bench, &mut || {
+        let id = offered.next().unwrap();
+        if id == "taken" {
+            fs::write(runs.join("taken.state.json"), "").unwrap();
+        }
+        id.to_string()
+    })
+    .unwrap();
+
+    assert_eq!(admitted.run_id(), "free");
+}
+
+/// Fault at the publication of the place, with another candidate meanwhile: the failed gate
+/// still holds the transaction, so the other gets no place, and the id is given back.
+#[test]
+fn a_place_that_cannot_be_published_counts_for_nobody_and_gives_its_id_back() {
+    let home = scratch("holder-fault-home");
+    let (first, second) = (Bench::new("holder-fault-a"), Bench::new("holder-fault-b"));
+    let mut same = || "same".to_string();
+    let mut in_progress = admit_one(&home, &first, &mut same).unwrap();
+    let entry = home.join("admission").join("gates").join("same.json");
+    fs::create_dir(&entry).unwrap();
+
+    assert!(in_progress.announce().is_err());
+
+    let refused = admit_one(&home, &second, &mut same)
+        .err()
+        .expect("admitted");
+    assert!(
+        refused.reason.contains("gate busy [admission]"),
+        "{}",
+        refused.reason
+    );
+    drop(in_progress);
+    fs::remove_dir(&entry).unwrap();
+    assert_eq!(
+        admit_one(&home, &second, &mut same).unwrap().run_id(),
+        "same"
+    );
+}
+
+/// A gate whose provider has not answered yet, with its run id, the folder the provider
+/// gives and the log of its removals.
+struct Waiting {
+    gate: Child,
+    run_id: String,
+    release: PathBuf,
+    given: PathBuf,
+    removed: PathBuf,
+}
+
+impl Waiting {
+    fn start(bench: &Bench, name: &str) -> Waiting {
+        let flags = scratch(name);
+        let (given, arrived, release, removed) = (
+            flags.join("given"),
+            flags.join("arrived"),
+            flags.join("release"),
+            flags.join("removed.log"),
+        );
+        let text = |path: &Path| path.to_str().unwrap().to_string();
+        bench.provide(
+            &[
+                "scratch-create-held",
+                &text(&given),
+                &text(&arrived),
+                &text(&release),
+            ],
+            &["scratch-remove-count", &text(&removed)],
+        );
+        let mut gate = bench.spawn(&["gate", "--no-lot"]);
+        let run_id = announced(&mut gate);
+        wait_for(&arrived);
+        Waiting {
+            gate,
+            run_id,
+            release,
+            given,
+            removed,
+        }
+    }
+
+    fn file(&self, bench: &Bench, relative: &str) -> PathBuf {
+        bench.home.join(relative.replace("<id>", &self.run_id))
+    }
+
+    fn finish(self) -> std::process::Output {
+        fs::write(&self.release, "").unwrap();
+        self.gate.wait_with_output().unwrap()
+    }
+}
+
+/// Fault at the run state, written once the folder is claimed: the gate starts nothing,
+/// removes the folder it holds, once, and gives its place back.
+#[test]
+fn a_gate_that_cannot_write_its_run_state_starts_nothing() {
+    let bench = Bench::new("fault-state");
+    let waiting = Waiting::start(&bench, "fault-state-flags");
+    let state = waiting.file(&bench, "runs/<id>.state.json");
+    fs::remove_file(&state).unwrap();
+    fs::create_dir(&state).unwrap();
+    let (given, removed) = (waiting.given.clone(), waiting.removed.clone());
+
+    let output = waiting.finish();
+
+    assert_ne!(output.status.code(), Some(0));
+    let removals = fs::read_to_string(&removed).unwrap();
+    assert_eq!(removals.lines().count(), 1, "{removals}");
+    assert!(entries(&given).is_empty());
+    assert!(state.is_dir());
+    assert_place_given_back(&bench);
+}
+
+/// Fault at the claim of the folder: the entry of the place cannot be rewritten, so the
+/// gate does not hold the folder, starts nothing and removes nothing.
+#[test]
+fn a_gate_whose_folder_claim_cannot_be_written_starts_nothing() {
+    let bench = Bench::new("fault-claim");
+    let waiting = Waiting::start(&bench, "fault-claim-flags");
+    let entry = waiting.file(&bench, "admission/gates/<id>.json");
+    let mut readonly = fs::metadata(&entry).unwrap().permissions();
+    readonly.set_readonly(true);
+    fs::set_permissions(&entry, readonly).unwrap();
+    let (given, removed, run_id) = (
+        waiting.given.clone(),
+        waiting.removed.clone(),
+        waiting.run_id.clone(),
+    );
+
+    let output = waiting.finish();
+
+    assert_ne!(output.status.code(), Some(0));
+    assert!(!removed.exists(), "the provider removed the folder");
+    assert!(entries(&given).is_empty());
+    assert_eq!(bench.state(&run_id)["cleanup"]["status"], "left");
+    assert_place_given_back(&bench);
+}
+
+/// A gate held in its step while the harness plants a folder where a file of the run goes:
+/// the gate fails, gives its place back, and the files of other runs are as they were.
+fn a_planted_folder_fails_the_run(
+    name: &str,
+    planted: &str,
+    written: &[&str],
+    not_written: &[&str],
+) {
+    let release = scratch(&format!("{name}-flags")).join("release");
+    let bench = Bench::with_step(name, &["wait-file", release.to_str().unwrap(), "60"]);
+    let mut gate = bench.spawn(&["gate", "--no-lot"]);
+    let run_id = announced(&mut gate);
+    let runs = bench.home.join("runs");
+    let old = runs.join("old.verdict.json");
+    fs::write(&old, "historic").unwrap();
+    let target = runs.join(planted.replace("<id>", &run_id));
+    fs::create_dir(&target).unwrap();
+
+    fs::write(&release, "").unwrap();
+    let output = gate.wait_with_output().unwrap();
+
+    assert_ne!(output.status.code(), Some(0));
+    assert!(target.is_dir());
+    assert_eq!(fs::read_to_string(&old).unwrap(), "historic");
+    for file in written {
+        assert!(runs.join(file.replace("<id>", &run_id)).is_file(), "{file}");
+    }
+    for file in not_written {
+        assert!(!runs.join(file.replace("<id>", &run_id)).exists(), "{file}");
+    }
+    assert_place_given_back(&bench);
+}
+
+/// Fault at the verdict: nothing of the run is marked done.
+#[test]
+fn a_gate_that_cannot_write_its_verdict_fails_and_gives_its_place_back() {
+    a_planted_folder_fails_the_run("fault-verdict", "<id>.verdict.json", &[], &["<id>.done"]);
+}
+
+/// Fault at the `.done` mark, written last: the verdict stands and the gate fails.
+#[test]
+fn a_gate_that_cannot_write_its_done_mark_fails_and_gives_its_place_back() {
+    a_planted_folder_fails_the_run("fault-done", "<id>.done", &["<id>.verdict.json"], &[]);
+}
+
 /// A gate is removing its folder through the provider, which has not answered yet: another
 /// gate handed the same folder is refused and removes nothing, and the first removes it once.
 #[test]
@@ -651,11 +867,54 @@ fn a_folder_being_removed_is_not_claimed_by_another_gate() {
     let report = String::from_utf8_lossy(&second.stdout);
     assert_eq!(second.status.code(), Some(5), "{report}");
     assert!(report.contains("[work]"), "{report}");
+    let child = given.join("sub");
+    let third = other
+        .spawn(&["gate", "--no-lot", "--work", &text(&child)])
+        .wait_with_output()
+        .unwrap();
+    let refusal = String::from_utf8_lossy(&third.stderr);
+    assert_eq!(third.status.code(), Some(5), "{refusal}");
+    assert!(refusal.contains("[work]"), "{refusal}");
     assert!(!removed.exists(), "the provider removed the folder");
     fs::write(&release, "").unwrap();
     assert_eq!(first.wait().unwrap().code(), Some(0));
     let removals = fs::read_to_string(&removed).unwrap();
     assert_eq!(removals.lines().count(), 1, "{removals}");
+}
+
+/// A folder given with `--work` is the caller's: the provider is never asked to remove it.
+#[test]
+fn a_folder_given_by_the_caller_is_never_removed_through_the_provider() {
+    let bench = Bench::new("caller-folder");
+    let flags = scratch("caller-folder-flags");
+    let work = scratch("caller-folder-work");
+    let (created, create_release, removed) = (
+        flags.join("created"),
+        flags.join("create-release"),
+        flags.join("removed.log"),
+    );
+    let text = |path: &Path| path.to_str().unwrap().to_string();
+    fs::write(&create_release, "").unwrap();
+    bench.provide(
+        &[
+            "scratch-create-held",
+            &text(&flags.join("given")),
+            &text(&created),
+            &text(&create_release),
+        ],
+        &["scratch-remove-count", &text(&removed)],
+    );
+
+    let mut gate = bench.spawn(&["gate", "--no-lot", "--work", &text(&work)]);
+    let run_id = announced(&mut gate);
+
+    assert_eq!(gate.wait().unwrap().code(), Some(0));
+    assert!(
+        !removed.exists(),
+        "the provider removed the caller's folder"
+    );
+    assert!(work.join("repo").exists());
+    assert_eq!(bench.state(&run_id)["cleanup"]["status"], "kept");
 }
 
 /// The `--work` folder is adoptable when the gate first looks at it and is not by the time
