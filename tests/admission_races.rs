@@ -55,16 +55,23 @@ struct Bench {
 
 impl Bench {
     fn new(name: &str) -> Bench {
+        Bench::with_step(name, &["exit", "0"])
+    }
+
+    /// A bench whose only step runs the probe with `step`.
+    fn with_step(name: &str, step: &[&str]) -> Bench {
         let top = scratch(name);
         let (repo, home) = (top.join("repo"), top.join("home"));
         fs::create_dir_all(&repo).unwrap();
         fs::create_dir_all(&home).unwrap();
         git(&repo, &["init", "-q"]);
+        let step: Vec<String> = step.iter().map(|arg| format!("'{arg}'")).collect();
         fs::write(
             repo.join("dokimasia.toml"),
             format!(
-                "schema = 1\n[gate]\nsteps = [{{ name = \"ok\", argv = [{}, 'exit', '0'] }}]\n",
-                probe()
+                "schema = 1\n[gate]\nsteps = [{{ name = \"ok\", argv = [{}, {}] }}]\n",
+                probe(),
+                step.join(", ")
             ),
         )
         .unwrap();
@@ -242,6 +249,136 @@ fn a_gate_admitted_among_several_places_says_they_are_experimental() {
     assert_eq!(said.matches("experimental").count(), 1, "{said}");
     assert_eq!(said.lines().count(), 1, "{said}");
     assert!(said.trim_end().ends_with("run dokimasia doctor"), "{said}");
+}
+
+/// What keeps a writer from the file it is aimed at.
+#[derive(Clone, Copy)]
+enum Hold {
+    /// A running gate reserved the file.
+    Gate,
+    /// Another process holds the admission transaction.
+    Transaction,
+}
+
+/// The run id that the gate announces on its first line.
+fn run_id_of(stdout: &str) -> String {
+    stdout
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("dokimasia gate: run ")?
+                .split_once(" started")
+                .map(|(run_id, _)| run_id.to_string())
+        })
+        .unwrap_or_else(|| panic!("no run announced: {stdout}"))
+}
+
+/// Runs the command `args` of `bench` with `--json out`, and returns its exit code and stderr.
+fn json_run(bench: &Bench, out: &Path, args: &[&str]) -> (i32, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_dokimasia"))
+        .arg("--json")
+        .arg(out)
+        .args(args)
+        .current_dir(&bench.repo)
+        .env("DOKIMASIA_HOME", &bench.home)
+        .output()
+        .unwrap();
+    (
+        output.status.code().unwrap(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// Every writer of a `--json` file, run as the real binary, writes nothing where `how` holds
+/// the file, and says why.
+fn writers_leave_a_held_output_alone(name: &str, how: Hold) {
+    let finished = Bench::new(&format!("{name}-finished"));
+    let release = scratch(&format!("{name}-release")).join("release");
+    let held_by = Bench::with_step(
+        &format!("{name}-holder"),
+        &["wait-file", release.to_str().unwrap(), "60"],
+    );
+    let other = Bench::new(&format!("{name}-other"));
+    let holder = Bench {
+        repo: held_by.repo.clone(),
+        home: finished.home.clone(),
+    };
+    fs::write(
+        finished.home.join("config.toml"),
+        "[gate]\nmax_parallel = 2\n",
+    )
+    .unwrap();
+
+    let ended = finished
+        .spawn(&["gate", "--no-lot"])
+        .wait_with_output()
+        .unwrap();
+    assert_eq!(ended.status.code(), Some(0));
+    let finished_id = run_id_of(&String::from_utf8_lossy(&ended.stdout));
+    let mut running = holder.spawn(&["gate", "--no-lot"]);
+    let running_id = announced(&mut running);
+    // Announced, a gate still takes the transaction once more to claim its work folder.
+    let limit = Instant::now() + Duration::from_secs(60);
+    while holder.state(&running_id)["work_dir"].is_null() {
+        assert!(Instant::now() < limit, "the gate never claimed its folder");
+        sleep(Duration::from_millis(10));
+    }
+
+    let out = scratch(&format!("{name}-out")).join("out.json");
+    fs::write(&out, "sentinel").unwrap();
+    let (_gate, _transaction, why) = match how {
+        Hold::Gate => {
+            let mut gate = reserve(&finished.home, &common_dir(&other), &out, None).unwrap();
+            gate.announce().unwrap();
+            (Some(gate), None, "[output]")
+        }
+        Hold::Transaction => (
+            None,
+            Some(TransactionHeld::take(&finished.home)),
+            "[admission]",
+        ),
+    };
+
+    let sites: [(&str, &[&str], Option<i32>); 4] = [
+        ("cli::finish", &["mirror", "list"], Some(5)),
+        (
+            "the writer of a failure",
+            &["gate", "status", "no-such-run"],
+            Some(2),
+        ),
+        (
+            "status of a running gate",
+            &["gate", "status", &running_id],
+            Some(5),
+        ),
+        (
+            "status of a finished gate",
+            &["gate", "status", &finished_id],
+            Some(5),
+        ),
+    ];
+    for (site, args, code) in sites {
+        let (got, stderr) = json_run(&finished, &out, args);
+        assert_eq!(Some(got), code, "{site}: {stderr}");
+        assert!(
+            stderr.contains("cannot write") || stderr.contains(why),
+            "{site}: {stderr}"
+        );
+        assert!(stderr.contains(why), "{site}: {stderr}");
+        assert_eq!(fs::read_to_string(&out).unwrap(), "sentinel", "{site}");
+    }
+
+    fs::write(&release, "").unwrap();
+    assert!(running.wait().unwrap().success());
+}
+
+#[test]
+fn every_writer_leaves_the_output_of_a_running_gate_alone() {
+    writers_leave_a_held_output_alone("held-by-gate", Hold::Gate);
+}
+
+#[test]
+fn every_writer_leaves_the_output_alone_while_the_transaction_is_held() {
+    writers_leave_a_held_output_alone("held-by-transaction", Hold::Transaction);
 }
 
 /// The shared git directory of `bench`.

@@ -299,6 +299,54 @@ fn killed_survived_and_unappliable_mutants_are_reported_and_exit_4() {
     assert!(ran.stdout.last().unwrap().starts_with("verdict  "));
 }
 
+/// The export of a battery goes through the same rule as any other writer: it writes nothing
+/// where a running gate holds the file, and the command says so instead of passing.
+#[cfg(windows)]
+#[test]
+fn the_export_of_a_battery_leaves_the_output_of_a_running_gate_alone() {
+    use dokimasia::admission::{self, Claims};
+    use dokimasia::runner::Cancel;
+
+    let bench = Bench::new("export-held", ASSERTS);
+    let other = scratch("export-held-other");
+    git(&other, &["init", "-q"]);
+    let out = bench.top.join("held.json");
+    fs::write(&out, "sentinel").unwrap();
+    let mut gate = admission::admit(
+        &bench.home,
+        &other.join(".git"),
+        &Claims {
+            work: None,
+            work_root: None,
+            output: Some(&out),
+        },
+        std::num::NonZeroU32::new(2).unwrap(),
+        None,
+        &Cancel::new(),
+        &mut || "gate-reserved".to_string(),
+    )
+    .unwrap();
+    gate.announce().unwrap();
+
+    let output = bench
+        .command(
+            &out,
+            &[
+                "--mutant",
+                "src/a.ts:limit = 10=>limit = 11",
+                "--test",
+                TEST,
+            ],
+        )
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(5), "{stderr}");
+    assert!(stderr.contains("[output]"), "{stderr}");
+    assert_eq!(fs::read_to_string(&out).unwrap(), "sentinel");
+}
+
 #[test]
 fn inline_mutants_exit_0_when_all_are_killed_and_1_when_one_survives() {
     let bench = Bench::new("inline", ASSERTS);
