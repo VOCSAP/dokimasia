@@ -24,6 +24,10 @@ use crate::temp;
 
 const POLL: Duration = Duration::from_millis(200);
 
+/// What a state directory that admits several gates at once is warned of.
+pub const EXPERIMENTAL: &str = "gate.max_parallel above 1 is experimental: it needs Windows, \
+     one DOKIMASIA_HOME, and a scratch provider that gives each gate a new folder of its own";
+
 /// How long a writer outside the gates waits for the admission transaction.
 const PUBLISH_WAIT: Duration = Duration::from_secs(3);
 
@@ -281,6 +285,9 @@ pub fn admit(
     next_run_id: &mut dyn FnMut() -> String,
 ) -> Result<Box<Admission>, Failure> {
     check_places(places, COUNTED)?;
+    if places.get() > 1 {
+        eprintln!("dokimasia: {EXPERIMENTAL}");
+    }
     if let Some(output) = claims.output {
         refuse_internal(home, &target(output))?;
     }

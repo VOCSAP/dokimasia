@@ -13,9 +13,9 @@ max_parallel = 2
 
 A refused gate exits 5 and says why: `gate busy [repository]` while a gate of the same repository runs, `gate busy [capacity]` when every place is taken, `gate busy [admission]` when another gate is being admitted at that instant, `gate busy [work]` when a running gate works in the `--work` folder or in the folder the scratch provider returned, `gate busy [output]` when it holds the `--json` destination, `gate busy [older-build]` when a build that runs one gate at a time holds the state directory. A refused folder or file is neither written nor removed. With `--json`, a refusal carries the code in `admission.reason_code`, and `gate status` of a running gate names its repository in `admission.repository`. `--wait <seconds>` retries for that long. A build without this rule only excludes the other gates of its own state directory.
 
-The work folder and `--json` reservations hold between the gates of one state directory. The `--json` file that another command (`mutate`, `ci`, ...) writes when it succeeds is not reserved.
+The work folder and `--json` reservations hold between the gates of one state directory. Every other command (`mutate`, `ci`, `gate status`, ...) and the report of a failed command writes its `--json` file only where no running gate holds it, and writes nothing, saying why on stderr, when it cannot tell.
 
-More than one place needs Windows, where a place is tied to its process. Elsewhere `max_parallel` above 1 is refused and one gate runs per state directory.
+`max_parallel` above 1 is experimental. It needs Windows, where a place is tied to its process; elsewhere it is refused and one gate runs per state directory. It holds for one `DOKIMASIA_HOME` only, and for a scratch provider that gives every gate a new folder of its own, never one it handed out before. Each gate says so on stderr when it is admitted, and `dokimasia doctor` warns about it. Writing a `--json` file reserved by a running gate, or inside the state directory, is refused.
 
 Gates of different repositories still share the machine: a test that needs a fixed port or a shared cache can fail while another gate runs.
 

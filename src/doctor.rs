@@ -6,6 +6,7 @@ use std::time::Duration;
 use schemars::JsonSchema;
 use serde::Serialize;
 
+use crate::admission;
 use crate::config::{self, Config};
 use crate::contract::{ExitCode, Failure, TOOL_VERSION};
 use crate::mirror::ListResult;
@@ -126,6 +127,18 @@ pub fn run(
         probe,
         &mut checks,
     );
+    if let UserSource::Loaded(l) = user
+        && l.config.places().get() > 1
+    {
+        checks.push(warning(
+            "gate places",
+            format!(
+                "max_parallel = {}: {}",
+                l.config.places(),
+                admission::EXPERIMENTAL
+            ),
+        ));
+    }
     Report {
         checks,
         invalid_config,
@@ -539,6 +552,23 @@ mod tests {
         );
         assert!(provider.detail.contains("/state/config.toml"));
         assert!(r.checks.iter().all(|c| c.name != "scratch create"));
+    }
+
+    #[test]
+    fn several_places_are_a_warning_and_one_place_says_nothing() {
+        let places = |count: u32| {
+            let text = format!("[gate]\nmax_parallel = {count}");
+            UserSource::Loaded(user_config::Loaded {
+                path: PathBuf::from("/state/config.toml"),
+                config: user_config::parse(text.as_bytes()).unwrap(),
+            })
+        };
+        let several = run(Ok(None), &places(2), &fake(&[], vec![]));
+        let warned = by_name(&several, "gate places");
+        assert!(warned.ok && warned.warn, "{warned:?}");
+        assert!(warned.detail.contains("experimental"), "{}", warned.detail);
+        let one = run(Ok(None), &places(1), &fake(&[], vec![]));
+        assert!(one.checks.iter().all(|c| c.name != "gate places"));
     }
 
     #[test]

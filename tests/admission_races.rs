@@ -223,6 +223,26 @@ fn a_gate_that_cannot_claim_the_folder_it_was_handed_removes_nothing() {
     assert!(command.ends_with(given.to_str().unwrap()), "{command}");
 }
 
+/// Several places are said to be experimental when a gate is admitted, one place says nothing.
+#[test]
+fn a_gate_admitted_among_several_places_says_they_are_experimental() {
+    let bench = Bench::new("experimental");
+    let stderr_of = |bench: &Bench| {
+        let output = bench
+            .spawn(&["gate", "--no-lot"])
+            .wait_with_output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    assert!(!stderr_of(&bench).contains("experimental"));
+
+    fs::write(bench.home.join("config.toml"), "[gate]\nmax_parallel = 2\n").unwrap();
+    let said = stderr_of(&bench);
+    assert_eq!(said.matches("experimental").count(), 1, "{said}");
+    assert_eq!(said.lines().count(), 1, "{said}");
+}
+
 /// The shared git directory of `bench`.
 fn common_dir(bench: &Bench) -> PathBuf {
     bench.repo.join(".git")
