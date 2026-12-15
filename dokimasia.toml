@@ -1,6 +1,6 @@
 schema = 1
 requires = ">=0.1, <0.2"
-pin = "0.1.0"
+pin = "0.1.1"
 
 [[toolchain]]
 name = "rustc"
