@@ -528,22 +528,34 @@ fn a_folder_adopted_first_keeps_another_gate_from_making_its_work_folder_under_i
     assert!(entries(&root).is_empty());
 }
 
-/// A folder handed out cannot be moved or removed until its claim answers, so nothing takes
-/// its place meanwhile; once it answered, nothing holds it.
+/// The path a provider handed out names another folder by the time the gate claims it: the
+/// claim is refused, the folder at the path is left as it is, and no other gate is kept out.
 #[test]
-fn a_folder_waiting_to_be_claimed_cannot_be_replaced() {
+fn a_folder_replaced_before_it_is_claimed_is_not_claimed() {
     let home = scratch("replaced-home");
     let root = scratch("replaced-root");
-    let bench = Bench::new("replaced");
+    let (bench, other) = (Bench::new("replaced"), Bench::new("replaced-other"));
     let mut gate = admit_work(&home, &bench, "gate", None, None).unwrap();
     let mut found = WorkDir::obtain_reserved(&root, "handed", None).unwrap();
     let handed = found.path().to_path_buf();
-
-    assert!(fs::rename(&handed, root.join("moved")).is_err());
-    assert!(fs::remove_dir(&handed).is_err());
-    gate.claim_work(&mut found, &Cancel::new()).unwrap();
-
     fs::rename(&handed, root.join("moved")).unwrap();
+    fs::create_dir(&handed).unwrap();
+    fs::write(handed.join("sentinel"), "another gate's").unwrap();
+
+    let refused = gate.claim_work(&mut found, &Cancel::new()).unwrap_err();
+
+    assert!(
+        refused.reason.contains("gate busy [work]"),
+        "{}",
+        refused.reason
+    );
+    assert_eq!(entries(&handed), ["sentinel"]);
+    assert_eq!(
+        fs::read_to_string(handed.join("sentinel")).unwrap(),
+        "another gate's"
+    );
+    admit_work(&home, &other, "other", Some(&handed), None).unwrap();
+    assert_folder_not_held(&root.join("moved"));
 }
 
 /// Nothing keeps a folder open once the claim answered: it can be removed and made again.

@@ -46,7 +46,7 @@ pub struct Obtained {
 
 impl Obtained {
     fn new(path: PathBuf, origin: Origin) -> Obtained {
-        let held = open_held(&path).ok();
+        let held = open_directory(&path).ok();
         Obtained { path, origin, held }
     }
 
@@ -543,28 +543,6 @@ fn open_directory(path: &Path) -> io::Result<fs::File> {
     }
 }
 
-/// `open_directory` that nobody can move or remove the folder under: where that is not
-/// possible the open file still keeps the folder's identifier from being reused.
-fn open_held(path: &Path) -> io::Result<fs::File> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        };
-        // A handle opened for no access takes no part in sharing checks, so one is asked.
-        fs::OpenOptions::new()
-            .access_mode(FILE_LIST_DIRECTORY)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path)
-    }
-    #[cfg(not(windows))]
-    {
-        open_directory(path)
-    }
-}
-
 fn handle_identity(file: &fs::File) -> io::Result<FileId> {
     #[cfg(windows)]
     {
@@ -973,12 +951,7 @@ mod tests {
     fn a_folder_replaced_by_one_with_the_same_identifier_is_not_the_one_obtained() {
         let (root, mut found) = obtained_in("reused");
         let first = directory_id(found.path()).unwrap();
-        // Opened so that the folder can be moved, which the handle of a gate does not allow.
-        drop(found.hand_over());
-        let held = Held {
-            file: open_directory(found.path()).ok(),
-            path: found.path().to_path_buf(),
-        };
+        let held = found.hand_over();
         fs::rename(found.path(), root.join("moved")).unwrap();
         fs::create_dir(found.path()).unwrap();
         assert!(!held.is_unchanged());
