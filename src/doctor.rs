@@ -336,7 +336,7 @@ impl Probe for SystemProbe {
         Err(format!("{:?} ({})", run.outcome, self.keep_log(name, &run)))
     }
 
-    /// A relative path resolves against the temp dir, where scratch provider commands run.
+    /// Resolved from the temp dir so the provider cwd cannot shadow argv[0].
     fn locate(&self, program: &str) -> Result<PathBuf, String> {
         runner::resolve_program(
             OsStr::new(program),

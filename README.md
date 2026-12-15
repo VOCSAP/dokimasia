@@ -138,9 +138,13 @@ create = ["scratch-tool", "new"]
 remove = ["scratch-tool", "drop"]
 ```
 
-Both commands start in the root of the tested project, so a provider that scopes its folders by repository (it finds the repository from its working directory) works from a plain terminal as well as from an agent. When that folder does not exist, for example `mirror drop --id` of a deleted project, they start in the temp directory. The program of each command is resolved to an absolute path from the temp directory before they start, as a path with a directory part has always been: a file of the tested repository is never launched. Nothing is written in the checkout.
+The provider is trusted code: the machine owner configures it in this user file, never the tested repository, and it runs with your rights. dokimasia itself writes nothing in the checkout.
 
-An optional `root` is a fixed absolute folder the provider allocates under. dokimasia creates it when it is missing before each `create`, and refuses it when it is a link or junction or lies inside the tested repository. `{root}` in any `create` or `remove` argument is replaced by it; `{root}` without a `root` is a configuration error (exit 2), and so is a `root` without both commands. Without `root`, the commands run unchanged. `dokimasia doctor` prints the root and the folder the commands start in.
+Both commands start in the root of the tested project, so a provider that scopes its folders by repository (it finds the repository from its working directory) works from a plain terminal as well as from an agent. When that folder does not exist, for example `mirror drop --id` of a deleted project, they start in the temp directory. A relative path in the arguments is therefore resolved from the project root: use absolute paths or `{root}`. The program itself is resolved from the temp directory, over `PATH` and `PATHEXT`, and made absolute before the working directory changes. A program that resolves, links followed, inside the tested project or its repository is refused and not launched, whether it came from a `PATH` entry or from an absolute path.
+
+Migration: a provider configured with arguments relative to the temp directory now sees them resolved from the project root. Make those arguments absolute, or put the folder under `root` and write `{root}`.
+
+An optional `root` is a fixed absolute folder the provider allocates under. dokimasia creates the missing part of it before each `create`. It refuses a root inside the tested repository, and a root with a link or junction anywhere on its path, a parent included; nothing is created in that case. `{root}` in any `create` or `remove` argument is replaced by it; `{root}` without a `root` is a configuration error (exit 2), and so is a `root` without both commands. Without `root`, the commands run unchanged. `dokimasia doctor` prints the root and the folder the commands start in.
 
 ```toml
 [scratch]
