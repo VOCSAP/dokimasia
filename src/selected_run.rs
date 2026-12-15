@@ -103,7 +103,7 @@ pub fn run(
     let home = state::home()?;
     let provider = user_config::load(&home)?
         .and_then(|loaded| loaded.config.scratch)
-        .and_then(|scratch| scratch.provider());
+        .and_then(|scratch| scratch.provider(Some(target.root)));
     let source = temp::resolved(Source::open(target.root)?.root());
     let mut run_state =
         RunState::for_current_process(run_id, KIND, target.project.clone(), started);

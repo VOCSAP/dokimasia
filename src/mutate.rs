@@ -237,7 +237,7 @@ pub fn run(
     let provider = user
         .as_ref()
         .and_then(|loaded| loaded.config.scratch.as_ref())
-        .and_then(|scratch| scratch.provider());
+        .and_then(|scratch| scratch.provider(Some(target.root)));
     let source = Source::open(target.root)?;
     let source_top = temp::resolved(source.root());
     let prefix = lot::project_prefix(&source, target.root)?;

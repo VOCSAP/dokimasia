@@ -10,10 +10,16 @@ use crate::state::{self, RunFiles, RunState};
 
 /// External tool that owns disposable folders. `create` prints the new folder path on stdout;
 /// `remove` receives the folder path as its last argument.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScratchProvider {
     pub create: Vec<OsString>,
     pub remove: Vec<OsString>,
+    /// Folder the provider allocates under, made before each create. Its `{root}` placeholder
+    /// is already replaced in `create` and `remove`.
+    pub root: Option<PathBuf>,
+    /// Folder the commands start in: a repo-scoped provider takes its scope from it. Used only
+    /// while it is a directory, otherwise the commands start in the temp dir.
+    pub cwd: Option<PathBuf>,
 }
 
 /// A disposable work directory. Removal goes through the provider only, never through a
@@ -30,7 +36,7 @@ pub struct WorkDir {
 
 #[derive(Debug)]
 enum Origin {
-    Provider(Provider),
+    Provider(Box<Provider>),
     Fallback,
     /// Given by the caller: never removed.
     Caller,
@@ -229,6 +235,9 @@ fn make(
         refuse_inside(fallback_root, refuse_under)?;
         return Ok((fallback_create(fallback_root)?, Origin::Fallback));
     };
+    if let Some(root) = &commands.root {
+        prepare_root(root, refuse_under)?;
+    }
     let provider = provider_of(commands, timeout);
     let path = provider_create(&provider, cancel)?;
     let left = |reason: &str, operator_command| Cleanup {
@@ -261,7 +270,29 @@ fn make(
             left: Some(left("inside the source: refused, not used", Some(command))),
         });
     }
-    Ok((path, Origin::Provider(provider)))
+    Ok((path, Origin::Provider(Box::new(provider))))
+}
+
+/// Makes the provider root when it is missing. A root under the source, or standing as a link
+/// or junction, is refused: the provider would allocate through it.
+fn prepare_root(root: &Path, refuse_under: Option<&Path>) -> Result<(), Failure> {
+    refuse_inside(root, refuse_under)?;
+    fs::create_dir_all(root).map_err(|e| {
+        Failure::new(
+            ExitCode::Environment,
+            format!("cannot create the scratch root {}: {e}", root.display()),
+        )
+    })?;
+    if fs::symlink_metadata(root).is_ok_and(|meta| is_link(&meta)) {
+        return Err(Failure::new(
+            ExitCode::Usage,
+            format!(
+                "scratch root {}: a link or junction, refused",
+                root.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// A folder that outlives the run, created like a work directory and released by `remove`.
@@ -483,9 +514,26 @@ fn invoke(
     }
     let mut argv = argv.to_vec();
     argv.extend(extra.map(|path| path.as_os_str().to_os_string()));
+    // Resolved from the temp dir and made absolute before the cwd changes: a program of the
+    // tested repository must not be found through that cwd.
+    let temp = std::env::temp_dir();
+    let Some(program) = argv.first() else {
+        return Err(("empty argv".to_string(), Vec::new()));
+    };
+    let Some(program) = runner::resolve_in_env(program, &temp, &provider.env) else {
+        let reason = format!("program not found: {}", argv[0].to_string_lossy());
+        return Err((reason, Vec::new()));
+    };
+    argv[0] = program.into_os_string();
+    let cwd = provider
+        .commands
+        .cwd
+        .clone()
+        .filter(|dir| dir.is_dir())
+        .unwrap_or(temp);
     let spec = Spec {
         argv,
-        cwd: std::env::temp_dir(),
+        cwd,
         env: provider.env.clone(),
         timeout: Some(provider.timeout),
         output: Output::Capture {
@@ -638,6 +686,7 @@ mod tests {
         let commands = ScratchProvider {
             create: vec![OsString::from("scratch")],
             remove: vec![OsString::from("scratch")],
+            ..ScratchProvider::default()
         };
         let provider = provider_of(&commands, Duration::from_secs(1));
         let existing = display(&std::env::temp_dir());

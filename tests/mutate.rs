@@ -896,6 +896,30 @@ fn only_folder(root: &Path) -> PathBuf {
 
 #[cfg(windows)]
 #[test]
+fn the_provider_of_a_battery_starts_in_the_project() {
+    let bench = Bench::new("provider-cwd", ASSERTS);
+    let (root, trash) = (bench.top.join("folders"), bench.top.join("trash"));
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&trash).unwrap();
+    let created = bench.top.join("create.cwd");
+    provider(
+        &bench,
+        &[
+            "scratch-create-cwd",
+            root.to_str().unwrap(),
+            created.to_str().unwrap(),
+        ],
+        &["scratch-refuse"],
+    );
+
+    bench.mutate(&[killing("m")]);
+
+    let seen = fs::canonicalize(fs::read_to_string(&created).unwrap()).unwrap();
+    assert_eq!(seen, fs::canonicalize(&bench.repo).unwrap());
+}
+
+#[cfg(windows)]
+#[test]
 fn ctrl_c_while_the_work_dir_is_created_kills_the_provider_and_reports_the_folder() {
     let bench = Bench::new("create-ctrl-c", ASSERTS);
     let (root, pidfile) = (bench.top.join("folders"), bench.top.join("create.pids"));

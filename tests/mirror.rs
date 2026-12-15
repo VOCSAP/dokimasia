@@ -817,6 +817,7 @@ fn a_replaced_mirror_is_handed_whole_to_the_scratch_provider() {
     bench.provider = Some(ScratchProvider {
         create: command("scratch-create", &root),
         remove: command("scratch-remove", &trash),
+        ..ScratchProvider::default()
     });
     let base = bench.head();
     let first = bench
@@ -883,6 +884,7 @@ fn provider(bench: &mut Bench, remove: &str) -> PathBuf {
     bench.provider = Some(ScratchProvider {
         create: command("scratch-create", &root),
         remove: command(remove, &trash),
+        ..ScratchProvider::default()
     });
     fs::write(
         bench.home.join("config.toml"),
@@ -1247,6 +1249,51 @@ fn drop_by_id_releases_the_mirror_of_a_project_that_is_gone() {
     assert_eq!(ran.envelope["schema"], "dokimasia.mirror-drop/1");
     assert_eq!(ran.envelope["project"]["id"], id.as_str());
     assert_eq!(ran.envelope["result"]["record_erased"], true);
+}
+
+/// A user config whose remove command writes the folder it started in to the returned file.
+fn recording_remove(bench: &Bench) -> PathBuf {
+    let seen = bench.top.join("remove.cwd");
+    fs::write(
+        bench.home.join("config.toml"),
+        format!(
+            "[scratch]\ncreate = ['{probe}', 'scratch-create', '{}']\n\
+             remove = ['{probe}', 'scratch-remove-cwd', '{}', '{}']\n",
+            bench.top.join("folders").display(),
+            bench.top.join("trash").display(),
+            seen.display(),
+            probe = probe_exe().display(),
+        ),
+    )
+    .unwrap();
+    seen
+}
+
+fn started_in(seen: &Path) -> PathBuf {
+    fs::canonicalize(fs::read_to_string(seen).unwrap()).unwrap()
+}
+
+#[test]
+fn drop_starts_the_provider_in_the_project_and_drop_by_id_of_a_gone_project_in_the_temp_dir() {
+    let mut bench = project("drop-cwd");
+    provider(&mut bench, "scratch-remove");
+    built(&bench);
+    let seen = recording_remove(&bench);
+    let ran = drop_mirror(&bench);
+    assert_eq!(ran.code, 0, "{} {}", ran.stdout, ran.stderr);
+    assert_eq!(started_in(&seen), fs::canonicalize(&bench.repo).unwrap());
+
+    let top = built(&bench);
+    let id = bench.project_id.clone();
+    project_gone(&bench);
+    fs::remove_file(&seen).unwrap();
+    let ran = cli(&bench, &bench.top, &["mirror", "drop", "--id", &id]);
+    assert_eq!(ran.code, 0, "{} {}", ran.stdout, ran.stderr);
+    assert!(!top.exists());
+    assert_eq!(
+        started_in(&seen),
+        fs::canonicalize(std::env::temp_dir()).unwrap()
+    );
 }
 
 #[test]

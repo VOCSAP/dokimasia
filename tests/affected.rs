@@ -700,6 +700,39 @@ fn run_launches_the_selected_files_from_the_root_under_a_disposable_temp() {
 }
 
 #[test]
+fn the_provider_of_a_run_starts_in_the_project() {
+    let shop = runnable("affected-run-provider", "", "// pass\n");
+    let top = shop.repo.parent().unwrap();
+    let (root, trash) = (top.join("folders"), top.join("trash"));
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&trash).unwrap();
+    let (created, removed) = (top.join("create.cwd"), top.join("remove.cwd"));
+    fs::create_dir_all(&shop.home).unwrap();
+    fs::write(
+        shop.home.join("config.toml"),
+        format!(
+            "[scratch]\ncreate = ['{probe}', 'scratch-create-cwd', '{}', '{}']\n\
+             remove = ['{probe}', 'scratch-remove-cwd', '{}', '{}']\n",
+            root.display(),
+            created.display(),
+            trash.display(),
+            removed.display(),
+            probe = common::probe_exe().display(),
+        ),
+    )
+    .unwrap();
+
+    let ran = shop.run(&["src/util.ts", "--run"]);
+
+    assert_eq!(ran.code, 0, "{}", ran.envelope);
+    let project = fs::canonicalize(&shop.repo).unwrap();
+    for file in [&created, &removed] {
+        let seen = fs::canonicalize(fs::read_to_string(file).unwrap()).unwrap();
+        assert_eq!(seen, project, "{}", file.display());
+    }
+}
+
+#[test]
 fn a_red_run_names_its_failures() {
     let shop = runnable(
         "affected-run-red",

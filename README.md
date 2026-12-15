@@ -128,6 +128,38 @@ rules = [
 
 Globs know `*`, `?` and `**`. Specifiers and paths built at run time cannot be followed: the result lists where they are, and the gate stays the guarantee. The import graph of the last run is kept under the state directory, outside the checkout, so that a deleted or renamed file still selects the tests that reached it.
 
+## Scratch provider
+
+By default dokimasia keeps its disposable work directories under `<DOKIMASIA_HOME>/work` and leaves them on disk. A machine-local provider in `<DOKIMASIA_HOME>/config.toml` allocates and removes them instead: `create` prints the absolute path of a new empty directory, `remove` receives that path as its last argument.
+
+```toml
+[scratch]
+create = ["scratch-tool", "new"]
+remove = ["scratch-tool", "drop"]
+```
+
+Both commands start in the root of the tested project, so a provider that scopes its folders by repository (it finds the repository from its working directory) works from a plain terminal as well as from an agent. When that folder does not exist, for example `mirror drop --id` of a deleted project, they start in the temp directory. The program of each command is resolved to an absolute path from the temp directory before they start, as a path with a directory part has always been: a file of the tested repository is never launched. Nothing is written in the checkout.
+
+An optional `root` is a fixed absolute folder the provider allocates under. dokimasia creates it when it is missing before each `create`, and refuses it when it is a link or junction or lies inside the tested repository. `{root}` in any `create` or `remove` argument is replaced by it; `{root}` without a `root` is a configuration error (exit 2), and so is a `root` without both commands. Without `root`, the commands run unchanged. `dokimasia doctor` prints the root and the folder the commands start in.
+
+```toml
+[scratch]
+root = "C:/path/to/scratch"
+create = ["moira", "mktemp", "--in", "{root}", "--format", "win"]
+remove = ["moira", "rm"]
+```
+
+A `moira` provider needs the root declared on the moira side, which only its operator accepts:
+
+```toml
+[[location]]
+path = "C:/path/to/scratch"
+mode = "protected"
+applies = "self"
+```
+
+With `moira`, the folders belong to the repository of the project. The mirror of a project that is gone may no longer be removable from that scope: `mirror drop --id` fails with the remove command it would have run, to be run by hand.
+
 ## Claude Code hooks
 
 `dokimasia hook PreToolUse` and `dokimasia hook PostToolUse` are command hooks for the `Bash` tool. They read the hook payload on stdin and may answer with `additionalContext`. They never allow or deny a command, and they exit 0 with no output on any failure.

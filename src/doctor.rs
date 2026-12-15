@@ -120,7 +120,12 @@ pub fn run(
         invalid_config = true;
         checks.push(check("user config", false, reason.as_str()));
     }
-    scratch_provider(user, probe, &mut checks);
+    scratch_provider(
+        user,
+        project.ok().flatten().map(|p| p.root),
+        probe,
+        &mut checks,
+    );
     Report {
         checks,
         invalid_config,
@@ -147,7 +152,12 @@ pub fn mirror_records(report: &mut Report, listed: Result<ListResult, Failure>) 
     report.checks.push(warning("mirrors", detail));
 }
 
-fn scratch_provider(user: &UserSource, probe: &dyn Probe, checks: &mut Vec<Check>) {
+fn scratch_provider(
+    user: &UserSource,
+    project_root: Option<&Path>,
+    probe: &dyn Probe,
+    checks: &mut Vec<Check>,
+) {
     const NONE: &str = "none: work directories will be left and reported";
     let (path, scratch) = match user {
         UserSource::Unavailable(reason) => {
@@ -160,12 +170,9 @@ fn scratch_provider(user: &UserSource, probe: &dyn Probe, checks: &mut Vec<Check
         }
         UserSource::Invalid(_) => return,
         UserSource::Absent(path) => (path, None),
-        UserSource::Loaded(l) => (
-            &l.path,
-            l.config.scratch.as_ref().and_then(Scratch::commands),
-        ),
+        UserSource::Loaded(l) => (&l.path, l.config.scratch.as_ref()),
     };
-    let Some((create, remove)) = scratch else {
+    let Some((create, remove)) = scratch.and_then(Scratch::commands) else {
         checks.push(check(
             "scratch provider",
             true,
@@ -180,6 +187,18 @@ fn scratch_provider(user: &UserSource, probe: &dyn Probe, checks: &mut Vec<Check
     ));
     checks.push(located("scratch create", &create[0], probe));
     checks.push(located("scratch remove", &remove[0], probe));
+    if let Some(root) = scratch.and_then(|s| s.root.as_deref()) {
+        checks.push(check(
+            "scratch root",
+            true,
+            format!("{root} (created when missing)"),
+        ));
+    }
+    let cwd = match project_root.filter(|dir| dir.is_dir()) {
+        Some(dir) => format!("{} (the project)", dir.display()),
+        None => format!("{} (the temp dir)", std::env::temp_dir().display()),
+    };
+    checks.push(check("scratch cwd", true, cwd));
 }
 
 fn check(name: &str, ok: bool, detail: impl Into<String>) -> Check {
@@ -469,6 +488,43 @@ mod tests {
         let missing = run(Ok(None), &user_provider(), &fake(&[], vec!["scratch-tool"]));
         assert!(!by_name(&missing, "scratch create").ok);
         assert!(!by_name(&missing, "scratch remove").ok);
+    }
+
+    #[test]
+    fn doctor_names_the_scratch_root_and_the_folder_the_provider_starts_in() {
+        let root = std::env::temp_dir();
+        let text = format!(
+            "[scratch]\nroot = '{}'\ncreate = ['scratch-tool', '{{root}}']\nremove = ['scratch-tool']",
+            root.display()
+        );
+        let user = UserSource::Loaded(user_config::Loaded {
+            path: PathBuf::from("/state/config.toml"),
+            config: user_config::parse(text.as_bytes()).unwrap(),
+        });
+        let c = config("");
+        let project = Project {
+            root: &root,
+            config: &c,
+        };
+        let inside = run(Ok(Some(&project)), &user, &fake(&[], vec![]));
+        assert!(
+            by_name(&inside, "scratch root")
+                .detail
+                .starts_with(&root.display().to_string())
+        );
+        assert!(
+            by_name(&inside, "scratch cwd")
+                .detail
+                .ends_with("(the project)")
+        );
+        let outside = run(Ok(None), &user, &fake(&[], vec![]));
+        assert!(
+            by_name(&outside, "scratch cwd")
+                .detail
+                .ends_with("(the temp dir)")
+        );
+        let plain = run(Ok(None), &user_provider(), &fake(&[], vec![]));
+        assert!(plain.checks.iter().all(|c| c.name != "scratch root"));
     }
 
     #[test]

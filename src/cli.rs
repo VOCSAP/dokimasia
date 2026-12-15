@@ -428,7 +428,7 @@ fn execute(
             let target = drop_target(&cwd, id.as_deref(), project)?;
             let provider = user_config::load(&target.home)?
                 .and_then(|loaded| loaded.config.scratch)
-                .and_then(|scratch| scratch.provider());
+                .and_then(|scratch| scratch.provider(Some(Path::new(&target.project.root))));
             // Before the lock, which creates and removes files in that folder.
             mirror::check_folder(&target.home)?;
             let _lock = lock::acquire(

@@ -284,6 +284,13 @@ pub fn resolve_program(
     None
 }
 
+/// The file `run` would launch for `program` under `env`, a program with a directory part
+/// being judged from `base`.
+pub fn resolve_in_env(program: &OsStr, base: &Path, env: &EnvPolicy) -> Option<PathBuf> {
+    let env = env.resolve(std::env::vars_os());
+    resolve_program(program, base, lookup(&env, "PATH"), lookup(&env, "PATHEXT"))
+}
+
 fn is_batch(program: &Path) -> bool {
     program
         .extension()

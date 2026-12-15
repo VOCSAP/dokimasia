@@ -689,6 +689,21 @@ fn main() {
                     .expect("move to trash");
             }
         }
+        // `<root> <cwdfile>`: writes its working directory to `cwdfile`, then makes a folder
+        // in `root`, which must exist.
+        "scratch-create-cwd" => {
+            let cwd = env::current_dir().expect("cwd");
+            fs::write(&rest[1], cwd.display().to_string()).expect("cwd file");
+            let dir = Path::new(&rest[0]).join(unique("scratch"));
+            fs::create_dir(&dir).expect("scratch dir");
+            println!("{}", dir.display());
+        }
+        // `<trash> <cwdfile> <dir>`: writes its working directory to `cwdfile`, then moves `dir`.
+        "scratch-remove-cwd" => {
+            let cwd = env::current_dir().expect("cwd");
+            fs::write(&rest[1], cwd.display().to_string()).expect("cwd file");
+            fs::rename(&rest[2], Path::new(&rest[0]).join(unique("trashed"))).expect("move");
+        }
         "scratch-refuse" => {
             eprintln!("refused: folder busy");
             std::process::exit(1);

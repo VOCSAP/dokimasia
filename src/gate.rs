@@ -423,7 +423,7 @@ pub fn run(
     state::refuse_home_in_source(&home, &[cwd, gated.root])?;
     let provider = user_config::load(&home)?
         .and_then(|loaded| loaded.config.scratch)
-        .and_then(|scratch| scratch.provider());
+        .and_then(|scratch| scratch.provider(Some(gated.root)));
     let source = Source::open(gated.root)?;
     let source_top = canonical(source.root());
     let prefix = lot::project_prefix(&source, gated.root)?;

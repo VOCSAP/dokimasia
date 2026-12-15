@@ -37,7 +37,12 @@ pub struct Mutate {
 pub struct Scratch {
     pub create: Option<Vec<String>>,
     pub remove: Option<Vec<String>>,
+    /// Absolute folder the provider allocates under. It is created when missing and replaces
+    /// `{root}` in `create` and `remove`; `{root}` is refused without it.
+    pub root: Option<String>,
 }
+
+const ROOT_PLACEHOLDER: &str = "{root}";
 
 impl Scratch {
     /// `Some` only when both commands are set, which validation guarantees for a loaded file.
@@ -48,10 +53,21 @@ impl Scratch {
         }
     }
 
-    pub fn provider(&self) -> Option<ScratchProvider> {
+    /// The provider, its commands starting in `project_root` when that folder exists.
+    pub fn provider(&self, project_root: Option<&Path>) -> Option<ScratchProvider> {
+        let fill = |argv: &[String]| -> Vec<OsString> {
+            argv.iter()
+                .map(|arg| match &self.root {
+                    Some(root) => arg.replace(ROOT_PLACEHOLDER, root).into(),
+                    None => arg.into(),
+                })
+                .collect()
+        };
         self.commands().map(|(create, remove)| ScratchProvider {
-            create: create.iter().map(OsString::from).collect(),
-            remove: remove.iter().map(OsString::from).collect(),
+            create: fill(create),
+            remove: fill(remove),
+            root: self.root.as_ref().map(PathBuf::from),
+            cwd: project_root.map(Path::to_path_buf),
         })
     }
 }
@@ -103,7 +119,13 @@ pub fn parse(bytes: &[u8]) -> Result<UserConfig, Failure> {
 }
 
 fn validate_scratch(s: &Scratch) -> Result<(), Failure> {
+    if let Some(root) = &s.root
+        && !Path::new(root).is_absolute()
+    {
+        return Err(usage("scratch.root must be an absolute path"));
+    }
     match (&s.create, &s.remove) {
+        (None, None) if s.root.is_some() => Err(usage("scratch.root needs both create and remove")),
         (None, None) => Ok(()),
         (Some(create), Some(remove)) => {
             argv("scratch.create", create)?;
@@ -111,6 +133,12 @@ fn validate_scratch(s: &Scratch) -> Result<(), Failure> {
             if remove.iter().any(|a| a.contains("{dir}")) {
                 return Err(usage(
                     "scratch.remove: drop {dir}, the directory is appended as the last argument",
+                ));
+            }
+            let uses_root = |argv: &[String]| argv.iter().any(|a| a.contains(ROOT_PLACEHOLDER));
+            if s.root.is_none() && (uses_root(create) || uses_root(remove)) {
+                return Err(usage(
+                    "scratch: {root} is used in create or remove but scratch.root is not set",
                 ));
             }
             Ok(())
@@ -135,9 +163,51 @@ mod tests {
     #[test]
     fn provider_with_both_commands_parses() {
         let c = parse(PROVIDER.as_bytes()).unwrap();
-        let provider = c.scratch.as_ref().and_then(Scratch::provider).unwrap();
+        let provider = c.scratch.as_ref().unwrap().provider(None).unwrap();
         assert_eq!(provider.create, ["scratch-tool", "new"]);
         assert_eq!(provider.remove, ["scratch-tool", "drop"]);
+        assert_eq!((provider.root, provider.cwd), (None, None));
+    }
+
+    fn with_root(create: &str, remove: &str) -> String {
+        let root = std::env::temp_dir();
+        format!(
+            "[scratch]\nroot = '{}'\ncreate = [{create}]\nremove = [{remove}]",
+            root.display()
+        )
+    }
+
+    #[test]
+    fn root_replaces_its_placeholder_in_both_commands() {
+        let text = with_root(
+            "'t', 'new', '--in', '{root}'",
+            "'t', 'drop', '--under={root}/x'",
+        );
+        let c = parse(text.as_bytes()).unwrap();
+        let root = std::env::temp_dir();
+        let project = root.join("project");
+        let provider = c.scratch.unwrap().provider(Some(&project)).unwrap();
+        let shown = root.display().to_string();
+        assert_eq!(provider.create[3], shown.as_str());
+        assert_eq!(provider.remove[2], format!("--under={shown}/x").as_str());
+        assert_eq!(provider.root, Some(root));
+        assert_eq!(provider.cwd, Some(project));
+    }
+
+    #[test]
+    fn root_placeholder_without_a_root_is_a_usage_error() {
+        for (create, remove) in [("{root}", "x"), ("x", "{root}")] {
+            let text = format!("[scratch]\ncreate = ['{create}']\nremove = ['{remove}']");
+            assert!(reason(&text).contains("{root}"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_relative_root_or_a_root_without_a_provider_is_refused() {
+        let relative = "[scratch]\nroot = 'work/scratch'\ncreate = ['t']\nremove = ['t']";
+        assert!(reason(relative).contains("absolute"));
+        let alone = format!("[scratch]\nroot = '{}'", std::env::temp_dir().display());
+        assert!(reason(&alone).contains("both create and remove"));
     }
 
     #[test]

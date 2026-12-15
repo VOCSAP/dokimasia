@@ -69,6 +69,7 @@ fn a_hanging_provider_is_cut_by_its_timeout_with_its_tree() {
     let provider = ScratchProvider {
         create: argv(&[probe.as_os_str(), "leaf".as_ref(), pidfile.as_os_str()]),
         remove: argv(&[probe.as_os_str(), "scratch-refuse".as_ref()]),
+        ..ScratchProvider::default()
     };
     let started = Instant::now();
     let failure = create(Some(&provider), &dir, Duration::from_secs(2)).unwrap_err();
@@ -97,6 +98,7 @@ fn provider_commands_inherit_the_environment_without_reserved_keys() {
             dir.as_os_str(),
         ]),
         remove: argv(&[probe.as_os_str(), "scratch-refuse".as_ref()]),
+        ..ScratchProvider::default()
     };
     let work = create(Some(&provider), &dir, LIMIT);
     assert!(work.is_ok(), "provider saw {RESERVED}: {:?}", work.err());
@@ -164,6 +166,7 @@ fn provider_path_is_the_first_line_of_its_output() {
             dir.as_os_str(),
         ]),
         remove: argv(&[probe.as_os_str(), "scratch-refuse".as_ref()]),
+        ..ScratchProvider::default()
     };
     let work = create(Some(&provider), &dir, LIMIT).unwrap();
     assert!(work.path().starts_with(&dir));
@@ -187,7 +190,14 @@ fn provider(remove_mode: &str) -> (ScratchProvider, PathBuf) {
         "scratch-create".as_ref(),
         root.as_os_str(),
     ]);
-    (ScratchProvider { create, remove }, root)
+    (
+        ScratchProvider {
+            create,
+            remove,
+            ..ScratchProvider::default()
+        },
+        root,
+    )
 }
 
 #[test]
@@ -383,6 +393,7 @@ fn a_provider_folder_that_is_a_link_is_refused_before_anything_is_written() {
             target.as_os_str(),
         ]),
         remove: argv(&[probe.as_os_str(), "scratch-refuse".as_ref()]),
+        ..ScratchProvider::default()
     };
 
     let (files, mut state) = run_state("linked-provider-run");
@@ -577,6 +588,7 @@ fn failing_provider_create_is_an_environment_failure() {
     let provider = ScratchProvider {
         create: argv(&[probe.as_os_str(), "exit".as_ref(), "3".as_ref()]),
         remove: argv(&[probe.as_os_str(), "scratch-refuse".as_ref()]),
+        ..ScratchProvider::default()
     };
     let failure = create(Some(&provider), &scratch("unused"), LIMIT).unwrap_err();
     assert_eq!(failure.code, ExitCode::Environment);
@@ -589,6 +601,7 @@ fn a_removal_asked_after_an_interrupt_starts_no_command() {
     let provider = ScratchProvider {
         create: vec!["dokimasia-absent".into()],
         remove: vec!["dokimasia-absent".into()],
+        ..ScratchProvider::default()
     };
     let cancel = Cancel::new();
     cancel.cancel();
@@ -600,4 +613,213 @@ fn a_removal_asked_after_an_interrupt_starts_no_command() {
         cleanup.reason.as_deref(),
         Some("scratch provider remove: interrupted")
     );
+}
+
+/// A provider whose commands record their working directory, and the files they write it to.
+fn recording_provider(
+    name: &str,
+    cwd: Option<PathBuf>,
+    root: &Path,
+) -> (ScratchProvider, PathBuf, PathBuf) {
+    let trash = scratch(name);
+    let (created, removed) = (trash.join("create.cwd"), trash.join("remove.cwd"));
+    let probe = probe_exe();
+    let provider = ScratchProvider {
+        create: argv(&[
+            probe.as_os_str(),
+            "scratch-create-cwd".as_ref(),
+            root.as_os_str(),
+            created.as_os_str(),
+        ]),
+        remove: argv(&[
+            probe.as_os_str(),
+            "scratch-remove-cwd".as_ref(),
+            trash.as_os_str(),
+            removed.as_os_str(),
+        ]),
+        root: None,
+        cwd,
+    };
+    (provider, created, removed)
+}
+
+fn recorded_cwd(file: &Path) -> PathBuf {
+    fs::canonicalize(fs::read_to_string(file).unwrap()).unwrap()
+}
+
+#[test]
+fn provider_commands_start_in_the_project_folder() {
+    let project = scratch("project");
+    let root = scratch("cwd-root");
+    let (provider, created, removed) = recording_provider("cwd", Some(project.clone()), &root);
+
+    let work = create(Some(&provider), &root, LIMIT).unwrap();
+    assert_eq!(recorded_cwd(&created), fs::canonicalize(&project).unwrap());
+    assert_eq!(work.finish().status, CleanupStatus::Removed);
+    assert_eq!(recorded_cwd(&removed), fs::canonicalize(&project).unwrap());
+}
+
+#[test]
+fn provider_commands_start_in_the_temp_dir_when_the_project_folder_is_gone() {
+    let root = scratch("gone-root");
+    let gone = scratch("gone-parent").join("deleted-project");
+    let temp = fs::canonicalize(std::env::temp_dir()).unwrap();
+    for cwd in [Some(gone), None] {
+        let (provider, created, removed) = recording_provider("gone", cwd, &root);
+        let work = create(Some(&provider), &root, LIMIT).unwrap();
+        assert_eq!(recorded_cwd(&created), temp);
+        assert_eq!(work.finish().status, CleanupStatus::Removed);
+        assert_eq!(recorded_cwd(&removed), temp);
+    }
+}
+
+#[test]
+fn a_program_planted_in_the_project_folder_is_never_launched() {
+    let project = scratch("planted");
+    let root = scratch("planted-root");
+    let name = format!("dokimasia-planted{}", std::env::consts::EXE_SUFFIX);
+    fs::copy(probe_exe(), project.join(&name)).unwrap();
+    for program in [OsString::from(&name), OsString::from(format!("./{name}"))] {
+        let provider = ScratchProvider {
+            create: vec![
+                program,
+                "scratch-create".into(),
+                root.clone().into_os_string(),
+            ],
+            remove: vec!["dokimasia-absent".into()],
+            cwd: Some(project.clone()),
+            ..ScratchProvider::default()
+        };
+        let failure = create(Some(&provider), &root, LIMIT).unwrap_err();
+        assert_eq!(failure.code, ExitCode::Environment);
+        assert!(
+            failure.reason.contains("program not found"),
+            "{}",
+            failure.reason
+        );
+    }
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+}
+
+#[test]
+fn a_relative_program_is_the_one_found_from_the_temp_dir_not_one_of_the_project() {
+    let real = scratch("relative-real");
+    let project = scratch("relative-project");
+    let root = scratch("relative-root");
+    let name = format!("dokimasia-relative{}", std::env::consts::EXE_SUFFIX);
+    fs::copy(probe_exe(), real.join(&name)).unwrap();
+    let under_temp = Path::new(real.file_name().unwrap());
+    let planted = project.join(under_temp);
+    fs::create_dir(&planted).unwrap();
+    fs::write(planted.join(&name), b"not a program").unwrap();
+    let provider = ScratchProvider {
+        create: vec![
+            under_temp.join(&name).into_os_string(),
+            "scratch-create".into(),
+            root.clone().into_os_string(),
+        ],
+        remove: vec!["dokimasia-absent".into()],
+        cwd: Some(project),
+        ..ScratchProvider::default()
+    };
+
+    let work = create(Some(&provider), &root, LIMIT);
+
+    assert!(work.is_ok(), "{:?}", work.err());
+}
+
+#[test]
+fn a_missing_provider_root_is_made_before_create() {
+    let root = scratch("root-parent").join("scratch-root");
+    let (mut provider, created, _) = recording_provider("root-made", None, &root);
+    provider.root = Some(root.clone());
+    assert!(!root.exists());
+
+    let work = create(Some(&provider), &root, LIMIT).unwrap();
+
+    assert!(work.path().starts_with(&root));
+    assert!(created.is_file());
+}
+
+#[test]
+fn a_provider_root_that_is_a_link_is_refused_before_create() {
+    let (parent, target) = (scratch("root-link-parent"), scratch("root-link-target"));
+    let made = std::process::Command::new(probe_exe())
+        .args([
+            "scratch-create-link".as_ref(),
+            parent.as_os_str(),
+            target.as_os_str(),
+        ])
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+    let link = PathBuf::from(String::from_utf8(made.stdout).unwrap().trim());
+    let (mut provider, created, _) = recording_provider("root-link", None, &link);
+    provider.root = Some(link);
+
+    let failure = create(Some(&provider), &parent, LIMIT).unwrap_err();
+
+    assert_eq!(failure.code, ExitCode::Usage, "{}", failure.reason);
+    assert!(
+        failure.reason.contains("link or junction"),
+        "{}",
+        failure.reason
+    );
+    assert!(!created.exists());
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+}
+
+#[test]
+fn a_provider_root_inside_the_source_is_refused_and_not_made() {
+    let source = scratch("root-source");
+    let root = source.join("scratch-root");
+    let (mut provider, created, _) = recording_provider("root-inside", None, &root);
+    provider.root = Some(root.clone());
+    let (files, mut state) = run_state("root-inside-run");
+
+    let failure = WorkDir::create(
+        Some(&provider),
+        &scratch("root-inside-fallback"),
+        LIMIT,
+        Some(&source),
+        &files,
+        &mut state,
+        &Cancel::new(),
+    )
+    .unwrap_err();
+
+    assert_eq!(failure.code, ExitCode::Usage, "{}", failure.reason);
+    assert!(!root.exists());
+    assert!(!created.exists());
+}
+
+/// Needs a real `moira` and a terminal outside any agent session: run it with `--ignored`.
+#[test]
+#[ignore = "needs moira and a terminal outside an agent session"]
+fn moira_allocates_from_the_project_folder_without_a_session_id() {
+    let Some(moira) = runner::resolve_in_env("moira".as_ref(), &std::env::temp_dir(), &inherit())
+    else {
+        panic!("moira is not on PATH: the probe did not run");
+    };
+    // SAFETY: this test runs alone, ignored tests being opt-in.
+    unsafe { std::env::remove_var("CLAUDE_CODE_SESSION_ID") };
+    let root = scratch("moira-root");
+    let provider = ScratchProvider {
+        create: argv(&[
+            moira.as_os_str(),
+            "mktemp".as_ref(),
+            "--in".as_ref(),
+            root.as_os_str(),
+            "--format".as_ref(),
+            "win".as_ref(),
+        ]),
+        remove: argv(&[moira.as_os_str(), "rm".as_ref()]),
+        root: Some(root.clone()),
+        cwd: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR"))),
+    };
+
+    let work = create(Some(&provider), &root, LIMIT).unwrap();
+
+    assert!(work.path().starts_with(&root), "{}", work.path().display());
+    assert_eq!(work.finish().status, CleanupStatus::Removed);
 }

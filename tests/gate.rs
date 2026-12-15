@@ -1301,6 +1301,45 @@ fn provider_removes_the_work_dir_and_done_comes_after_the_verdict() {
     assert!(verdict < done, ".done written with the verdict");
 }
 
+#[test]
+fn the_provider_starts_in_the_project_and_allocates_under_the_configured_root() {
+    let bench = Bench::new(
+        "provider-cwd",
+        &format!("[gate]\nsteps = [{}]\n", step("ok", &["exit", "0"])),
+    );
+    let trash = scratch("provider-cwd-trash");
+    let root = scratch("provider-cwd-parent").join("made-by-dokimasia");
+    let (created, removed) = (trash.join("create.cwd"), trash.join("remove.cwd"));
+    fs::write(
+        bench.home.join("config.toml"),
+        format!(
+            "[scratch]\nroot = '{root}'\ncreate = [{p}, 'scratch-create-cwd', '{{root}}', '{}']\n\
+             remove = [{p}, 'scratch-remove-cwd', '{}', '{}']\n",
+            created.display(),
+            trash.display(),
+            removed.display(),
+            root = root.display(),
+            p = probe()
+        ),
+    )
+    .unwrap();
+
+    let ran = bench.run(&["gate", "--no-lot"]);
+
+    assert_eq!(ran.code, 0, "{}", ran.envelope);
+    assert_eq!(
+        ran.envelope["cleanup"]["status"], "removed",
+        "{}",
+        ran.envelope
+    );
+    let project = fs::canonicalize(&bench.repo).unwrap();
+    for file in [&created, &removed] {
+        let seen = fs::canonicalize(fs::read_to_string(file).unwrap()).unwrap();
+        assert_eq!(seen, project, "{}", file.display());
+    }
+    assert!(root.is_dir());
+}
+
 /// Moves the bench into a linked worktree and returns the git dir it shares.
 fn in_linked_worktree(bench: &mut Bench) -> PathBuf {
     let tree = scratch("linked").join("tree");
