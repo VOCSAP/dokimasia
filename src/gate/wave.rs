@@ -1,9 +1,10 @@
 //! Runs the commands of one wave at the same time. The workers only run their command: the
 //! calling thread alone publishes the state of the run.
 
+use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc;
-use std::thread;
+use std::thread::{self, Scope};
 use std::time::Duration;
 
 use crate::contract::Failure;
@@ -25,11 +26,27 @@ pub(super) struct Wave {
     pub broken: Option<(&'static str, Failure)>,
 }
 
+type Job<'scope> = Box<dyn FnOnce() + Send + 'scope>;
+
+fn start_thread<'scope>(scope: &'scope Scope<'scope, '_>, job: Job<'scope>) -> io::Result<()> {
+    thread::Builder::new().spawn_scoped(scope, job).map(drop)
+}
+
 /// Starts every command and returns once each one launched has ended. `publish` gets the
 /// commands running, before each launch with the one about to start and after each end, and
-/// what is known of every command; it failing, or a worker panicking, stops the running ones
-/// and launches no other.
+/// what is known of every command; it failing, a worker panicking or a thread not starting
+/// stops the running ones and launches no other.
 pub(super) fn run_wave(
+    specs: &[Spec],
+    user: &Cancel,
+    execute: impl Fn(&Spec, &Cancel) -> Run + Sync,
+    publish: impl FnMut(&[usize], &[Member]) -> Result<(), Failure>,
+) -> Wave {
+    run_wave_on(start_thread, specs, user, execute, publish)
+}
+
+fn run_wave_on(
+    mut spawn: impl for<'scope, 'env> FnMut(&'scope Scope<'scope, 'env>, Job<'scope>) -> io::Result<()>,
     specs: &[Spec],
     user: &Cancel,
     execute: impl Fn(&Spec, &Cancel) -> Run + Sync,
@@ -72,11 +89,19 @@ pub(super) fn run_wave(
                 Err(_) if launching => {
                     let (done, stop, execute) = (done.clone(), stop.clone(), &execute);
                     let (at, spec) = (next, &specs[next]);
-                    scope.spawn(move || {
+                    let job = Box::new(move || {
                         let run = panic::catch_unwind(AssertUnwindSafe(|| execute(spec, &stop)));
                         let _ = done.send((at, run));
                     });
-                    next += 1;
+                    match spawn(scope, job) {
+                        Ok(()) => next += 1,
+                        Err(e) => {
+                            const UNSTARTED: &str = "a step worker could not be started";
+                            let failure = super::environment(format!("{UNSTARTED}: {e}"));
+                            broken = Some((UNSTARTED, failure));
+                            active.pop();
+                        }
+                    }
                     announced = false;
                     continue;
                 }
@@ -376,6 +401,37 @@ mod tests {
             ["panicked", "not launched", "not launched"]
         );
         assert!(wave.broken.is_some());
+    }
+
+    #[test]
+    fn a_worker_thread_the_system_refuses_stops_its_sisters_as_an_environment_failure() {
+        let user = Cancel::new();
+        let mut asked = 0;
+        let wave = run_wave_on(
+            |scope, job| {
+                asked += 1;
+                if asked == 2 {
+                    return Err(io::Error::other("no more threads"));
+                }
+                start_thread(scope, job)
+            },
+            &[command("stays"), command("refused"), command("third")],
+            &user,
+            |_, stop| until_stopped(stop),
+            |_, _| Ok(()),
+        );
+        assert_eq!(
+            outcomes(&wave),
+            ["Interrupted", "not launched", "not launched"]
+        );
+        let (_, failure) = wave.broken.expect("a broken wave");
+        assert_eq!(failure.code, ExitCode::Environment);
+        assert!(
+            failure.reason.contains("no more threads"),
+            "{}",
+            failure.reason
+        );
+        assert!(!user.is_cancelled());
     }
 
     #[test]
