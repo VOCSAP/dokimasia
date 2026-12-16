@@ -1,0 +1,20 @@
+{
+  "steps": [
+    {
+      "name": "lint",
+      "kind": "gate",
+      "argv": ["node", "scripts/lint.mjs"],
+      "cwd": "/path/to/work/repo",
+      "exit": 0,
+      "status": "pass",
+      "duration_s": 2.5,
+      "parallel_group": "checks"
+    }
+  ],
+  "current": { "name": "rust tests", "elapsed_s": 4 },
+  "current_steps": [
+    { "name": "rust tests", "elapsed_s": 4 },
+    { "name": "web tests", "elapsed_s": 3 }
+  ],
+  "budget_left_s": 1796
+}

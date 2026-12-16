@@ -1,7 +1,8 @@
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -88,6 +89,9 @@ pub struct Step {
     pub duration_s: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Set for a step that shares its group with at least one other.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parallel_group: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
@@ -172,6 +176,8 @@ pub struct GateResult {
 pub struct Progress {
     pub steps: Vec<Step>,
     pub current: Option<Started>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_steps: Option<Vec<Started>>,
     /// `timeout_min`, in seconds.
     pub timeout_s: Option<u64>,
     /// Unix second at which it runs out; unset until the installs and steps start.
@@ -189,6 +195,10 @@ pub struct Started {
 pub struct GateRunning {
     pub steps: Vec<Step>,
     pub current: Option<CurrentStep>,
+    /// Every step running at once, in plan order; there only for a run with a group of
+    /// several steps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_steps: Option<Vec<CurrentStep>>,
     /// Seconds left of `timeout_min`, which the installs, steps and reruns share.
     pub budget_left_s: Option<u64>,
 }
@@ -213,12 +223,17 @@ pub struct GateEnvelope<R> {
 
 impl Progress {
     fn at(&self, now_unix_s: u64) -> GateRunning {
+        let running = |c: &Started| CurrentStep {
+            name: c.name.clone(),
+            elapsed_s: now_unix_s.saturating_sub(c.unix_s),
+        };
         GateRunning {
             steps: self.steps.clone(),
-            current: self.current.as_ref().map(|c| CurrentStep {
-                name: c.name.clone(),
-                elapsed_s: now_unix_s.saturating_sub(c.unix_s),
-            }),
+            current: self.current.as_ref().map(running),
+            current_steps: self
+                .current_steps
+                .as_ref()
+                .map(|all| all.iter().map(running).collect()),
             budget_left_s: self
                 .deadline_unix_s
                 .map(|d| d.saturating_sub(now_unix_s))
@@ -249,6 +264,8 @@ struct Planned {
     /// Where a replay step publishes its result document, before `{work}` is substituted.
     document: Option<String>,
     rerun_on_base: bool,
+    /// Once planned, set only when the step shares its wave with another one.
+    parallel_group: Option<String>,
 }
 
 fn usage(reason: impl Into<String>) -> Failure {
@@ -279,6 +296,7 @@ fn plan(config: &Config) -> Result<Vec<Planned>, Failure> {
             env: BTreeMap::new(),
             document: None,
             rerun_on_base: false,
+            parallel_group: None,
         });
     let mut planned: Vec<Planned> = installs.collect();
     if let Some(gate) = &config.gate {
@@ -296,6 +314,7 @@ fn plan(config: &Config) -> Result<Vec<Planned>, Failure> {
                 // Rerunning a replay step would find its document already published.
                 rerun_on_base: s.rerun_on_base && document.is_none(),
                 document,
+                parallel_group: s.parallel_group.clone(),
             });
         }
         let rerun = &gate.rerun_argv;
@@ -316,7 +335,49 @@ fn plan(config: &Config) -> Result<Vec<Planned>, Failure> {
             )));
         }
     }
+    for wave in waves(&planned) {
+        let members = &mut planned[wave];
+        if let [alone] = members {
+            alone.parallel_group = None;
+            continue;
+        }
+        let mut reports = HashMap::new();
+        for member in members.iter() {
+            if let Some(document) = &member.document
+                && let Some(other) = reports.insert(report_key(document), &member.name)
+            {
+                return Err(usage(format!(
+                    "steps {other:?} and {:?} run together and write the same report {document:?}",
+                    member.name
+                )));
+            }
+        }
+    }
     Ok(planned)
+}
+
+/// The contiguous ranges of the plan that run together, in plan order.
+fn waves(planned: &[Planned]) -> Vec<Range<usize>> {
+    let mut end = 0;
+    planned
+        .chunk_by(|a, b| a.parallel_group.is_some() && a.parallel_group == b.parallel_group)
+        .map(|wave| {
+            let start = end;
+            end += wave.len();
+            start..end
+        })
+        .collect()
+}
+
+/// Equal for two report paths that name one file; `document_path` let no `..` through.
+fn report_key(document: &str) -> String {
+    let path: PathBuf = Path::new(document).components().collect();
+    let path = path.to_string_lossy();
+    if cfg!(windows) {
+        path.to_lowercase()
+    } else {
+        path.into_owned()
+    }
 }
 
 /// The path after `--json`, which must be a new one of this run: under `{work}`.
@@ -742,6 +803,7 @@ impl Context<'_> {
                 name: name.to_string(),
                 unix_s: unix_now(),
             }),
+            current_steps: None,
             timeout_s: self.budget.map(|b| b.as_secs()),
             deadline_unix_s: self.deadline_unix_s.get(),
         });
@@ -776,6 +838,7 @@ fn execute(
         },
         duration_s: started.elapsed().as_secs_f64(),
         note: prepared.as_ref().err().map(|f| f.reason.clone()),
+        parallel_group: None,
     });
     prepared?;
     ctx.record_progress(&result.steps, Some("toolchain"))?;
@@ -1005,6 +1068,7 @@ fn run_steps(
             status: StepStatus::Skipped,
             duration_s: 0.0,
             note: None,
+            parallel_group: p.parallel_group.clone(),
         };
         if stopped.is_none() && ctx.cancel.is_cancelled() {
             interrupted = true;
@@ -1467,6 +1531,135 @@ mod tests {
         assert!(!plain_relative(absolute));
     }
 
+    /// The plan of a config made of `text` after the schema line.
+    fn plan_of(text: &str) -> Result<Vec<Planned>, Failure> {
+        plan(&crate::config::parse(format!("schema = 1\n{text}").as_bytes()).unwrap())
+    }
+
+    fn gate_step(name: &str, extra: &str) -> String {
+        format!("[[gate.steps]]\nname = {name:?}\nargv = [\"t\"]\n{extra}\n")
+    }
+
+    fn report_step(name: &str, json: &str, group: Option<&str>) -> String {
+        let group = group.map_or(String::new(), |g| format!("parallel_group = {g:?}\n"));
+        format!(
+            "[[gate.steps]]\nname = {name:?}\nargv = [\"t\", \"--json\", '{json}']\n\
+             report = \"ci-replay-json\"\n{group}"
+        )
+    }
+
+    #[test]
+    fn a_plan_runs_installs_and_ungrouped_steps_alone_and_each_group_as_one_wave() {
+        let mut text = "[[workspace.install]]\nname = \"i\"\nargv = [\"t\"]\n".to_string();
+        for (name, group) in [
+            ("solo", ""),
+            ("a", "g"),
+            ("b", "g"),
+            ("lone", "h"),
+            ("c", "k"),
+            ("d", "k"),
+            ("e", "m"),
+            ("f", "m"),
+        ] {
+            let extra = if group.is_empty() {
+                String::new()
+            } else {
+                format!("parallel_group = {group:?}")
+            };
+            text.push_str(&gate_step(name, &extra));
+        }
+        let planned = plan_of(&text).unwrap();
+        let groups: Vec<Option<&str>> = planned
+            .iter()
+            .map(|p| p.parallel_group.as_deref())
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                None,
+                None,
+                Some("g"),
+                Some("g"),
+                None,
+                Some("k"),
+                Some("k"),
+                Some("m"),
+                Some("m"),
+            ]
+        );
+        assert_eq!(waves(&planned), [0..1, 1..2, 2..4, 4..5, 5..7, 7..9]);
+    }
+
+    #[test]
+    fn two_reports_of_one_wave_cannot_name_the_same_document() {
+        let mut same = vec![
+            ("{work}/out/r.json", "{work}/out/r.json"),
+            ("{work}/out/r.json", "{work}/out/./r.json"),
+            ("{work}/out/r.json", "{work}/out//r.json"),
+        ];
+        if cfg!(windows) {
+            same.push(("{work}/out/r.json", "{work}\\out\\r.json"));
+            same.push(("{work}/out/r.json", "{work}/Out/R.json"));
+        }
+        for (first, second) in same {
+            let text = report_step("a", first, Some("g")) + &report_step("b", second, Some("g"));
+            let failure = plan_of(&text).err().unwrap_or_else(|| panic!("{second}"));
+            assert_eq!(failure.code, ExitCode::Usage, "{}", failure.reason);
+            assert!(failure.reason.contains("\"a\""), "{}", failure.reason);
+            assert!(failure.reason.contains("\"b\""), "{}", failure.reason);
+        }
+    }
+
+    #[test]
+    fn reports_that_never_run_together_may_name_the_same_document() {
+        let path = "{work}/r.json";
+        let sequential = report_step("a", path, None) + &report_step("b", path, None);
+        assert!(plan_of(&sequential).is_ok());
+        let two_waves = report_step("a", path, Some("g"))
+            + &report_step("b", "{work}/b.json", Some("g"))
+            + &report_step("c", path, Some("h"))
+            + &report_step("d", "{work}/d.json", Some("h"));
+        assert!(plan_of(&two_waves).is_ok());
+    }
+
+    const NOW_UNIX_S: u64 = 1004;
+
+    #[test]
+    fn a_grouped_progress_keeps_its_active_steps_in_the_running_report() {
+        let fixture = include_str!("../tests/fixtures/gate/progress-grouped.json");
+        let persisted: Progress = serde_json::from_str(fixture).unwrap();
+        let written: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        assert_eq!(serde_json::to_value(&persisted).unwrap(), written);
+        let expected: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/gate/running-grouped.json"))
+                .unwrap();
+        assert_eq!(
+            serde_json::to_value(persisted.at(NOW_UNIX_S)).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_progress_without_an_active_list_reports_none() {
+        let old = r#"{"steps":[],"current":{"name":"a","unix_s":1000},
+                      "timeout_s":null,"deadline_unix_s":null}"#;
+        let persisted: Progress = serde_json::from_str(old).unwrap();
+        let written = serde_json::to_value(&persisted).unwrap();
+        let running = serde_json::to_value(persisted.at(NOW_UNIX_S)).unwrap();
+        assert_eq!(written.get("current_steps"), None);
+        assert_eq!(running.get("current_steps"), None);
+        assert_eq!(running["current"]["elapsed_s"], 4);
+    }
+
+    #[test]
+    fn an_empty_active_list_is_written_as_one() {
+        let between = r#"{"steps":[],"current":null,"current_steps":[],
+                          "timeout_s":null,"deadline_unix_s":null}"#;
+        let persisted: Progress = serde_json::from_str(between).unwrap();
+        let running = serde_json::to_value(persisted.at(NOW_UNIX_S)).unwrap();
+        assert_eq!(running["current_steps"], serde_json::json!([]));
+    }
+
     #[test]
     fn carry_names_are_single_file_names() {
         let with = |paths: &str| {
@@ -1506,6 +1699,7 @@ mod tests {
             env: BTreeMap::new(),
             document: None,
             rerun_on_base: false,
+            parallel_group: None,
         }
     }
 
@@ -1837,6 +2031,7 @@ mod tests {
                         status: StepStatus::Pass,
                         duration_s: 0.0,
                         note: (i == 0).then(|| "two\nlines".to_string()),
+                        parallel_group: None,
                     })
                     .collect(),
                 failures: Vec::new(),

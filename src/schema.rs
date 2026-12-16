@@ -136,6 +136,22 @@ mod tests {
     }
 
     #[test]
+    fn step_groups_add_only_optional_fields() {
+        let gate = schema_for("gate").unwrap();
+        for (definition, field) in [("Step", "parallel_group"), ("GateRunning", "current_steps")] {
+            let definition = &gate["$defs"][definition];
+            assert!(definition["properties"][field].is_object(), "{field}");
+            let required = definition["required"].as_array().unwrap();
+            assert!(!required.contains(&json!(field)), "{required:?}");
+        }
+        let config = schema_for("config").unwrap();
+        let step = &config["$defs"]["Step"];
+        assert!(step["properties"]["parallel_group"].is_object(), "{step}");
+        let required = step["required"].as_array().unwrap();
+        assert!(!required.contains(&json!("parallel_group")), "{required:?}");
+    }
+
+    #[test]
     fn gate_admission_is_optional_and_lists_its_refusals() {
         let s = schema_for("gate").unwrap();
         assert!(s["properties"]["admission"].is_object());

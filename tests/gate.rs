@@ -296,6 +296,77 @@ fn failing_install_stops_the_gate_before_its_steps() {
     );
 }
 
+/// `step` as a member of `group`.
+fn member(name: &str, group: &str) -> String {
+    step(name, &["exit", "0"]).replace(" }", &format!(", parallel_group = \"{group}\" }}"))
+}
+
+#[test]
+fn only_the_members_of_a_group_of_several_steps_are_marked() {
+    let bench = Bench::new(
+        "groups",
+        &format!(
+            "[gate]\nsteps = [{}, {}, {}, {}]\n",
+            step("solo", &["exit", "0"]),
+            member("left", "checks"),
+            member("right", "checks"),
+            member("lone", "alone")
+        ),
+    );
+    let ran = bench.run(&["gate", "--no-lot"]);
+
+    assert_eq!(ran.code, 0, "{}", ran.envelope);
+    let groups: Vec<(&str, Option<&Value>)> = ran.envelope["result"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["name"].as_str().unwrap(), s.get("parallel_group")))
+        .collect();
+    let checks = json!("checks");
+    assert_eq!(
+        groups,
+        [
+            ("clone+overlay", None),
+            ("solo", None),
+            ("left", Some(&checks)),
+            ("right", Some(&checks)),
+            ("lone", None),
+        ]
+    );
+}
+
+#[test]
+fn a_bad_group_is_refused_before_admission() {
+    let bench = Bench::new("bad-group", &one_step());
+    let report = |name: &str| {
+        member(name, "g").replace(
+            "'exit', '0']",
+            "'--json', '{work}/r.json'], report = \"ci-replay-json\"",
+        )
+    };
+    for (steps, why) in [
+        (
+            [
+                member("a", "g"),
+                step("b", &["exit", "0"]),
+                member("c", "g"),
+            ]
+            .join(", "),
+            "resumes",
+        ),
+        ([report("a"), report("b")].join(", "), "same report"),
+    ] {
+        bench.configure(&format!("[gate]\nsteps = [{steps}]\n"));
+        let ran = bench.run(&["gate", "--no-lot"]);
+
+        assert_eq!(ran.code, 2, "{why}: {}", ran.envelope);
+        let reason = ran.envelope["reason"].as_str().unwrap();
+        assert!(reason.contains(why), "{reason}");
+        assert!(!bench.home.join("gate.lock").exists(), "{why}");
+        assert!(!bench.home.join("runs").exists(), "{why}");
+    }
+}
+
 #[test]
 fn lot_is_overlaid_and_staged_in_the_clone_only() {
     let bench = Bench::new(
@@ -2714,6 +2785,35 @@ mod admission {
         let mut wrong = ended.clone();
         wrong["result"] = json!({});
         assert!(check(&schema, &schema, &wrong).is_err(), "an empty result");
+    }
+
+    #[test]
+    fn the_step_group_fields_match_the_gate_schema() {
+        let schema = dokimasia::schema::schema_for("gate").unwrap();
+        let running: Value =
+            serde_json::from_str(include_str!("fixtures/gate/running-grouped.json")).unwrap();
+        check(&schema, &schema["$defs"]["GateRunning"], &running).unwrap();
+        for pointer in [
+            "/current_steps",
+            "/current_steps/0/elapsed_s",
+            "/steps/0/parallel_group",
+        ] {
+            let mut wrong = running.clone();
+            *wrong.pointer_mut(pointer).unwrap() = json!(true);
+            let checked = check(&schema, &schema["$defs"]["GateRunning"], &wrong);
+            assert!(checked.is_err(), "{pointer}");
+        }
+        let bench = Bench::new(
+            "schema-group",
+            &format!(
+                "[gate]\nsteps = [{}, {}]\n",
+                member("left", "checks"),
+                member("right", "checks")
+            ),
+        );
+        let ended = bench.run(&["gate", "--no-lot"]).envelope;
+        assert_eq!(ended["result"]["steps"][1]["parallel_group"], "checks");
+        check(&schema, &schema, &ended).unwrap();
     }
 
     #[test]
