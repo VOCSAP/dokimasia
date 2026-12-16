@@ -337,6 +337,34 @@ fn a_split_log_refuses_a_path_that_already_exists_on_either_side() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn a_split_log_that_cannot_be_removed_after_a_refusal_is_named_in_the_reason() {
+    let dir = scratch("split-kept");
+    fs::write(dir.join("err.log"), b"taken").unwrap();
+    let icacls = |args: &[&str]| {
+        let done = std::process::Command::new("icacls")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "icacls {args:?}: {done:?}");
+    };
+    // Everyone is denied deleting what is in the folder, files created later included.
+    icacls(&["/deny", "*S-1-1-0:(OI)(CI)(DE,DC)"]);
+    let result = run(&split_spec(&["both-streams"], &dir), &Cancel::new());
+    icacls(&["/remove:d", "*S-1-1-0"]);
+
+    let out = dir.join("out.log");
+    assert!(out.exists(), "the removal was not refused");
+    let Outcome::SpawnFailed { reason } = &result.outcome else {
+        panic!("{:?}", result.outcome);
+    };
+    assert!(reason.contains("err.log already exists"), "{reason}");
+    let left = format!("{} is left behind", out.display());
+    assert!(reason.contains(&left), "{reason}");
+}
+
 #[test]
 fn a_split_log_cut_on_one_stream_is_flagged_and_the_other_stream_is_whole() {
     let dir = scratch("split-truncate");

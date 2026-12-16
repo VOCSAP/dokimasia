@@ -455,8 +455,10 @@ fn run_with_limit(spec: &Spec, cancel: &Cancel, memory_limit: Option<u64>) -> Ru
                 Ok(file) => file,
                 Err(reason) => {
                     drop(out);
-                    let _ = std::fs::remove_file(stdout);
-                    return failed(reason);
+                    return failed(match std::fs::remove_file(stdout) {
+                        Ok(()) => reason,
+                        Err(e) => format!("{reason}; {} is left behind: {e}", stdout.display()),
+                    });
                 }
             };
             (
