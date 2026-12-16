@@ -668,6 +668,7 @@ pub fn run(
                 env: &env,
                 cancel,
                 carry: &carry,
+                grouped: planned.iter().any(|p| p.parallel_group.is_some()),
                 budget: gated
                     .config
                     .gate
@@ -758,6 +759,8 @@ struct Context<'a> {
     env: &'a EnvPolicy,
     cancel: &'a Cancel,
     carry: &'a [String],
+    /// The plan has a group of several steps.
+    grouped: bool,
     /// Time left to the installs and steps together, from `gate.timeout_min`.
     budget: Option<Duration>,
     /// End of that budget, once the installs and steps have started.
@@ -813,17 +816,17 @@ impl Context<'_> {
             name: name.to_string(),
             unix_s: unix_now(),
         });
-        self.record_started(steps, current)
+        self.record_running(steps, current.into_iter().collect())
     }
 
-    /// `record_progress` for a step that started earlier.
-    fn record_started(&self, steps: &[Step], current: Option<Started>) -> Result<(), Failure> {
+    /// `record_progress` for steps that started earlier, in plan order.
+    fn record_running(&self, steps: &[Step], running: Vec<Started>) -> Result<(), Failure> {
         let failed = |e: std::io::Error| environment(format!("cannot write run state: {e}"));
         let mut recorded = state::read_state(self.files).map_err(failed)?;
         recorded.progress = Some(Progress {
             steps: steps.to_vec(),
-            current,
-            current_steps: None,
+            current: running.first().cloned(),
+            current_steps: self.grouped.then_some(running),
             timeout_s: self.budget.map(|b| b.as_secs()),
             deadline_unix_s: self.deadline_unix_s.get(),
         });
@@ -1155,8 +1158,43 @@ fn launch_of<'a>(
     }
 }
 
-/// Records a step whose command has ended. `stopped_by_gate` says why the gate itself ended
-/// commands, which is not an interruption of the user.
+/// What the end of its command says of a step, before its report is read. `stopped_by_gate`
+/// says why the gate itself ended commands, which is not an interruption of the user.
+fn ended_step(mut step: Step, run: &Run, stopped_by_gate: Option<&str>) -> Step {
+    step.duration_s = run.duration.as_secs_f64();
+    match &run.outcome {
+        Outcome::Exited { code } => {
+            step.exit = Some(*code);
+            step.status = if *code == 0 {
+                StepStatus::Pass
+            } else {
+                StepStatus::Fail
+            };
+        }
+        Outcome::TimedOut => {
+            step.status = StepStatus::Timeout;
+            step.note = Some("gate timeout_min reached".to_string());
+        }
+        Outcome::Interrupted => {
+            step.status = StepStatus::Fail;
+            step.note = Some(match stopped_by_gate {
+                Some(why) => format!("stopped: {why}"),
+                None => "interrupted".to_string(),
+            });
+        }
+        Outcome::SpawnFailed { reason } => {
+            step.status = StepStatus::Fail;
+            step.note = Some(reason.clone());
+        }
+    }
+    if run.log_truncated {
+        step.note
+            .get_or_insert_with(|| format!("log truncated at {} bytes", runner::LOG_LIMIT));
+    }
+    step
+}
+
+/// Records a step whose command has ended.
 fn settle(
     ctx: &Context,
     launch: Launch,
@@ -1167,43 +1205,17 @@ fn settle(
     ended: &mut Ended,
 ) {
     let p = launch.planned;
-    let mut step = launch.step;
-    step.duration_s = run.duration.as_secs_f64();
+    let stopped_by_gate = stopped_by_gate.filter(|_| !ctx.cancel.is_cancelled());
     match run.outcome {
-        Outcome::Exited { code } => {
-            step.exit = Some(code);
-            step.status = if code == 0 {
-                StepStatus::Pass
-            } else {
-                StepStatus::Fail
-            };
+        Outcome::TimedOut => ended.stopped = Some("gate timeout_min reached"),
+        Outcome::Interrupted if stopped_by_gate.is_none() => {
+            ended.interrupted = true;
+            ended.stopped = Some("interrupted");
         }
-        Outcome::TimedOut => {
-            step.status = StepStatus::Timeout;
-            step.note = Some("gate timeout_min reached".to_string());
-            ended.stopped = Some("gate timeout_min reached");
-        }
-        Outcome::Interrupted => {
-            step.status = StepStatus::Fail;
-            match stopped_by_gate.filter(|_| !ctx.cancel.is_cancelled()) {
-                Some(why) => step.note = Some(format!("stopped: {why}")),
-                None => {
-                    step.note = Some("interrupted".to_string());
-                    ended.interrupted = true;
-                    ended.stopped = Some("interrupted");
-                }
-            }
-        }
-        Outcome::SpawnFailed { reason } => {
-            step.status = StepStatus::Fail;
-            step.note = Some(reason);
-            ended.spawn_failed = true;
-        }
+        Outcome::SpawnFailed { .. } => ended.spawn_failed = true,
+        _ => {}
     }
-    if run.log_truncated {
-        step.note
-            .get_or_insert_with(|| format!("log truncated at {} bytes", runner::LOG_LIMIT));
-    }
+    let mut step = ended_step(launch.step, &run, stopped_by_gate);
     if let Some(document) = &launch.document {
         ended.replays.extend(attribution::read_step(
             ctx,
@@ -1391,17 +1403,21 @@ fn run_group(
         &specs,
         ctx.cancel,
         |spec, stop| runner::run_until(spec, stop, deadline),
-        |active| {
-            for &at in active {
-                since[at].get_or_insert_with(unix_now);
-            }
-            let current = active.first().and_then(|&at| {
-                since[at].map(|unix_s| Started {
+        |active, known| {
+            let running = active
+                .iter()
+                .map(|&at| Started {
                     name: members[at].name.clone(),
-                    unix_s,
+                    unix_s: *since[at].get_or_insert_with(unix_now),
                 })
-            });
-            ctx.record_started(&result.steps, current)
+                .collect();
+            let mut steps = result.steps.clone();
+            for (launch, member) in launches.iter().zip(known) {
+                if let wave::Member::Ran(run) = member {
+                    steps.push(ended_step(launch.step.clone(), run, None));
+                }
+            }
+            ctx.record_running(&steps, running)
         },
     );
     let launched = wave.members.iter();
@@ -1616,15 +1632,30 @@ fn exit_code(code: u64) -> ExitCode {
     }
 }
 
-/// A truncation hides finished steps only.
+/// A truncation hides finished steps first, and counts the running ones it cannot show.
 fn running_lines(head: String, running: Option<&GateRunning>, verdict: String) -> Vec<String> {
     let mut lines = vec![head];
     let mut tail = Vec::new();
     if let Some(running) = running {
         lines.extend(running.steps.iter().map(step_text));
-        if let Some(current) = &running.current {
-            let elapsed = human(current.elapsed_s as f64);
-            tail.push(format!("RUN {} {elapsed}", current.name));
+        let active = match &running.current_steps {
+            Some(all) => all.as_slice(),
+            None => running.current.as_slice(),
+        };
+        tail.extend(
+            active
+                .iter()
+                .map(|step| format!("RUN {} {}", step.name, human(step.elapsed_s as f64))),
+        );
+        // The head, the verdict, the budget and the line standing for the finished steps.
+        let others = 2
+            + usize::from(running.budget_left_s.is_some())
+            + usize::from(!running.steps.is_empty());
+        let room = SUMMARY_LINES - others;
+        if tail.len() > room {
+            let hidden = tail.len() - (room - 1);
+            tail.truncate(room - 1);
+            tail.push(format!("... {hidden} more running (see --json)"));
         }
         if let Some(left) = running.budget_left_s {
             tail.push(format!("budget {} left of timeout_min", human(left as f64)));
@@ -1880,6 +1911,63 @@ mod tests {
         assert_eq!(running["current_steps"], serde_json::json!([]));
     }
 
+    /// The `gate status` of `finished` steps and `active` ones, with a budget left.
+    fn status_of(finished: usize, active: usize) -> Vec<String> {
+        let running = GateRunning {
+            steps: (0..finished)
+                .map(|n| Step {
+                    name: format!("done{n}"),
+                    kind: StepKind::Gate,
+                    argv: Vec::new(),
+                    cwd: String::new(),
+                    exit: Some(0),
+                    status: StepStatus::Pass,
+                    duration_s: 0.0,
+                    note: None,
+                    parallel_group: None,
+                })
+                .collect(),
+            current: None,
+            current_steps: Some(
+                (0..active)
+                    .map(|n| CurrentStep {
+                        name: format!("m{n}"),
+                        elapsed_s: 1,
+                    })
+                    .collect(),
+            ),
+            budget_left_s: Some(60),
+        };
+        running_lines("head".to_string(), Some(&running), "verdict".to_string())
+    }
+
+    fn running(lines: &[String]) -> usize {
+        lines.iter().filter(|l| l.starts_with("RUN ")).count()
+    }
+
+    #[test]
+    fn a_status_counts_the_running_steps_its_lines_cannot_show() {
+        for (finished, shown, hidden) in [(3, 15, 10), (0, 16, 9)] {
+            let lines = status_of(finished, 25);
+            assert_eq!(lines.len(), 20, "{lines:?}");
+            assert_eq!(lines[0], "head");
+            assert_eq!(lines[19], "verdict");
+            assert!(lines[18].starts_with("budget "), "{lines:?}");
+            assert_eq!(
+                lines[17],
+                format!("... {hidden} more running (see --json)"),
+                "{lines:?}"
+            );
+            assert_eq!(running(&lines), shown, "{lines:?}");
+        }
+
+        // As many as there is room for: none is counted as hidden.
+        let lines = status_of(3, 16);
+        assert_eq!((lines.len(), running(&lines)), (20, 16), "{lines:?}");
+        assert!(lines[1].starts_with("... 3 more "), "{lines:?}");
+        assert!(!lines[17].starts_with("... "), "{lines:?}");
+    }
+
     #[test]
     fn carry_names_are_single_file_names() {
         let with = |paths: &str| {
@@ -1980,6 +2068,7 @@ mod tests {
             env: &env,
             cancel: &cancel,
             carry: &[],
+            grouped: false,
             budget: Some(budget),
             deadline_unix_s: Cell::new(None),
             log_room: Cell::new(0),
@@ -2156,6 +2245,7 @@ mod tests {
             env: &env,
             cancel: &cancel,
             carry: &[],
+            grouped: false,
             budget: Some(Duration::from_secs(1)),
             deadline_unix_s: Cell::new(None),
             log_room: Cell::new(0),
@@ -2301,6 +2391,7 @@ mod tests {
             env: &env,
             cancel: &cancel,
             carry: &[],
+            grouped: false,
             budget: Some(Duration::from_secs(5)),
             deadline_unix_s: Cell::new(None),
             log_room: Cell::new(0),

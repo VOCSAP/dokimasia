@@ -26,13 +26,14 @@ pub(super) struct Wave {
 }
 
 /// Starts every command and returns once each one launched has ended. `publish` gets the
-/// commands running, before each launch with the one about to start and after each end; it
-/// failing, or a worker panicking, stops the running ones and launches no other.
+/// commands running, before each launch with the one about to start and after each end, and
+/// what is known of every command; it failing, or a worker panicking, stops the running ones
+/// and launches no other.
 pub(super) fn run_wave(
     specs: &[Spec],
     user: &Cancel,
     execute: impl Fn(&Spec, &Cancel) -> Run + Sync,
-    mut publish: impl FnMut(&[usize]) -> Result<(), Failure>,
+    mut publish: impl FnMut(&[usize], &[Member]) -> Result<(), Failure>,
 ) -> Wave {
     const UNRECORDED: &str = "progress not recorded";
     // Raised for the user and for the gate alike; only the former ends the gate as interrupted.
@@ -47,7 +48,7 @@ pub(super) fn run_wave(
                 break;
             }
             active.push(at);
-            if let Err(failure) = publish(&active) {
+            if let Err(failure) = publish(&active, &members) {
                 broken = Some((UNRECORDED, failure));
                 active.pop();
                 break;
@@ -70,7 +71,7 @@ pub(super) fn run_wave(
                 Ok(run) => {
                     members[at] = Member::Ran(run);
                     if broken.is_none()
-                        && let Err(failure) = publish(&active)
+                        && let Err(failure) = publish(&active, &members)
                     {
                         broken = Some((UNRECORDED, failure));
                     }
@@ -161,7 +162,7 @@ mod tests {
                 }
                 panic!("injected worker panic")
             },
-            |_| Ok(()),
+            |_, _| Ok(()),
         );
         assert_eq!(outcomes(&wave), ["Interrupted", "panicked"]);
         let (_, failure) = wave.broken.expect("a broken wave");
@@ -170,9 +171,9 @@ mod tests {
         assert!(!user.is_cancelled());
     }
 
-    fn refuses_call(refused: usize) -> impl FnMut(&[usize]) -> Result<(), Failure> {
+    fn refuses_call(refused: usize) -> impl FnMut(&[usize], &[Member]) -> Result<(), Failure> {
         let mut calls = 0;
-        move |_| {
+        move |_, _| {
             calls += 1;
             if calls == refused {
                 Err(Failure::new(ExitCode::Environment, "unwritable"))
@@ -223,6 +224,7 @@ mod tests {
     #[test]
     fn a_publication_lists_the_members_running_in_their_order() {
         let mut published = Vec::new();
+        let mut known_ended = Vec::new();
         let first_ended = AtomicBool::new(false);
         let wave = run_wave(
             &[command("last"), command("first")],
@@ -237,15 +239,20 @@ mod tests {
                 }
                 ran(Outcome::Exited { code: 0 })
             },
-            |active| {
+            |active, members| {
                 if published.len() >= 2 && active == [0] {
                     first_ended.store(true, Ordering::SeqCst);
                 }
                 published.push(active.to_vec());
+                let ended: Vec<usize> = (0..members.len())
+                    .filter(|&at| matches!(members[at], Member::Ran(_)))
+                    .collect();
+                known_ended.push(ended);
                 Ok(())
             },
         );
         assert!(wave.broken.is_none());
         assert_eq!(published, [vec![0], vec![0, 1], vec![0], vec![]]);
+        assert_eq!(known_ended, [vec![], vec![], vec![1], vec![0, 1]]);
     }
 }

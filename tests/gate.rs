@@ -455,6 +455,91 @@ fn each_member_of_a_group_gets_its_own_temp_dir() {
     );
 }
 
+#[cfg(windows)]
+fn names(list: &Value) -> Vec<&str> {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .map(|step| step["name"].as_str().unwrap())
+        .collect()
+}
+
+#[cfg(windows)]
+#[test]
+fn a_finished_member_is_shown_while_its_sisters_run() {
+    let bench = Bench::new("group-progress", "");
+    let flag = |name: &str| bench.home.join(name);
+    let (probed, release) = (flag("probed"), flag("release"));
+    let waiting = |name: &str| {
+        joined(
+            step(name, &["wait-file", release.to_str().unwrap(), "60"]),
+            "g",
+        )
+    };
+    let quick = joined(
+        step(
+            "quick",
+            &["linger", "2100", flag("ended").to_str().unwrap()],
+        ),
+        "g",
+    );
+    bench.configure(&format!(
+        "toolchain = [{{ name = \"tool\", probe = [{}, 'wait-file', '{}', '60'], matches = '^$' }}]\n{}",
+        probe(),
+        probed.display(),
+        gate_of(&[waiting("slow"), quick, waiting("held"), step("next", &["exit", "0"])])
+    ));
+    let holder = Holder::over(&bench, &["gate", "--no-lot"], release.clone());
+
+    let probing = status_while(&bench, &holder.run_id, "toolchain");
+    assert_eq!(
+        names(&probing.envelope["progress"]["current_steps"]),
+        ["toolchain"]
+    );
+    fs::write(&probed, "").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        let status = status_while(&bench, &holder.run_id, "slow");
+        if has_line(&status, "PASS quick ") {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "{:?}", status.stdout);
+        sleep(Duration::from_millis(50));
+    };
+    assert!(has_line(&status, "RUN held "), "{:?}", status.stdout);
+    let progress = &status.envelope["progress"];
+    assert_eq!(names(&progress["steps"]), ["clone+overlay", "quick"]);
+    assert_eq!(names(&progress["current_steps"]), ["slow", "held"]);
+    assert_eq!(progress["current"]["name"], "slow");
+    // Taken at its own start, not when its sister ended.
+    let elapsed = progress["current_steps"][0]["elapsed_s"].as_u64().unwrap();
+    assert!(elapsed >= 2, "{progress}");
+
+    assert_eq!(holder.release(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn only_a_run_with_a_group_of_several_steps_records_a_list_of_running_steps() {
+    let bench = Bench::new("group-list", "");
+    let recorded = |config: &str| {
+        bench.configure(config);
+        let ran = bench.run(&["gate", "--no-lot"]);
+        assert_eq!(ran.code, 0, "{}", ran.envelope);
+        let state = fs::read(bench.runs(&run_id(&ran), "state.json")).unwrap();
+        serde_json::from_slice::<Value>(&state).unwrap()["progress"].clone()
+    };
+
+    let grouped = recorded(&gate_of(&[member("left", "g"), member("right", "g")]));
+    assert_eq!(grouped["current_steps"], json!([]), "{grouped}");
+    assert_eq!(grouped["current"], Value::Null);
+    assert_eq!(names(&grouped["steps"]), ["clone+overlay", "left", "right"]);
+
+    let alone = recorded(&gate_of(&[member("left", "g"), member("right", "h")]));
+    assert_eq!(alone.get("current_steps"), None, "{alone}");
+}
+
 /// `path` with one separator, for a path a config wrote with `/`.
 #[cfg(windows)]
 fn canonical_text(path: &Path) -> String {

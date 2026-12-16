@@ -638,6 +638,7 @@ mod tests {
             env: &env,
             cancel: &cancel,
             carry: &[],
+            grouped: false,
             budget: None,
             deadline_unix_s: Cell::new(None),
             log_room: Cell::new(LOG_TOTAL_LIMIT),
