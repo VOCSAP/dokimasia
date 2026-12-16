@@ -853,11 +853,18 @@ fn a_hanging_file_is_a_timeout_whose_reporter_is_incomplete() {
 
 #[test]
 fn the_markers_that_hide_passing_tests_never_reach_the_runner() {
+    let cases: &[bool] = if cfg!(windows) {
+        &[false, true]
+    } else {
+        &[true]
+    };
     for marker in ["AGENT", "REPL_ID", "CLAUDECODE", "FORCE_COLOR"] {
-        // SAFETY: the probe removes these from every child, so no other test of this binary
-        // depends on them.
-        unsafe { std::env::set_var(marker, "1") };
-        for explicit in [false, true] {
+        // SAFETY: Windows only, where `set_var` is safe in a multithreaded process.
+        #[cfg(windows)]
+        unsafe {
+            std::env::set_var(marker, "1")
+        };
+        for &explicit in cases {
             let project = Project::new("proc-env", &[("a.test.ts", GREEN)]);
             let mut probe = project.probe(&["env", marker]);
             if explicit {
