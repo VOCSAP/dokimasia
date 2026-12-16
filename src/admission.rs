@@ -3,6 +3,7 @@
 //! same work directory or `--json` file, and every other writer of a `--json` file goes
 //! through `publish`, which writes nowhere a gate holds.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io;
@@ -18,8 +19,10 @@ use sha2::{Digest, Sha256};
 
 use crate::config;
 use crate::contract::{self, ExitCode, Failure};
+use crate::gate_memory::{self, Active, Check, Decision, MemoryCheck, Reason};
 use crate::gate_monitor;
 use crate::lock::{self, Lock};
+use crate::resources::PhysicalMemory;
 use crate::runner::Cancel;
 use crate::state::{self, RunFiles};
 use crate::temp;
@@ -34,7 +37,7 @@ const PUBLISH_POLL: Duration = Duration::from_millis(20);
 const GATE: &str = "gate";
 
 /// Raised when a change to the entry would make another build count it wrong.
-const PROTOCOL_VERSION: u32 = 1;
+const PROTOCOL_VERSION: u32 = 2;
 
 /// Places are tied to their process by PID and creation time, which is only read on
 /// Windows. Elsewhere one gate runs per state directory, excluded by `gate.lock` itself.
@@ -60,16 +63,23 @@ pub enum RefusalCode {
     Output,
     /// A build that runs one gate at a time holds the state directory.
     OlderBuild,
+    /// The committed memory reserved by the running gates and expected of this one exceeds
+    /// the budget.
+    Budget,
+    /// The committed memory expected of this gate exceeds the physical memory available.
+    Oom,
 }
 
 impl RefusalCode {
-    const ALL: [RefusalCode; 6] = [
+    const ALL: [RefusalCode; 8] = [
         RefusalCode::Repository,
         RefusalCode::Capacity,
         RefusalCode::Admission,
         RefusalCode::Work,
         RefusalCode::Output,
         RefusalCode::OlderBuild,
+        RefusalCode::Budget,
+        RefusalCode::Oom,
     ];
 
     fn prefix(self) -> String {
@@ -80,6 +90,8 @@ impl RefusalCode {
             RefusalCode::Work => "work",
             RefusalCode::Output => "output",
             RefusalCode::OlderBuild => "older-build",
+            RefusalCode::Budget => "budget",
+            RefusalCode::Oom => "oom",
         };
         format!("gate busy [{tag}]")
     }
@@ -97,7 +109,7 @@ impl RefusalCode {
 }
 
 /// What admission has to say about a run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AdmissionReport {
     /// Why the gate was refused.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -105,6 +117,9 @@ pub struct AdmissionReport {
     /// The git directory that the worktrees of the gated repository share.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repository: Option<PathBuf>,
+    /// What the memory budget was compared with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MemoryCheck>,
 }
 
 /// The report of a run that ended on `reason`, if admission refused it.
@@ -112,6 +127,7 @@ pub fn refusal_report(reason: &str) -> Option<AdmissionReport> {
     RefusalCode::of(reason).map(|code| AdmissionReport {
         reason_code: Some(code),
         repository: None,
+        memory: None,
     })
 }
 
@@ -121,6 +137,7 @@ pub fn running_report(home: &Path, run_id: &str) -> Option<AdmissionReport> {
     Some(AdmissionReport {
         reason_code: None,
         repository: Some(holder.common_dir),
+        memory: None,
     })
 }
 
@@ -140,6 +157,8 @@ struct Holder {
     work: Option<PathBuf>,
     /// The `--json` destination.
     output: Option<PathBuf>,
+    /// Committed memory reserved for the gate; `None` when its plan has no estimate.
+    estimate_bytes: Option<u64>,
 }
 
 impl fmt::Display for Holder {
@@ -156,8 +175,8 @@ impl Holder {
     }
 }
 
-/// What a gate is about to write outside its own run files.
-#[derive(Debug, Default)]
+/// What a gate is about to write outside its own run files, and the memory it is about to take.
+#[derive(Default)]
 pub struct Claims<'a> {
     /// `--work`.
     pub work: Option<&'a Path>,
@@ -165,6 +184,22 @@ pub struct Claims<'a> {
     pub work_root: Option<&'a Path>,
     /// `--json`.
     pub output: Option<&'a Path>,
+    /// `None` reserves and compares no memory.
+    pub memory: Option<&'a MemoryDemand<'a>>,
+}
+
+/// What the plan of a candidate gate is expected to take, and what it may.
+pub struct MemoryDemand<'a> {
+    /// `[gate] memory_budget_percent`; `None` compares nothing.
+    pub budget_percent: Option<u8>,
+    pub project_id: &'a str,
+    pub project_root: &'a Path,
+    /// Fingerprint of the plan.
+    pub plan: &'a str,
+    /// Read at each attempt, under the transaction.
+    pub physical: &'a dyn Fn() -> Result<PhysicalMemory, String>,
+    /// What the last attempt compared, for the report of the run or of its refusal.
+    pub checked: RefCell<Option<MemoryCheck>>,
 }
 
 /// One place, and its repository, until dropped.
@@ -260,6 +295,8 @@ impl Drop for Admission {
                 let _ = fs::remove_file(&state);
             }
         }
+        // Removed with the place: a place without its sample makes the next gate refuse.
+        let _ = fs::remove_file(gate_monitor::sidecar_path(&self.home, &self.holder.run_id));
         let entry = self.entry();
         if read_place(&entry).is_ok_and(|held| held.as_ref() == Some(&self.holder)) {
             let _ = fs::remove_file(entry);
@@ -275,12 +312,16 @@ struct Candidate<'a> {
     work_root: Option<PathBuf>,
     output: Option<PathBuf>,
     places: NonZeroU32,
+    memory: Option<&'a MemoryDemand<'a>>,
+    started: Instant,
     deadline: Instant,
 }
 
 enum Turn {
     Admitted(Box<Admission>),
     Refused(RefusalCode, String),
+    /// Refused for what no gate ending can change.
+    Hopeless(RefusalCode, String),
 }
 
 /// Takes a place for a gate of the repository whose shared git directory is `common_dir`,
@@ -295,6 +336,11 @@ pub fn admit(
     next_run_id: &mut dyn FnMut() -> String,
 ) -> Result<Box<Admission>, Failure> {
     check_places(places, COUNTED)?;
+    check_budget(
+        claims.memory.and_then(|memory| memory.budget_percent),
+        COUNTED,
+    )?;
+    let started = Instant::now();
     if let Some(output) = claims.output {
         refuse_in_home(home, &target(output))?;
     }
@@ -307,6 +353,8 @@ pub fn admit(
         work_root: claims.work_root.map(temp::resolved),
         output: claims.output.map(target),
         places,
+        memory: claims.memory,
+        started,
         deadline,
     };
     loop {
@@ -318,6 +366,7 @@ pub fn admit(
         }
         match candidate.turn(cancel, next_run_id)? {
             Turn::Admitted(admission) => return Ok(admission),
+            Turn::Hopeless(code, why) => return Err(code.refusal(&why)),
             Turn::Refused(code, why) if Instant::now() >= candidate.deadline => {
                 return Err(code.refusal(&why));
             }
@@ -485,6 +534,10 @@ impl Candidate<'_> {
         next_run_id: &mut dyn FnMut() -> String,
     ) -> Result<Turn, Failure> {
         let gates = gates(self.home);
+        if let Some(memory) = self.memory {
+            // What an earlier attempt compared says nothing of this one.
+            memory.checked.replace(None);
+        }
         let repository = exclusive::RepositoryLock::try_take(&self.common_dir, &self.repository)
             .map_err(|e| environment(&self.common_dir, e))?;
         let Some(repository) = repository else {
@@ -553,6 +606,13 @@ impl Candidate<'_> {
                 ),
             ));
         }
+        let estimate_bytes = match self.memory {
+            Some(memory) => match self.reservation(memory, &live)? {
+                Ok(estimate) => estimate,
+                Err(refused) => return Ok(refused),
+            },
+            None => None,
+        };
         let pid = std::process::id();
         let process_created = stamped(state::process_created(pid), COUNTED)?;
         let run_id = reserve(self.home, next_run_id)?;
@@ -572,6 +632,7 @@ impl Candidate<'_> {
                 common_dir: self.common_dir.clone(),
                 work,
                 output: self.output.clone(),
+                estimate_bytes,
             },
             deadline: self.deadline,
             transaction: Some(transaction),
@@ -579,6 +640,97 @@ impl Candidate<'_> {
             _repository: repository,
         })))
     }
+
+    /// What to reserve for the candidate beside the gates of `live`, or the turn that refuses
+    /// it. Only under the transaction.
+    fn reservation(
+        &self,
+        demand: &MemoryDemand,
+        live: &[Holder],
+    ) -> Result<Result<Option<u64>, Turn>, Failure> {
+        let profile = gate_memory::load(self.home, demand.project_id, demand.project_root);
+        let Some(percent) = demand.budget_percent else {
+            // Nothing is compared, so an unreadable profile only reserves nothing.
+            let profile = profile.ok().flatten();
+            return Ok(Ok(
+                gate_memory::estimate(profile.as_ref(), demand.plan).bytes
+            ));
+        };
+        let estimate = gate_memory::estimate(profile?.as_ref(), demand.plan);
+        let active: Vec<Active> = live
+            .iter()
+            .map(|holder| {
+                let (observed_peak_bytes, snapshot_missing) = gate_monitor::published(
+                    self.home,
+                    &holder.run_id,
+                    holder.pid,
+                    holder.process_created,
+                );
+                Active {
+                    estimate_bytes: holder.estimate_bytes,
+                    observed_peak_bytes,
+                    snapshot_missing,
+                }
+            })
+            .collect();
+        let (decision, mut check) =
+            gate_memory::decide(Some(percent), estimate, &active, (demand.physical)());
+        check.profile_fingerprint = Some(demand.plan.to_string());
+        check.wait_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let refused = match decision {
+            Decision::Admit => Ok(estimate.bytes),
+            Decision::Refuse { reason, waitable } => {
+                let code = match reason {
+                    Reason::Budget => RefusalCode::Budget,
+                    Reason::Oom => RefusalCode::Oom,
+                };
+                let why = shortfall(reason, waitable, percent, &check);
+                Err(if waitable {
+                    Turn::Refused(code, why)
+                } else {
+                    Turn::Hopeless(code, why)
+                })
+            }
+            Decision::Unavailable { why } => {
+                demand.checked.replace(Some(check));
+                return Err(Failure::new(
+                    ExitCode::Environment,
+                    format!("memory budget: committed memory cannot be compared: {why}"),
+                ));
+            }
+        };
+        demand.checked.replace(Some(check));
+        Ok(refused)
+    }
+}
+
+/// Why `check` refuses its candidate, in figures.
+fn shortfall(reason: Reason, waitable: bool, percent: u8, check: &MemoryCheck) -> String {
+    let mib = |bytes: Option<u64>| format!("{} MiB", bytes.unwrap_or_default() >> 20);
+    let budget = format!(
+        "the budget of {} ({percent}% of physical memory)",
+        mib(check.budget_bytes)
+    );
+    let mut why = format!("committed memory: {} expected", mib(check.estimate_bytes));
+    match reason {
+        Reason::Budget => why.push_str(&format!(
+            " and {} reserved by running gates exceed {budget}",
+            mib(Some(check.reserved_bytes))
+        )),
+        Reason::Oom => {
+            why.push_str(&format!(
+                ", {} of physical memory available",
+                mib(check.physical_available_bytes)
+            ));
+            if check.budget_check == Check::Failed {
+                why.push_str(&format!("; {budget} is exceeded too"));
+            }
+        }
+    }
+    if !waitable {
+        why.push_str("; no gate ending can make it fit the budget");
+    }
+    why
 }
 
 /// The lock under which places are read and taken, `None` while another gate has it.
@@ -611,6 +763,17 @@ fn check_places(places: NonZeroU32, counted: bool) -> Result<(), Failure> {
             "gate.max_parallel = {places}: more than one place needs Windows, where a place \
              is tied to its process"
         ),
+    ))
+}
+
+/// A budget nothing can be compared with is refused rather than silently passed.
+fn check_budget(percent: Option<u8>, counted: bool) -> Result<(), Failure> {
+    if counted || percent.is_none() {
+        return Ok(());
+    }
+    Err(Failure::new(
+        ExitCode::Environment,
+        "gate.memory_budget_percent needs Windows, where the memory of a gate is counted",
     ))
 }
 
@@ -722,7 +885,7 @@ fn read_place(path: &Path) -> Result<Option<Holder>, Failure> {
         Err(e) => return Err(environment(path, e)),
     };
     let value: Value = serde_json::from_slice(&bytes).map_err(|e| environment(path, e))?;
-    if value["protocol_version"] != PROTOCOL_VERSION {
+    if value["protocol_version"] != PROTOCOL_VERSION && !left_by_first_protocol(&value) {
         return Err(environment(
             path,
             format!(
@@ -734,6 +897,18 @@ fn read_place(path: &Path) -> Result<Option<Holder>, Failure> {
     serde_json::from_value(value)
         .map(Some)
         .map_err(|e| environment(path, e))
+}
+
+/// A place of the first protocol whose gate is gone holds nothing, so upgrading only waits for
+/// the gates still running.
+fn left_by_first_protocol(value: &Value) -> bool {
+    let pid = value["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok());
+    value["protocol_version"] == 1
+        && pid.is_some_and(|pid| {
+            !(COUNTED && state::process_alive(pid, value["process_created"].as_u64()))
+        })
 }
 
 fn entries(gates: &Path) -> Result<Vec<PathBuf>, Failure> {
@@ -1010,6 +1185,7 @@ mod tests {
                 common_dir: PathBuf::new(),
                 work: None,
                 output: None,
+                estimate_bytes: None,
             };
             contract::write_json_atomic(&entry(gates, run_id), &holder).unwrap();
         }
@@ -1052,6 +1228,7 @@ mod tests {
             common_dir: PathBuf::new(),
             work: None,
             output: None,
+            estimate_bytes: None,
         };
         contract::write_json_atomic(&entry(&gates, "unreadable"), &holder).unwrap();
 
@@ -1108,5 +1285,403 @@ mod tests {
         two_places(&gates);
         assert!(places(&gates, false).unwrap().is_empty());
         assert!(entries(&gates).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_memory_budget_is_refused_where_memory_is_not_counted() {
+        assert!(check_budget(None, false).is_ok());
+        assert!(check_budget(Some(50), true).is_ok());
+        let refused = check_budget(Some(50), false).unwrap_err();
+        assert_eq!(refused.code, ExitCode::Environment);
+        assert!(refused.reason.contains("Windows"), "{}", refused.reason);
+    }
+
+    /// The admission of measured gates: a machine of 100 GiB of which a tenth is the budget.
+    #[cfg(windows)]
+    mod memory {
+        use super::*;
+        use crate::gate_memory::{self, Check, Observation, ProjectProfile, Telemetry};
+        use crate::gate_monitor::{Sidecar, Subject};
+
+        const GIB: u64 = 1 << 30;
+
+        fn roomy() -> Result<PhysicalMemory, String> {
+            machine(100 * GIB)
+        }
+
+        fn machine(available_bytes: u64) -> Result<PhysicalMemory, String> {
+            Ok(PhysicalMemory {
+                total_bytes: 100 * GIB,
+                available_bytes,
+            })
+        }
+
+        /// A project known to take `peak`, if any.
+        struct Project {
+            id: String,
+            root: PathBuf,
+        }
+
+        fn project(home: &Path, name: &str, peak: Option<u64>) -> Project {
+            let root = folder(&format!("{name}-root"));
+            let id = config::project_id(&root);
+            // A process id can come back with the files of an earlier run.
+            let _ = fs::remove_file(gate_memory::profile_path(home, &id).unwrap());
+            if let Some(peak_bytes) = peak {
+                let mut profile = ProjectProfile::new(&root);
+                let seen = Observation {
+                    run_id: "earlier".to_string(),
+                    observed_at: "2030-01-01T00:00:00Z".to_string(),
+                    duration_s: 1.0,
+                    peak_bytes,
+                    cpu_user_s: 1.0,
+                    cpu_kernel_s: 1.0,
+                    incomplete: None,
+                };
+                profile.learn("plan", seen);
+                profile.save(home, &id).unwrap();
+            }
+            Project { id, root }
+        }
+
+        fn demand<'a>(
+            project: &'a Project,
+            physical: &'a dyn Fn() -> Result<PhysicalMemory, String>,
+        ) -> MemoryDemand<'a> {
+            MemoryDemand {
+                budget_percent: Some(10),
+                project_id: &project.id,
+                project_root: &project.root,
+                plan: "plan",
+                physical,
+                checked: RefCell::new(None),
+            }
+        }
+
+        /// Asks a place for a gate of a repository of its own.
+        fn ask(
+            home: &Path,
+            run_id: &str,
+            demand: &MemoryDemand,
+            wait: Option<u64>,
+        ) -> Result<Box<Admission>, Failure> {
+            let claims = Claims {
+                memory: Some(demand),
+                ..Claims::default()
+            };
+            // The repository lock is met by every test of the machine: one folder per home.
+            let bench = home.file_name().unwrap().to_string_lossy();
+            admit(
+                home,
+                &folder(&format!("{bench}-{run_id}-git")),
+                &claims,
+                NonZeroU32::new(8).unwrap(),
+                wait,
+                &Cancel::new(),
+                &mut || run_id.to_string(),
+            )
+        }
+
+        fn refusal(asked: Result<Box<Admission>, Failure>) -> Failure {
+            asked.err().expect("admitted")
+        }
+
+        fn checked(demand: &MemoryDemand) -> MemoryCheck {
+            demand.checked.borrow().clone().expect("a memory check")
+        }
+
+        /// The sample the monitor of `gate` would publish.
+        fn sample(gate: &Admission, peak_bytes: Option<u64>) -> Sidecar {
+            Sidecar {
+                run_id: gate.holder.run_id.clone(),
+                pid: gate.holder.pid,
+                process_created: gate.holder.process_created,
+                subject: Subject {
+                    project_id: String::new(),
+                    root: String::new(),
+                    plan: "plan".to_string(),
+                },
+                sequence: 1,
+                sampled_at: "2030-01-01T00:00:00Z".to_string(),
+                duration_s: 1.0,
+                peak_bytes,
+                cpu_user_s: peak_bytes.map(|_| 0.0),
+                cpu_kernel_s: peak_bytes.map(|_| 0.0),
+                unavailable: peak_bytes.is_none().then(|| "not measured".to_string()),
+            }
+        }
+
+        fn publish(home: &Path, run_id: &str, sample: &Sidecar) {
+            let path = gate_monitor::sidecar_path(home, run_id);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            contract::write_json_atomic(&path, sample).unwrap();
+        }
+
+        /// Publishes the first sample of `gate` and announces it, as a gate does.
+        fn start(home: &Path, gate: &mut Admission, peak_bytes: Option<u64>) {
+            publish(home, gate.run_id(), &sample(gate, peak_bytes));
+            gate.announce().unwrap();
+        }
+
+        /// A home of its own, emptied of what an earlier run of this process id left.
+        fn home(name: &str) -> PathBuf {
+            let home = folder(name);
+            for left in [gates(&home), home.join("admission").join("resources")] {
+                for path in entries(&left).unwrap() {
+                    fs::remove_file(path).unwrap();
+                }
+            }
+            home
+        }
+
+        #[test]
+        fn two_candidates_over_the_budget_are_never_both_admitted_and_an_exact_fit_is() {
+            let home = home("boundary");
+            let first = project(&home, "boundary-a", Some(6 * GIB));
+            let second = project(&home, "boundary-b", Some(6 * GIB));
+            let third = project(&home, "boundary-c", Some(4 * GIB));
+
+            let ahead = demand(&first, &roomy);
+            let mut held = ask(&home, "first", &ahead, None).unwrap();
+            let meanwhile = demand(&second, &roomy);
+            let refused = refusal(ask(&home, "second", &meanwhile, None));
+            assert!(
+                refused.reason.contains("gate busy [admission]"),
+                "{}",
+                refused.reason
+            );
+
+            start(&home, &mut held, None);
+            let refused = refusal(ask(&home, "second", &meanwhile, None));
+            assert_eq!(refused.code, ExitCode::Busy);
+            assert!(
+                refused.reason.contains("gate busy [budget]"),
+                "{}",
+                refused.reason
+            );
+            let check = checked(&meanwhile);
+            assert_eq!(check.reserved_bytes, 6 * GIB);
+            assert_eq!(check.budget_bytes, Some(10 * GIB));
+            assert_eq!(check.budget_check, Check::Failed);
+            assert_eq!(check.physical_check, Check::Passed);
+            assert!(!state::runs_dir(&home).join("second.state.json").exists());
+            assert!(!entry(&gates(&home), "second").exists());
+
+            ask(&home, "third", &demand(&third, &roomy), None).unwrap();
+        }
+
+        #[test]
+        fn a_first_measurement_skips_both_checks_and_is_counted_as_unmeasured() {
+            let home = home("first-measure");
+            let new = project(&home, "first-new", None);
+            let known = project(&home, "first-known", Some(GIB));
+            let none_left = || machine(1);
+
+            let newcomer = demand(&new, &none_left);
+            let mut held = ask(&home, "new", &newcomer, None).unwrap();
+            assert_eq!(checked(&newcomer).budget_check, Check::SkippedFirstProject);
+            assert_eq!(
+                checked(&newcomer).physical_check,
+                Check::SkippedFirstProject
+            );
+            start(&home, &mut held, None);
+
+            let measured = demand(&known, &roomy);
+            ask(&home, "known", &measured, None).unwrap();
+            assert_eq!(checked(&measured).unmeasured_active, 1);
+            assert_eq!(checked(&measured).reserved_bytes, 0);
+        }
+
+        #[test]
+        fn a_peak_published_between_two_admissions_is_counted_by_the_second() {
+            let home = home("growth");
+            let first = project(&home, "growth-a", Some(2 * GIB));
+            let second = project(&home, "growth-b", Some(4 * GIB));
+            let mut held = ask(&home, "first", &demand(&first, &roomy), None).unwrap();
+            start(&home, &mut held, Some(GIB));
+
+            let before = demand(&second, &roomy);
+            drop(ask(&home, "second", &before, None).unwrap());
+            assert_eq!(checked(&before).reserved_bytes, 2 * GIB);
+
+            publish(&home, "first", &sample(&held, Some(8 * GIB)));
+            let after = demand(&second, &roomy);
+            let refused = refusal(ask(&home, "second", &after, None));
+            assert!(
+                refused.reason.contains("gate busy [budget]"),
+                "{}",
+                refused.reason
+            );
+            assert_eq!(checked(&after).reserved_bytes, 8 * GIB);
+        }
+
+        #[test]
+        fn a_refusal_no_waiting_can_lift_is_given_at_the_first_attempt() {
+            let home = home("hopeless");
+            let big = project(&home, "hopeless-big", Some(20 * GIB));
+            let attempts = std::cell::Cell::new(0);
+            let short = || {
+                attempts.set(attempts.get() + 1);
+                machine(GIB)
+            };
+
+            let both = demand(&big, &short);
+            let refused = refusal(ask(&home, "both", &both, Some(60)));
+            assert!(
+                refused.reason.contains("gate busy [oom]"),
+                "{}",
+                refused.reason
+            );
+            assert!(refused.reason.contains("budget"), "{}", refused.reason);
+            assert_eq!(checked(&both).budget_check, Check::Failed);
+            assert_eq!(checked(&both).physical_check, Check::Failed);
+            assert_eq!(attempts.get(), 1);
+
+            let over = demand(&big, &roomy);
+            let refused = refusal(ask(&home, "over", &over, Some(60)));
+            assert!(
+                refused.reason.contains("gate busy [budget]"),
+                "{}",
+                refused.reason
+            );
+        }
+
+        #[test]
+        fn a_refusal_the_end_of_a_gate_can_lift_is_retried() {
+            let home = home("retried");
+            let first = project(&home, "retried-a", Some(6 * GIB));
+            let second = project(&home, "retried-b", Some(6 * GIB));
+            let mut held = ask(&home, "first", &demand(&first, &roomy), None).unwrap();
+            start(&home, &mut held, None);
+
+            let (attempted, attempts) = std::sync::mpsc::channel();
+            thread::scope(|scope| {
+                let waiter = scope.spawn(|| {
+                    let signalled = || {
+                        let _ = attempted.send(());
+                        roomy()
+                    };
+                    let waiting = demand(&second, &signalled);
+                    let admitted = ask(&home, "second", &waiting, Some(60));
+                    (admitted.is_ok(), checked(&waiting))
+                });
+                attempts.recv_timeout(Duration::from_secs(30)).unwrap();
+                drop(held);
+                let (admitted, check) = waiter.join().unwrap();
+                assert!(admitted);
+                assert_eq!(check.budget_check, Check::Passed);
+                assert!(check.wait_ms > 0);
+            });
+        }
+
+        #[test]
+        fn unusable_telemetry_refuses_a_measured_candidate_only() {
+            let home = home("telemetry");
+            let first = project(&home, "telemetry-a", Some(2 * GIB));
+            let second = project(&home, "telemetry-b", Some(2 * GIB));
+            let new = project(&home, "telemetry-new", None);
+            let mut held = ask(&home, "first", &demand(&first, &roomy), None).unwrap();
+            held.announce().unwrap();
+
+            let unusable = |what: &str| {
+                let measured = demand(&second, &roomy);
+                let refused = refusal(ask(&home, "second", &measured, None));
+                assert_eq!(refused.code, ExitCode::Environment, "{what}");
+                assert!(refused.reason.contains("memory"), "{}", refused.reason);
+                assert_eq!(checked(&measured).telemetry_status, Telemetry::Unavailable);
+            };
+            unusable("no sample");
+            let mut other = sample(&held, Some(GIB));
+            other.process_created = other.process_created.map(|stamp| stamp + 1);
+            publish(&home, "first", &other);
+            unusable("the sample of another process");
+            let mut stale = sample(&held, Some(GIB));
+            stale.unavailable = Some("the counter failed".to_string());
+            publish(&home, "first", &stale);
+            unusable("a last sample that failed");
+
+            drop(ask(&home, "newcomer", &demand(&new, &roomy), None).unwrap());
+
+            publish(&home, "first", &sample(&held, Some(GIB)));
+            let no_memory = || Err("no counter".to_string());
+            let blind = demand(&second, &no_memory);
+            let refused = refusal(ask(&home, "second", &blind, None));
+            assert_eq!(refused.code, ExitCode::Environment);
+            assert!(refused.reason.contains("no counter"), "{}", refused.reason);
+        }
+
+        #[test]
+        fn a_profile_that_cannot_be_read_refuses_only_a_gate_under_a_budget() {
+            let home = home("unreadable-profile");
+            let known = project(&home, "unreadable-profile-a", Some(GIB));
+            let path = gate_memory::profile_path(&home, &known.id).unwrap();
+            fs::write(&path, "{").unwrap();
+
+            let refused = refusal(ask(&home, "budgeted", &demand(&known, &roomy), None));
+            assert_eq!(refused.code, ExitCode::Environment);
+            assert!(
+                refused.reason.contains("memory profile"),
+                "{}",
+                refused.reason
+            );
+
+            let free = MemoryDemand {
+                budget_percent: None,
+                ..demand(&known, &roomy)
+            };
+            ask(&home, "free", &free, None).unwrap();
+            assert_eq!(*free.checked.borrow(), None);
+        }
+
+        #[test]
+        fn a_place_holds_its_reservation_and_takes_its_sample_with_it() {
+            let home = home("reservation");
+            let known = project(&home, "reservation-a", Some(3 * GIB));
+            let mut held = ask(&home, "first", &demand(&known, &roomy), None).unwrap();
+            start(&home, &mut held, Some(GIB));
+
+            let written = fs::read(entry(&gates(&home), "first")).unwrap();
+            let written: Value = serde_json::from_slice(&written).unwrap();
+            assert_eq!(written["protocol_version"], 2);
+            assert_eq!(written["estimate_bytes"], 3 * GIB);
+
+            drop(held);
+            assert!(!entry(&gates(&home), "first").exists());
+            assert!(!gate_monitor::sidecar_path(&home, "first").exists());
+        }
+
+        #[test]
+        fn a_place_of_the_first_protocol_counts_only_while_its_gate_runs() {
+            let home = home("protocol");
+            let gates = gates(&home);
+            fs::create_dir_all(&gates).unwrap();
+            let pid = std::process::id();
+            let created = state::process_created(pid);
+            let write = |process_created: Option<u64>| {
+                let place = serde_json::json!({
+                    "protocol_version": 1,
+                    "run_id": "old",
+                    "pid": pid,
+                    "process_created": process_created,
+                    "repository": "",
+                    "common_dir": "",
+                    "work": null,
+                    "output": null,
+                });
+                fs::write(entry(&gates, "old"), place.to_string()).unwrap();
+            };
+
+            write(created);
+            let refused = places(&gates, true).unwrap_err();
+            assert_eq!(refused.code, ExitCode::Environment);
+            assert!(
+                refused.reason.contains("protocol_version 1"),
+                "{}",
+                refused.reason
+            );
+
+            write(created.map(|stamp| stamp + 1));
+            assert!(places(&gates, true).unwrap().is_empty());
+        }
     }
 }

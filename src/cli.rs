@@ -264,23 +264,27 @@ pub fn run(cli: Cli) -> Result<ExitCode, Failure> {
     let kind = kind(&cli.command);
     let run_id = state::new_run_id(kind, started.0);
     let mut project = None;
+    let mut refused = None;
     Cancel::on_console_interrupt()
         .map_err(|e| Failure::new(ExitCode::Environment, e))
-        .and_then(|cancel| execute(cli, started, &run_id, &mut project, &cancel))
+        .and_then(|cancel| execute(cli, started, &run_id, &mut project, &mut refused, &cancel))
         .inspect_err(|failure| {
             if let Some(path) = &failure_json {
-                write_failure(path, kind, &run_id, project.clone(), started, failure);
+                let project = project.clone();
+                write_failure(path, kind, &run_id, project, started, failure, refused);
             }
         })
 }
 
-/// `project` is set as soon as the config is open, for the envelope of a later failure.
+/// `project` is set as soon as the config is open, and `refused` when a gate is refused on
+/// memory, for the envelope of the failure.
 /// A command that finds `cancel` raised at its end exits `Interrupted`.
 fn execute(
     cli: Cli,
     started: (SystemTime, Instant),
     run_id: &str,
     project: &mut Option<Project>,
+    refused: &mut Option<gate::AdmissionReport>,
     cancel: &Cancel,
 ) -> Result<ExitCode, Failure> {
     let cwd = current_dir()?;
@@ -386,6 +390,7 @@ fn execute(
                 cli.json.as_deref(),
                 started,
                 cancel,
+                refused,
             )
         }
         Command::Mutate(args) => {
@@ -940,9 +945,10 @@ fn write_failure(
     project: Option<Project>,
     started: (SystemTime, Instant),
     failure: &Failure,
+    refused: Option<gate::AdmissionReport>,
 ) {
     let envelope = failure_envelope(kind, run_id, project, started, failure);
-    let written = match admission::refusal_report(&failure.reason) {
+    let written = match refused.or_else(|| admission::refusal_report(&failure.reason)) {
         Some(report) => admission::publish_json(
             path,
             Publisher::Other,

@@ -315,9 +315,8 @@ fn the_export_of_a_battery_leaves_the_output_of_a_running_gate_alone() {
         &bench.home,
         &other.join(".git"),
         &Claims {
-            work: None,
-            work_root: None,
             output: Some(&out),
+            ..Claims::default()
         },
         std::num::NonZeroU32::new(2).unwrap(),
         None,

@@ -165,9 +165,12 @@ mod tests {
             "output",
             "older-build",
             "admission",
+            "budget",
+            "oom",
         ] {
             assert!(codes.contains(&format!("\"{code}\"")), "{code}: {codes}");
         }
+        assert!(s["$defs"]["MemoryCheck"]["properties"]["budget_check"].is_object());
     }
 
     #[test]

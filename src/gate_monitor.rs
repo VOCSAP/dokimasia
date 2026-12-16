@@ -114,8 +114,34 @@ fn folder(home: &Path) -> PathBuf {
     home.join("admission").join("resources")
 }
 
-fn sidecar_path(home: &Path, run_id: &str) -> PathBuf {
+pub(crate) fn sidecar_path(home: &Path, run_id: &str) -> PathBuf {
     folder(home).join(format!("{run_id}.json"))
+}
+
+/// The highest peak the gate holding the place of `run_id` has published, and whether its
+/// measure is unusable: no sample, the sample of another process, or one whose figures a later
+/// failure left behind.
+pub(crate) fn published(
+    home: &Path,
+    run_id: &str,
+    pid: u32,
+    process_created: Option<u64>,
+) -> (Option<u64>, bool) {
+    let sample = fs::read(sidecar_path(home, run_id))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Sidecar>(&bytes).ok())
+        .filter(|sample| {
+            sample.run_id == run_id
+                && sample.pid == pid
+                && sample.process_created == process_created
+        });
+    match sample {
+        Some(sample) => (
+            sample.peak_bytes,
+            sample.unavailable.is_some() && sample.peak_bytes.is_some(),
+        ),
+        None => (None, true),
+    }
 }
 
 /// A lost sample only ages what is read of a running gate: the run is learned from its own
@@ -125,8 +151,8 @@ fn publish(home: &Path, sidecar: &Sidecar) {
         .and_then(|()| contract::write_json_atomic(&sidecar_path(home, &sidecar.run_id), sidecar));
 }
 
-/// The sampling of the gate this process runs. Dropped before `finish`, it leaves its sidecar
-/// to be learned as an interrupted run.
+/// The sampling of the gate this process runs. Its sidecar goes with the place of the gate;
+/// left by a killed process, it is learned as an interrupted run.
 pub struct Monitor {
     home: PathBuf,
     started: Instant,
@@ -164,14 +190,20 @@ impl Monitor {
         self.thread.take()?.join().ok()
     }
 
-    /// Takes the final sample, learns the run and removes the sidecar. Returns a warning for
-    /// the verdict; nothing here changes it.
+    /// Takes the final sample, publishes it and learns the run. Returns a warning for the
+    /// verdict; nothing here changes it.
     pub fn finish(mut self, workload: Workload) -> Option<String> {
         let mut sidecar = self.join()?;
-        let warning = match workload {
-            Workload::NotStarted => None,
+        match workload {
+            Workload::NotStarted => {
+                // Nothing left for a later admission to learn, should the place outlive us.
+                sidecar.peak_bytes = None;
+                publish(&self.home, &sidecar);
+                None
+            }
             workload => {
                 sidecar.sample(self.started);
+                publish(&self.home, &sidecar);
                 let incomplete = match (&sidecar.unavailable, workload) {
                     (Some(why), _) => Some(format!("the final sample failed: {why}")),
                     (None, Workload::Partial(why)) => Some(why),
@@ -188,9 +220,7 @@ impl Monitor {
                         .map(|why| format!("memory profile: this run was not measured: {why}")),
                 }
             }
-        };
-        let _ = fs::remove_file(sidecar_path(&self.home, &sidecar.run_id));
-        warning
+        }
     }
 }
 
@@ -331,13 +361,30 @@ mod tests {
     }
 
     #[test]
-    fn a_gate_that_never_started_leaves_no_sample_and_teaches_nothing() {
+    fn a_gate_that_never_started_teaches_nothing_even_to_a_later_admission() {
         let (home, subject) = bench("not-started");
         let monitor = Monitor::start(&home, "run", subject.clone());
         assert!(sidecar_path(&home, "run").is_file());
         assert_eq!(monitor.finish(Workload::NotStarted), None);
-        assert!(!sidecar_path(&home, "run").exists());
         assert_eq!(learned(&home, &subject), None);
+
+        // Read once its process is gone.
+        let path = sidecar_path(&home, "run");
+        let mut left: Sidecar = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        left.process_created = Some(1);
+        publish(&home, &left);
+        reap(&home);
+        assert!(!path.exists());
+        assert_eq!(learned(&home, &subject), None);
+    }
+
+    /// Its place is still held while the verdict is written.
+    #[test]
+    fn the_sample_of_a_finished_gate_stays_for_whoever_reads_its_place() {
+        let (home, subject) = bench("finished");
+        let monitor = Monitor::start(&home, "run", subject);
+        monitor.finish(Workload::Complete);
+        assert!(sidecar_path(&home, "run").is_file());
     }
 
     #[test]

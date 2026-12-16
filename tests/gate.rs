@@ -3915,6 +3915,8 @@ mod admission {
 /// What a gate learns about its memory cost.
 #[cfg(windows)]
 mod memory {
+    use dokimasia::gate_memory::{Observation, ProjectProfile};
+
     use super::*;
 
     const MIB: u64 = 1 << 20;
@@ -4140,5 +4142,163 @@ mod memory {
         let after_two = profile(&bench.home, &last.envelope);
         assert_eq!(learned(&after_two, killed).1, known);
         assert_eq!(after_two["sequence"], 3, "{after_two}");
+    }
+
+    fn budget(home: &Path, percent: u8) {
+        fs::write(
+            home.join("config.toml"),
+            format!("[gate]\nmax_parallel = 2\nmemory_budget_percent = {percent}\n"),
+        )
+        .unwrap();
+    }
+
+    /// `percent` of the physical memory of this machine.
+    fn share(percent: u64) -> u64 {
+        dokimasia::resources::physical_memory().unwrap().total_bytes / 100 * percent
+    }
+
+    /// Makes the project of `bench` one measured at `peak_bytes`.
+    fn measured(bench: &Bench, peak_bytes: u64) {
+        let mut profile = ProjectProfile::new(&bench.repo);
+        let seen = Observation {
+            run_id: "earlier".to_string(),
+            observed_at: "2030-01-01T00:00:00Z".to_string(),
+            duration_s: 1.0,
+            peak_bytes,
+            cpu_user_s: 1.0,
+            cpu_kernel_s: 1.0,
+            incomplete: None,
+        };
+        profile.learn("plan", seen);
+        let id = dokimasia::config::project_id(&bench.repo);
+        profile.save(&bench.home, &id).unwrap();
+    }
+
+    fn run_files(home: &Path) -> usize {
+        fs::read_dir(home.join("runs")).map_or(0, |entries| entries.count())
+    }
+
+    fn conforms(envelope: &Value) {
+        let schema = dokimasia::schema::schema_for("gate").unwrap();
+        admission::check(&schema, &schema, envelope).unwrap_or_else(|why| panic!("{why}"));
+    }
+
+    /// The memory figures of a refusal carrying `code`.
+    fn refused_for<'a>(ran: &'a Ran, code: &str) -> &'a Value {
+        assert_eq!(ran.code, 5, "{}", ran.envelope);
+        assert_eq!(ran.envelope["result"], Value::Null, "{}", ran.envelope);
+        let reason = ran.envelope["reason"].as_str().unwrap();
+        assert!(
+            reason.starts_with(&format!("gate busy [{code}]")),
+            "{reason}"
+        );
+        assert!(reason.contains("committed memory"), "{reason}");
+        assert_eq!(ran.envelope["admission"]["reason_code"], code);
+        conforms(&ran.envelope);
+        &ran.envelope["admission"]["memory"]
+    }
+
+    #[test]
+    fn a_gate_under_a_budget_reports_what_its_admission_compared() {
+        let bench = Bench::new("budget-report", &one_step());
+        budget(&bench.home, 90);
+
+        let first = bench.run(&["gate", "--no-lot"]);
+        assert_eq!(first.code, 0, "{}", first.envelope);
+        let memory = &first.envelope["admission"]["memory"];
+        assert_eq!(memory["budget_check"], "skipped_first_project");
+        assert_eq!(memory["physical_check"], "skipped_first_project");
+        assert_eq!(first.envelope["admission"]["reason_code"], Value::Null);
+        let warnings = first.envelope["warnings"].to_string();
+        assert!(warnings.contains("first measurement"), "{warnings}");
+        conforms(&first.envelope);
+
+        let second = bench.run(&["gate", "--no-lot"]);
+        assert_eq!(second.code, 0, "{}", second.envelope);
+        let memory = &second.envelope["admission"]["memory"];
+        assert_eq!(memory["budget_check"], "passed", "{memory}");
+        assert_eq!(memory["physical_check"], "passed", "{memory}");
+        assert_eq!(memory["estimate_quality"], "complete", "{memory}");
+        let learned = profile(&bench.home, &second.envelope);
+        let plan = memory["profile_fingerprint"].as_str().unwrap();
+        assert!(learned["plans"][plan].is_object(), "{learned}");
+        let warnings = second.envelope["warnings"].to_string();
+        assert!(!warnings.contains("memory"), "{warnings}");
+        assert_eq!(samples(&bench.home), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_gate_too_big_for_the_machine_is_refused_at_once_and_leaves_no_run() {
+        let bench = Bench::new("budget-hopeless", &one_step());
+        budget(&bench.home, 1);
+        let refused = |peak_bytes: u64| {
+            measured(&bench, peak_bytes);
+            let started = Instant::now();
+            let ran = bench.run(&["gate", "--no-lot", "--wait", "120"]);
+            // Well under `--wait`: a gate ending would change nothing.
+            assert!(started.elapsed() < Duration::from_secs(60), "{}", ran.code);
+            assert_eq!(run_files(&bench.home), 0);
+            assert_eq!(samples(&bench.home), Vec::<PathBuf>::new());
+            ran
+        };
+
+        let both = refused(share(200));
+        let memory = refused_for(&both, "oom");
+        assert_eq!(memory["budget_check"], "failed", "{memory}");
+        assert_eq!(memory["physical_check"], "failed", "{memory}");
+        let reason = both.envelope["reason"].as_str().unwrap();
+        assert!(reason.contains("budget"), "{reason}");
+
+        let over = refused(share(2));
+        let memory = refused_for(&over, "budget");
+        assert_eq!(memory["budget_check"], "failed", "{memory}");
+        assert_eq!(memory["physical_check"], "passed", "{memory}");
+        assert_eq!(memory["estimate_bytes"], share(2));
+    }
+
+    #[test]
+    fn a_running_gate_counts_against_the_budget_of_the_next_one() {
+        let bench = Bench::new("budget-held", &one_step());
+        let other = Bench {
+            repo: Bench::new("budget-held-other", &one_step()).repo,
+            home: bench.home.clone(),
+        };
+        budget(&bench.home, 10);
+        measured(&bench, share(6));
+        measured(&other, share(6));
+        let holder = Holder::start(&bench);
+        let held = run_files(&bench.home);
+
+        let started = Instant::now();
+        let ran = other.run(&["gate", "--no-lot", "--wait", "1"]);
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        let memory = refused_for(&ran, "budget");
+        assert_eq!(memory["reserved_bytes"], share(6), "{memory}");
+        assert_eq!(memory["unmeasured_active"], 0, "{memory}");
+        assert_eq!(memory["missing_snapshot_active"], 0, "{memory}");
+        assert!(memory["wait_ms"].as_u64().unwrap() >= 1000, "{memory}");
+        assert_eq!(run_files(&bench.home), held);
+
+        assert_eq!(holder.release(), 0);
+        let ran = other.run(&["gate", "--no-lot"]);
+        assert_eq!(ran.code, 0, "{}", ran.envelope);
+        let warnings = ran.envelope["warnings"].to_string();
+        assert!(warnings.contains("highest peak"), "{warnings}");
+    }
+
+    #[test]
+    fn a_memory_profile_that_cannot_be_read_stops_a_gate_under_a_budget() {
+        let bench = Bench::new("budget-broken", &one_step());
+        budget(&bench.home, 50);
+        measured(&bench, share(1));
+        let id = dokimasia::config::project_id(&bench.repo);
+        let path = dokimasia::gate_memory::profile_path(&bench.home, &id).unwrap();
+        fs::write(&path, "{").unwrap();
+
+        let ran = bench.run(&["gate", "--no-lot"]);
+        assert_eq!(ran.code, 3, "{}", ran.envelope);
+        let reason = ran.envelope["reason"].as_str().unwrap();
+        assert!(reason.contains("memory profile"), "{reason}");
+        assert_eq!(run_files(&bench.home), 0);
     }
 }

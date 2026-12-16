@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs;
@@ -15,7 +15,9 @@ use crate::config::{self, Config, Report, md5_hex};
 use crate::contract::{
     self, Cleanup, CleanupStatus, Envelope, ExitCode, Failure, Project, SUMMARY_LINES, TOOL_VERSION,
 };
-use crate::gate_memory::{self, PLAN_VERSION, PlanIdentity, PlanStep, ToolProbe};
+use crate::gate_memory::{
+    self, Check, MemoryCheck, PLAN_VERSION, PlanIdentity, PlanStep, Quality, ToolProbe,
+};
 use crate::gate_monitor::{Monitor, Subject, Workload};
 use crate::git_source::Source;
 use crate::lot::{self, FileState, LotManifest};
@@ -23,7 +25,7 @@ use crate::runner::{self, Cancel, EnvPolicy, Outcome, Output, Run, Spec};
 use crate::selected_run::FILES;
 use crate::state::{self, LogKind, RunFiles, RunState};
 use crate::temp::{self, WorkDir};
-use crate::{admission, cli, doctor, user_config};
+use crate::{admission, cli, doctor, resources, user_config};
 
 pub use crate::admission::{AdmissionReport, RefusalCode};
 pub use crate::clone::{LotRequest, LotSource, ToolchainCheck};
@@ -586,6 +588,18 @@ fn workload(outcome: &Result<ExitCode, Failure>, result: &GateResult) -> Workloa
     }
 }
 
+/// What the user should be told about a gate admitted under a memory budget.
+fn memory_notice(check: &MemoryCheck) -> Option<String> {
+    let notice = if check.budget_check == Check::SkippedFirstProject {
+        "first measurement of this project, nothing was compared"
+    } else if check.estimate_quality == Quality::InheritedUnqualified {
+        "this plan was never measured, the project's highest peak was reserved"
+    } else {
+        return None;
+    };
+    Some(format!("memory budget: {notice}"))
+}
+
 pub fn run(
     gated: Gated,
     cwd: &Path,
@@ -593,6 +607,8 @@ pub fn run(
     json: Option<&Path>,
     started: (SystemTime, Instant),
     cancel: &Cancel,
+    // What the memory budget was compared with, for the envelope of a gate never admitted.
+    refused: &mut Option<AdmissionReport>,
 ) -> Result<ExitCode, Failure> {
     let planned = plan(gated.config, cfg!(windows))?;
     let carry = carry_names(gated.config)?;
@@ -602,6 +618,7 @@ pub fn run(
         .map(|loaded| loaded.config)
         .unwrap_or_default();
     let places = user.places();
+    let budget_percent = user.memory_budget_percent();
     let provider = user
         .scratch
         .and_then(|scratch| scratch.provider(Some(gated.root)));
@@ -639,10 +656,20 @@ pub fn run(
 
     let common_dir = source.git_common_dir()?;
     let output = json.map(|path| cwd.join(path));
+    let fingerprint = identity_of(gated.config, &planned, request.baseline).fingerprint();
+    let memory = admission::MemoryDemand {
+        budget_percent,
+        project_id: &gated.project.id,
+        project_root: gated.root,
+        plan: &fingerprint,
+        physical: &resources::physical_memory,
+        checked: RefCell::new(None),
+    };
     let claims = admission::Claims {
         work: request.work.as_deref(),
         work_root: (request.work.is_none() && provider.is_none()).then_some(&planned_root),
         output: output.as_deref(),
+        memory: Some(&memory),
     };
     let mut admission = admission::admit(
         &home,
@@ -652,7 +679,13 @@ pub fn run(
         request.wait,
         cancel,
         &mut || state::new_run_id(KIND, started.0),
-    )?;
+    )
+    .inspect_err(|failure| {
+        *refused = memory.checked.take().map(|check| AdmissionReport {
+            memory: Some(check),
+            ..admission::refusal_report(&failure.reason).unwrap_or_default()
+        });
+    })?;
     // The folder was looked at before it was reserved.
     if let Some(dir) = &request.work {
         check_work(dir, &source_top)?;
@@ -663,15 +696,16 @@ pub fn run(
         RunState::for_current_process(&run_id, KIND, gated.project.clone(), started.0);
     state::write_state(&files, &run_state)
         .map_err(|e| environment(format!("cannot write run state: {e}")))?;
-    admission.announce()?;
+    // Started first: whoever reads the place then finds its sample.
     let monitor = cfg!(windows).then(|| {
         let subject = Subject {
             project_id: gated.project.id.clone(),
             root: gate_memory::root_key(gated.root),
-            plan: identity_of(gated.config, &planned, request.baseline).fingerprint(),
+            plan: fingerprint.clone(),
         };
         Monitor::start(&home, &run_id, subject)
     });
+    admission.announce()?;
     let marker = format!(
         "dokimasia gate: run {run_id} started, verdict {}",
         files.verdict().display()
@@ -712,6 +746,8 @@ pub fn run(
         logs: Vec::new(),
     };
     let mut warnings = Vec::new();
+    let checked = memory.checked.take();
+    warnings.extend(checked.as_ref().and_then(memory_notice));
 
     let env = doctor::env_policy(&gated.config.env);
     let work = match &request.work {
@@ -808,6 +844,13 @@ pub fn run(
     warnings.extend(monitor.and_then(|monitor| monitor.finish(measured)));
 
     let report = reason.as_deref().and_then(admission::refusal_report);
+    let report = match checked {
+        Some(check) => Some(AdmissionReport {
+            memory: Some(check),
+            ..report.unwrap_or_default()
+        }),
+        None => report,
+    };
     let envelope = Envelope {
         schema: contract::schema_id(KIND),
         tool_version: TOOL_VERSION.to_string(),

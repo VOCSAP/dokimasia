@@ -430,6 +430,7 @@ fn reserve(
         work,
         work_root: None,
         output: Some(output),
+        ..Claims::default()
     };
     admission::admit(
         home,
@@ -454,7 +455,7 @@ fn admit_work(
     let claims = Claims {
         work,
         work_root,
-        output: None,
+        ..Claims::default()
     };
     let mut admitted = admission::admit(
         home,
@@ -1192,7 +1193,7 @@ fn a_gate_does_not_write_where_another_run_holds_the_output() {
     held.announce().unwrap();
     let pid = std::process::id();
     let forged = serde_json::json!({
-        "protocol_version": 1,
+        "protocol_version": 2,
         "run_id": "forged",
         "pid": pid,
         "process_created": dokimasia::state::process_created(pid),
