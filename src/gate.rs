@@ -2276,6 +2276,50 @@ mod tests {
     }
 
     #[test]
+    fn a_progress_that_cannot_be_recorded_kills_every_member_tree_and_keeps_their_logs() {
+        let pids = std::env::temp_dir().join(format!(
+            "dokimasia-unit-{}-group-unrecorded.pids",
+            std::process::id()
+        ));
+        let pidfile = pids.to_str().unwrap();
+
+        with_bare(
+            "group-unrecorded",
+            Duration::from_secs(60),
+            |ctx, mut result| {
+                let kept = ["one", "two"].map(|name| ctx.files.log(LogKind::Step, name));
+                let runs = kept[0].parent().unwrap().to_str().unwrap();
+                let spoil = ["after", pidfile, "4", "spoil-state", runs, "folder"];
+                let steps = [
+                    member_of_g("one", &["tree", pidfile, "stay"]),
+                    member_of_g("two", &["tree", pidfile, "stay"]),
+                    member_of_g("spoil", &spoil),
+                ];
+
+                let started = Instant::now();
+                let ran = run_steps(ctx, &steps, &mut result, &mut Vec::new());
+
+                assert!(started.elapsed() < Duration::from_secs(30), "not stopped");
+                let failure = ran.broken.expect("a broken run");
+                assert!(failure.reason.contains("run state"), "{}", failure.reason);
+                let recorded = fs::read_to_string(&pids).unwrap();
+                fs::remove_file(&pids).unwrap();
+                assert_eq!(recorded.lines().count(), 4, "{recorded}");
+                for line in recorded.lines() {
+                    let (pid, created) = line.split_once(' ').unwrap();
+                    let (pid, created) = (pid.parse().unwrap(), created.parse().unwrap());
+                    assert!(!state::process_alive(pid, Some(created)), "{line}");
+                }
+                assert_eq!(
+                    result.logs,
+                    kept.each_ref().map(|k| k.to_string_lossy().into_owned())
+                );
+                assert!(kept.iter().all(|k| k.is_file()), "{kept:?}");
+            },
+        );
+    }
+
+    #[test]
     fn a_group_reached_past_the_deadline_launches_nothing() {
         let marker =
             std::env::temp_dir().join(format!("dokimasia-unit-{}-group-late", std::process::id()));
