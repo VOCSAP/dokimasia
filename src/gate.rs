@@ -15,6 +15,7 @@ use crate::config::{self, Config, Report, md5_hex};
 use crate::contract::{
     self, Cleanup, CleanupStatus, Envelope, ExitCode, Failure, Project, SUMMARY_LINES, TOOL_VERSION,
 };
+use crate::gate_memory::{PLAN_VERSION, PlanIdentity, PlanStep, ToolProbe};
 use crate::git_source::Source;
 use crate::lot::{self, FileState, LotManifest};
 use crate::runner::{self, Cancel, EnvPolicy, Outcome, Output, Run, Spec};
@@ -375,6 +376,65 @@ fn waves(planned: &[Planned]) -> Vec<Range<usize>> {
             start..end
         })
         .collect()
+}
+
+/// The identity of the plan `config` describes, under which its memory cost is learned.
+pub fn plan_identity(config: &Config, baseline: BaselineMode) -> Result<PlanIdentity, Failure> {
+    Ok(identity_of(config, &plan(config, cfg!(windows))?, baseline))
+}
+
+fn identity_of(config: &Config, planned: &[Planned], baseline: BaselineMode) -> PlanIdentity {
+    let gate = config.gate.as_ref();
+    // The gate steps of a plan are those of the config, in the same order.
+    let mut reports = gate.iter().flat_map(|g| &g.steps).map(|s| s.report);
+    let mut step = |p: &Planned| PlanStep {
+        kind: p.kind,
+        argv: p.argv.clone(),
+        cwd: p.cwd.clone(),
+        env: p.env.clone(),
+        document: p.document.clone(),
+        report: match p.kind {
+            StepKind::Gate => reports.next(),
+            StepKind::Prepare | StepKind::Install => None,
+        },
+        rerun_on_base: p.rerun_on_base,
+    };
+    let names = |names: &[String]| {
+        let mut names = names.to_vec();
+        names.sort();
+        names.dedup();
+        names
+    };
+    PlanIdentity {
+        version: PLAN_VERSION,
+        platform: std::env::consts::OS,
+        waves: waves(planned)
+            .into_iter()
+            .map(|wave| planned[wave].iter().map(&mut step).collect())
+            .collect(),
+        env_set: config
+            .env
+            .set
+            .iter()
+            .filter(|(key, _)| !runner::reserved(key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+        purge_prefixes: names(&config.env.purge_prefixes),
+        purge_exact: names(&config.env.purge_exact),
+        toolchain: config
+            .toolchain
+            .iter()
+            .map(|t| ToolProbe {
+                probe: t.probe.clone(),
+                equals_file: t.equals_file.clone(),
+                matches: t.matches.clone(),
+            })
+            .collect(),
+        carry_git_paths: gate.map(|g| g.carry_git_paths.clone()).unwrap_or_default(),
+        rerun_argv: gate.map(|g| g.rerun_argv.clone()).unwrap_or_default(),
+        timeout_min: gate.and_then(|g| g.timeout_min),
+        baseline,
+    }
 }
 
 /// Equal for two report paths that name one file; `document_path` let no `..` through.
@@ -1839,6 +1899,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+    use crate::gate_memory::{Estimate, Observation, ProjectProfile, Quality, estimate};
 
     #[test]
     fn step_cwd_must_stay_inside_the_project() {
@@ -2772,6 +2833,158 @@ mod tests {
         assert_eq!(
             git_path(Path::new("sub").join("dir").as_path(), "x/y.txt"),
             "sub/dir/x/y.txt"
+        );
+    }
+
+    fn fingerprint_as(text: &str, baseline: BaselineMode) -> String {
+        let config = crate::config::parse(format!("schema = 1\n{text}").as_bytes()).unwrap();
+        identity_of(&config, &plan(&config, true).unwrap(), baseline).fingerprint()
+    }
+
+    fn fingerprint(text: &str) -> String {
+        fingerprint_as(text, BaselineMode::RerunFailing)
+    }
+
+    #[test]
+    fn table_order_and_step_or_group_names_do_not_change_the_fingerprint() {
+        let written = |names: [&str; 2], group: &str, set: &str, env: &str, purge: &str| {
+            let step = |name: &str, argv: &str| {
+                format!(
+                    "[[gate.steps]]\nname = {name:?}\nargv = [{argv:?}]\nenv = {{ {env} }}\n\
+                     parallel_group = {group:?}\n"
+                )
+            };
+            format!(
+                "[env]\nset = {{ {set} }}\npurge_exact = [{purge}]\n{}{}",
+                step(names[0], "t"),
+                step(names[1], "u")
+            )
+        };
+        let one = written(
+            ["a", "b"],
+            "checks",
+            "A = \"1\", B = \"2\"",
+            "C = \"3\", D = \"4\"",
+            "\"X\", \"Y\"",
+        );
+        let other = written(
+            ["first", "second"],
+            "renamed",
+            "B = \"2\", A = \"1\"",
+            "D = \"4\", C = \"3\"",
+            "\"Y\", \"X\", \"Y\"",
+        );
+        assert_eq!(fingerprint(&one), fingerprint(&other));
+        assert_eq!(fingerprint(&one).len(), 64);
+    }
+
+    #[test]
+    fn grouping_sequential_steps_is_another_plan_that_inherits_the_project_maximum() {
+        let sequential = format!("{}{}", gate_step("a", ""), gate_step("b", ""));
+        let group = "parallel_group = \"g\"";
+        let grouped = format!("{}{}", gate_step("a", group), gate_step("b", group));
+        let (before, after) = (fingerprint(&sequential), fingerprint(&grouped));
+        assert_ne!(before, after);
+
+        let mut profile = ProjectProfile::new(Path::new("/path/to/project"));
+        profile.learn(&before, measured(2048));
+        assert_eq!(
+            estimate(Some(&profile), &after),
+            Estimate {
+                bytes: Some(2048),
+                quality: Quality::InheritedUnqualified
+            }
+        );
+    }
+
+    fn measured(peak_bytes: u64) -> Observation {
+        Observation {
+            run_id: "r".to_string(),
+            observed_at: "2030-01-01T00:00:00Z".to_string(),
+            duration_s: 1.0,
+            peak_bytes,
+            cpu_user_s: 0.0,
+            cpu_kernel_s: 0.0,
+            incomplete: None,
+        }
+    }
+
+    #[test]
+    fn a_declared_change_of_work_changes_the_fingerprint() {
+        let step = "[[gate.steps]]\nname = \"a\"\nargv = [\"t\"]\n";
+        let with_step = |extra: &str| format!("{step}{extra}\n");
+        let with_head = |head: &str| format!("{head}\n{step}");
+        let base = fingerprint(step);
+        let others = [
+            (
+                "argv",
+                fingerprint(&step.replace("[\"t\"]", "[\"t\", \"-j8\"]")),
+            ),
+            ("cwd", fingerprint(&with_step("cwd = \"sub\""))),
+            (
+                "step env",
+                fingerprint(&with_step("env = { JOBS = \"8\" }")),
+            ),
+            (
+                "rerun on base",
+                fingerprint(&with_step("rerun_on_base = true")),
+            ),
+            ("report", fingerprint(&with_step("report = \"bun-log\""))),
+            (
+                "env set",
+                fingerprint(&with_head("[env]\nset = { JOBS = \"8\" }")),
+            ),
+            (
+                "purge",
+                fingerprint(&with_head("[env]\npurge_exact = [\"X\"]")),
+            ),
+            (
+                "purge prefix",
+                fingerprint(&with_head("[env]\npurge_prefixes = [\"X\"]")),
+            ),
+            (
+                "install",
+                fingerprint(&with_head(
+                    "[[workspace.install]]\nname = \"i\"\nargv = [\"t\"]",
+                )),
+            ),
+            (
+                "toolchain",
+                fingerprint(&with_head(
+                    "[[toolchain]]\nname = \"n\"\nprobe = [\"t\"]\nmatches = \"1\"",
+                )),
+            ),
+            (
+                "timeout",
+                fingerprint(&with_head("[gate]\ntimeout_min = 5")),
+            ),
+            (
+                "carry",
+                fingerprint(&with_head("[gate]\ncarry_git_paths = [\"c\"]")),
+            ),
+            (
+                "rerun argv",
+                fingerprint(&with_head("[gate]\nrerun_argv = [\"t\", \"{files}\"]")),
+            ),
+            ("baseline", fingerprint_as(step, BaselineMode::None)),
+        ];
+        for (index, (what, other)) in others.iter().enumerate() {
+            assert_ne!(&base, other, "{what}");
+            for (also, later) in &others[index + 1..] {
+                assert_ne!(other, later, "{what} and {also}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_public_identity_is_the_one_of_the_validated_plan() {
+        let config =
+            crate::config::parse(format!("schema = 1\n{}", gate_step("a", "")).as_bytes()).unwrap();
+        assert_eq!(
+            plan_identity(&config, BaselineMode::None)
+                .unwrap()
+                .fingerprint(),
+            fingerprint_as(&gate_step("a", ""), BaselineMode::None)
         );
     }
 }

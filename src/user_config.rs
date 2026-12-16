@@ -38,6 +38,10 @@ pub struct Mutate {
 pub struct GateLimits {
     /// Gates that may run at once, each on a repository of its own. 1 when absent.
     pub max_parallel: Option<NonZeroU32>,
+    /// Share of the physical memory the learned peaks of the running gates may add up to.
+    /// Absent, no gate is refused for memory.
+    #[schemars(range(min = 1, max = 100))]
+    pub memory_budget_percent: Option<u8>,
 }
 
 impl UserConfig {
@@ -47,6 +51,12 @@ impl UserConfig {
             .as_ref()
             .and_then(|gate| gate.max_parallel)
             .unwrap_or(NonZeroU32::MIN)
+    }
+
+    pub fn memory_budget_percent(&self) -> Option<u8> {
+        self.gate
+            .as_ref()
+            .and_then(|gate| gate.memory_budget_percent)
     }
 }
 
@@ -134,6 +144,12 @@ pub fn parse(bytes: &[u8]) -> Result<UserConfig, Failure> {
         .is_some_and(|mutate| mutate.memory_cap_mib == Some(0))
     {
         return Err(usage("mutate.memory_cap_mib must be greater than zero"));
+    }
+    if config
+        .memory_budget_percent()
+        .is_some_and(|percent| !(1..=100).contains(&percent))
+    {
+        return Err(usage("gate.memory_budget_percent must be from 1 to 100"));
     }
     Ok(config)
 }
@@ -275,6 +291,25 @@ mod tests {
         assert_eq!(three.places().get(), 3);
         assert!(reason("[gate]\nmax_parallel = 0").contains("nonzero"));
         assert!(reason("[gate]\nmax_paralel = 2").contains("unknown field"));
+    }
+
+    #[test]
+    fn the_memory_budget_is_off_unless_set_to_a_whole_percentage() {
+        let budget = |text: &str| parse(text.as_bytes()).unwrap().memory_budget_percent();
+        assert_eq!(budget(""), None);
+        assert_eq!(budget("[gate]\nmax_parallel = 2"), None);
+        assert_eq!(budget("[gate]\nmemory_budget_percent = 1"), Some(1));
+        assert_eq!(budget("[gate]\nmemory_budget_percent = 100"), Some(100));
+        for value in ["0", "101"] {
+            let text = format!("[gate]\nmemory_budget_percent = {value}");
+            assert_eq!(
+                reason(&text),
+                "gate.memory_budget_percent must be from 1 to 100"
+            );
+        }
+        for value in ["-1", "256", "50.5", "\"50\""] {
+            reason(&format!("[gate]\nmemory_budget_percent = {value}"));
+        }
     }
 
     #[test]

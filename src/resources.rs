@@ -19,8 +19,20 @@ pub fn snapshot() -> Result<ResourceSnapshot, String> {
     crate::runner::own_usage()
 }
 
-#[cfg(windows)]
+/// The machine's physical memory, both figures read at one instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicalMemory {
+    pub total_bytes: u64,
+    /// Reusable without a disk write; not a reservation.
+    pub available_bytes: u64,
+}
+
 pub fn physical_memory_bytes() -> Result<u64, String> {
+    physical_memory().map(|memory| memory.total_bytes)
+}
+
+#[cfg(windows)]
+pub fn physical_memory() -> Result<PhysicalMemory, String> {
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
@@ -36,10 +48,26 @@ pub fn physical_memory_bytes() -> Result<u64, String> {
             unsafe { GetLastError() }
         ));
     }
-    Ok(status.ullTotalPhys)
+    Ok(PhysicalMemory {
+        total_bytes: status.ullTotalPhys,
+        available_bytes: status.ullAvailPhys,
+    })
 }
 
 #[cfg(not(windows))]
-pub fn physical_memory_bytes() -> Result<u64, String> {
+pub fn physical_memory() -> Result<PhysicalMemory, String> {
     Err("physical memory is not measured on this platform".to_string())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn available_memory_is_part_of_the_physical_total() {
+        let memory = physical_memory().unwrap();
+        assert!(memory.available_bytes > 0);
+        assert!(memory.available_bytes <= memory.total_bytes, "{memory:?}");
+        assert_eq!(physical_memory_bytes().unwrap(), memory.total_bytes);
+    }
 }
