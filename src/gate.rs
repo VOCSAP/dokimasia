@@ -1231,26 +1231,61 @@ fn settle(
         if p.kind == StepKind::Install && ended.stopped.is_none() {
             ended.stopped = Some("an install failed");
         }
-        let kept = ctx.files.log(launch.log_kind, &p.name);
-        if launch.log.is_file() {
-            match fs::copy(&launch.log, &kept) {
-                Ok(_) => result.logs.push(kept.to_string_lossy().into_owned()),
-                Err(e) => {
-                    ended.logs_only_in_work = true;
-                    warnings.push(format!(
-                        "log of {:?} not copied to {} ({e}); it stays at {} in the kept work directory",
-                        p.name,
-                        kept.display(),
-                        launch.log.display()
-                    ));
-                }
-            }
-        }
+        keep_step_log(
+            ctx,
+            &p.name,
+            launch.log_kind,
+            &launch.log,
+            result,
+            warnings,
+            ended,
+        );
     }
     // Only a step that ended red by itself can be red on the base for the same reason.
     if p.rerun_on_base && step.exit.is_some_and(|code| code != 0) {
         ended.red_on_lot.push((result.steps.len(), launch.spec));
     }
+    result.steps.push(step);
+}
+
+fn keep_step_log(
+    ctx: &Context,
+    name: &str,
+    kind: LogKind,
+    log: &Path,
+    result: &mut GateResult,
+    warnings: &mut Vec<String>,
+    ended: &mut Ended,
+) {
+    let kept = ctx.files.log(kind, name);
+    if !log.is_file() {
+        return;
+    }
+    match fs::copy(log, &kept) {
+        Ok(_) => result.logs.push(kept.to_string_lossy().into_owned()),
+        Err(e) => {
+            ended.logs_only_in_work = true;
+            warnings.push(format!(
+                "log of {name:?} not copied to {} ({e}); it stays at {} in the kept work directory",
+                kept.display(),
+                log.display()
+            ));
+        }
+    }
+}
+
+fn settle_panicked(
+    ctx: &Context,
+    launch: Launch,
+    result: &mut GateResult,
+    warnings: &mut Vec<String>,
+    ended: &mut Ended,
+) {
+    let mut step = launch.step;
+    step.status = StepStatus::Fail;
+    step.note = Some("its worker panicked".to_string());
+    let (name, kind) = (&launch.planned.name, launch.log_kind);
+    keep_step_log(ctx, name, kind, &launch.log, result, warnings, ended);
     result.steps.push(step);
 }
 
@@ -1428,12 +1463,7 @@ fn run_group(
     for (launch, member) in launches.into_iter().zip(wave.members) {
         match member {
             wave::Member::Ran(run) => settle(ctx, launch, run, reason, result, warnings, ended),
-            wave::Member::Panicked => {
-                let mut step = launch.step;
-                step.status = StepStatus::Fail;
-                step.note = Some("its worker panicked".to_string());
-                result.steps.push(step);
-            }
+            wave::Member::Panicked => settle_panicked(ctx, launch, result, warnings, ended),
             wave::Member::NotLaunched => {
                 // Only the user and a broken wave keep a member from its launch.
                 if label.is_none() {
@@ -1989,7 +2019,7 @@ mod tests {
         }
     }
 
-    fn probe_exe() -> PathBuf {
+    pub(super) fn probe_exe() -> PathBuf {
         let exe = std::env::current_exe().unwrap();
         let name = format!("probe_child{}", std::env::consts::EXE_SUFFIX);
         exe.ancestors()
@@ -2012,6 +2042,17 @@ mod tests {
     }
 
     fn run_bare(name: &str, budget: Duration, steps: &[Planned]) -> (ExitCode, Vec<Step>) {
+        with_bare(name, budget, |ctx, mut result| {
+            let ran = run_steps(ctx, steps, &mut result, &mut Vec::new());
+            (ran.code, result.steps)
+        })
+    }
+
+    fn with_bare<T>(
+        name: &str,
+        budget: Duration,
+        test: impl FnOnce(&Context, GateResult) -> T,
+    ) -> T {
         let nanos = SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -2073,7 +2114,7 @@ mod tests {
             deadline_unix_s: Cell::new(None),
             log_room: Cell::new(0),
         };
-        let mut result = GateResult {
+        let result = GateResult {
             base: String::new(),
             checkout_head: String::new(),
             lot: LotInfo {
@@ -2103,8 +2144,37 @@ mod tests {
             },
             logs: Vec::new(),
         };
-        let ran = run_steps(&ctx, steps, &mut result, &mut Vec::new());
-        (ran.code, result.steps)
+        test(&ctx, result)
+    }
+
+    #[test]
+    fn the_log_of_a_panicked_member_is_kept_with_the_run() {
+        with_bare(
+            "panicked-log",
+            Duration::from_secs(60),
+            |ctx, mut result| {
+                let work = ctx.work.to_string_lossy().into_owned();
+                let (mut warnings, mut ended) = (Vec::new(), Ended::default());
+                // The second one panicked before its command wrote anything.
+                for (name, said) in [("spoke", Some("said before the panic\n")), ("silent", None)] {
+                    let p = member_of_g(name, &["exit", "0"]);
+                    let step = unrun_step(ctx, &p, &work);
+                    let launch =
+                        launch_of(ctx, &p, &work, step, ctx.child_env(), None, &mut result);
+                    if let Some(said) = said {
+                        fs::write(&launch.log, said).unwrap();
+                    }
+                    settle_panicked(ctx, launch, &mut result, &mut warnings, &mut ended);
+                }
+
+                let [kept] = result.logs.as_slice() else {
+                    panic!("{:?}", result.logs);
+                };
+                assert_eq!(fs::read_to_string(kept).unwrap(), "said before the panic\n");
+                assert!(warnings.is_empty(), "{warnings:?}");
+                assert_eq!(result.steps[1].status, StepStatus::Fail);
+            },
+        );
     }
 
     fn member_of_g(name: &str, args: &[&str]) -> Planned {
