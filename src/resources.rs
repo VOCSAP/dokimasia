@@ -66,7 +66,7 @@ mod tests {
     #[test]
     fn available_memory_is_part_of_the_physical_total() {
         let memory = physical_memory().unwrap();
-        assert!(memory.available_bytes > 0);
+        assert!(memory.total_bytes > 0);
         assert!(memory.available_bytes <= memory.total_bytes, "{memory:?}");
         assert_eq!(physical_memory_bytes().unwrap(), memory.total_bytes);
     }

@@ -211,6 +211,24 @@ impl ProjectProfile {
         known.last = observation;
     }
 
+    /// What `learn` keeps true. `estimate` relies on it: a file that breaks it could reopen
+    /// the first run exemption or be inherited from too low.
+    fn consistent(&self) -> bool {
+        let highest = self.maximum.as_ref().map(|maximum| maximum.peak_bytes);
+        self.plans.is_empty() == highest.is_none()
+            && self.plans.values().all(|known| {
+                let complete = known.complete.as_ref();
+                let partial = known.partial.as_ref();
+                complete.is_none_or(|seen| seen.incomplete.is_none())
+                    && partial.is_none_or(|seen| seen.incomplete.is_some())
+                    && (complete.is_some() || partial.is_some())
+                    && [complete, partial, Some(&known.last)]
+                        .into_iter()
+                        .flatten()
+                        .all(|seen| highest >= Some(seen.peak_bytes))
+            })
+    }
+
     /// The plan version this profile was learned with, when it is not this build's: no
     /// fingerprint of this build names one of its plans.
     pub fn outdated_plan_version(&self) -> Option<u32> {
@@ -318,6 +336,9 @@ pub fn load(home: &Path, project_id: &str, root: &Path) -> Result<Option<Project
     }
     if profile.root != root_key(root) {
         return Err(broken(format!("belongs to the root {}", profile.root)));
+    }
+    if !profile.consistent() {
+        return Err(broken("its figures contradict each other".to_string()));
     }
     Ok(Some(profile))
 }
@@ -716,6 +737,46 @@ mod tests {
         assert!(failure(serde_json::to_vec(&other).unwrap(), root).contains("resident"));
         let elsewhere = Path::new("/path/to/elsewhere");
         assert!(failure(serde_json::to_vec(&stored).unwrap(), elsewhere).contains("root"));
+    }
+
+    #[test]
+    fn a_logically_inconsistent_profile_is_an_environment_error() {
+        let (home, root) = (folder("inconsistent"), Path::new("/path/to/project"));
+        let id = config::project_id(root);
+        let path = profile_path(&home, &id).unwrap();
+        let mut sound = ProjectProfile::new(root);
+        sound.learn("a", seen(2 * GIB, None));
+        sound.learn("b", seen(GIB, Some("interrupted")));
+        fs::write(&path, serde_json::to_vec(&sound).unwrap()).unwrap();
+        assert_eq!(load(&home, &id, root).unwrap(), Some(sound.clone()));
+
+        type Spoil = fn(&mut ProjectProfile);
+        let spoilt: [(&str, Spoil); 6] = [
+            ("a maximum without a plan", |p| p.plans.clear()),
+            ("plans without a maximum", |p| p.maximum = None),
+            ("a maximum below a peak", |p| {
+                p.maximum.as_mut().unwrap().peak_bytes = GIB
+            }),
+            ("a complete run marked incomplete", |p| {
+                let complete = p.plans.get_mut("a").unwrap().complete.as_mut();
+                complete.unwrap().incomplete = Some("timeout".to_string());
+            }),
+            ("a partial run not marked", |p| {
+                let partial = p.plans.get_mut("b").unwrap().partial.as_mut();
+                partial.unwrap().incomplete = None;
+            }),
+            ("a plan with no observation to estimate from", |p| {
+                p.plans.get_mut("b").unwrap().partial = None
+            }),
+        ];
+        for (what, spoil) in spoilt {
+            let mut profile = sound.clone();
+            spoil(&mut profile);
+            fs::write(&path, serde_json::to_vec(&profile).unwrap()).unwrap();
+            let failure = load(&home, &id, root).expect_err(what);
+            assert_eq!(failure.code, ExitCode::Environment, "{what}");
+            assert!(failure.reason.contains("contradict"), "{}", failure.reason);
+        }
     }
 
     #[test]
