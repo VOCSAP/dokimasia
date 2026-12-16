@@ -160,23 +160,32 @@ impl ProjectProfile {
     /// plan only counts for the project's maximum.
     pub fn learn(&mut self, plan: &str, observation: Observation) {
         let known = self.plans.get(plan);
-        let learned = known.is_some_and(|known| {
+        let of_maximum = self
+            .maximum
+            .as_ref()
+            .is_some_and(|maximum| maximum.run_id == observation.run_id);
+        let of_plan = known.is_some_and(|known| {
             [&known.complete, &known.partial]
                 .into_iter()
                 .flatten()
                 .chain([&known.last])
                 .any(|seen| seen.run_id == observation.run_id)
         });
-        if learned {
+        if of_maximum || of_plan {
             return;
         }
         let stale = known
             .and_then(|known| known.complete.as_ref())
             .is_some_and(|complete| observation.observed_at < complete.observed_at);
+        let highest = self.maximum.as_ref().map(|maximum| maximum.peak_bytes);
+        let raises = highest.is_none_or(|highest| highest < observation.peak_bytes);
+        // Nothing would remember this run: counting it would count its replay again.
+        if stale && !raises {
+            return;
+        }
         self.sequence += 1;
         self.plan_version = PLAN_VERSION;
-        let highest = self.maximum.as_ref().map(|maximum| maximum.peak_bytes);
-        if highest.is_none_or(|highest| highest < observation.peak_bytes) {
+        if raises {
             self.maximum = Some(ProjectMaximum {
                 peak_bytes: observation.peak_bytes,
                 plan: plan.to_string(),
@@ -635,6 +644,20 @@ mod tests {
             estimate(Some(&p), "b"),
             of(5 * GIB, Quality::InheritedUnqualified)
         );
+    }
+
+    #[test]
+    fn a_replayed_old_observation_changes_nothing() {
+        // Below the project's maximum, then above it.
+        for peak in [5, 12] {
+            let mut p = profile();
+            p.learn("a", at(3, seen(10 * GIB, None)));
+            let old = at(1, seen(peak * GIB, Some("gate killed")));
+            p.learn("a", old.clone());
+            let once = serde_json::to_vec(&p).unwrap();
+            p.learn("a", old);
+            assert_eq!(serde_json::to_vec(&p).unwrap(), once, "{peak} GiB");
+        }
     }
 
     #[test]
