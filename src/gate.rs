@@ -1089,6 +1089,9 @@ struct Launch<'a> {
     document: Option<PathBuf>,
     /// The document was there before the step.
     existed: bool,
+    /// The step as published when its command ended. Its report is read once, so what was
+    /// published does not change afterwards.
+    published: Option<Finished>,
 }
 
 fn unrun_step(ctx: &Context, p: &Planned, work: &str) -> Step {
@@ -1155,6 +1158,7 @@ fn launch_of<'a>(
         log,
         document,
         existed,
+        published: None,
     }
 }
 
@@ -1194,10 +1198,22 @@ fn ended_step(mut step: Step, run: &Run, stopped_by_gate: Option<&str>) -> Step 
     step
 }
 
-/// Records a step whose command has ended.
+struct Finished {
+    step: Step,
+    report: Option<attribution::Report>,
+}
+
+fn finish(ctx: &Context, launch: &Launch, run: &Run, stopped_by_gate: Option<&str>) -> Finished {
+    let mut step = ended_step(launch.step.clone(), run, stopped_by_gate);
+    let report = launch.document.as_ref().and_then(|document| {
+        attribution::read_report(ctx.work, &mut step, document, launch.existed)
+    });
+    Finished { step, report }
+}
+
 fn settle(
     ctx: &Context,
-    launch: Launch,
+    mut launch: Launch,
     run: Run,
     stopped_by_gate: Option<&str>,
     result: &mut GateResult,
@@ -1215,13 +1231,14 @@ fn settle(
         Outcome::SpawnFailed { .. } => ended.spawn_failed = true,
         _ => {}
     }
-    let mut step = ended_step(launch.step, &run, stopped_by_gate);
-    if let Some(document) = &launch.document {
-        ended.replays.extend(attribution::read_step(
+    let published = launch.published.take();
+    let Finished { step, report } =
+        published.unwrap_or_else(|| finish(ctx, &launch, &run, stopped_by_gate));
+    if let Some(report) = report {
+        ended.replays.extend(attribution::keep_report(
             ctx,
-            &mut step,
-            document,
-            launch.existed,
+            &step,
+            report,
             result,
             warnings,
             &mut ended.logs_only_in_work,
@@ -1447,9 +1464,13 @@ fn run_group(
                 })
                 .collect();
             let mut steps = result.steps.clone();
-            for (launch, member) in launches.iter().zip(known) {
+            for (launch, member) in launches.iter_mut().zip(known) {
                 if let wave::Member::Ran(run) = member {
-                    steps.push(ended_step(launch.step.clone(), run, None));
+                    let published = match launch.published.take() {
+                        Some(published) => published,
+                        None => finish(ctx, launch, run, None),
+                    };
+                    steps.push(launch.published.insert(published).step.clone());
                 }
             }
             ctx.record_running(&steps, running)
@@ -1941,7 +1962,6 @@ mod tests {
         assert_eq!(running["current_steps"], serde_json::json!([]));
     }
 
-    /// The `gate status` of `finished` steps and `active` ones, with a budget left.
     fn status_of(finished: usize, active: usize) -> Vec<String> {
         let running = GateRunning {
             steps: (0..finished)

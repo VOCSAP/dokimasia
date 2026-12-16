@@ -39,26 +39,54 @@ pub(super) struct Replayed {
     failures: Vec<replay::Failure>,
 }
 
-/// Reads the document a replay step published, decides the step, and keeps the logs of its
-/// red leaves. `existed` is a document that was there before the step.
-pub(super) fn read_step(
-    ctx: &Context,
+/// The document a replay step published, or why it says nothing.
+pub(super) type Report = Result<replay::Document, String>;
+
+/// Reads the document a replay step published and decides the step. `existed` is a document
+/// that was there before the step.
+pub(super) fn read_report(
+    work: &Path,
     step: &mut Step,
     document: &Path,
     existed: bool,
-    result: &mut GateResult,
-    warnings: &mut Vec<String>,
-    logs_only_in_work: &mut bool,
-) -> Option<Replayed> {
+) -> Option<Report> {
     // Other codes publish nothing the gate may rely on.
     let code = step.exit.filter(|c| matches!(c, 0 | 1 | 130))?;
     let read = if existed {
         Err("already existed before the step".to_string())
     } else {
-        document_bytes(document, ctx.work)
+        document_bytes(document, work)
             .and_then(|bytes| replay::parse(&bytes).map_err(|e| format!("is refused: {e}")))
     };
-    let document = match read {
+    if let Ok(document) = &read {
+        let leaves = document.leaves();
+        let red = leaves.iter().filter(|l| l.status.is_red()).count();
+        let mut notes: Vec<String> = step.note.take().into_iter().collect();
+        notes.push(format!("{} substeps, {red} red", leaves.len()));
+        let contradicted = match code {
+            0 => document.verdict != Verdict::Pass,
+            1 => document.verdict == Verdict::Pass,
+            _ => false,
+        };
+        if contradicted {
+            notes.push(format!("producer exit {code} contradicts document verdict"));
+            step.status = StepStatus::Fail;
+        }
+        step.note = Some(notes.join("; "));
+    }
+    Some(read)
+}
+
+/// Keeps the logs of the red leaves of `report`, within what is left of the copy budget.
+pub(super) fn keep_report(
+    ctx: &Context,
+    step: &Step,
+    report: Report,
+    result: &mut GateResult,
+    warnings: &mut Vec<String>,
+    logs_only_in_work: &mut bool,
+) -> Option<Replayed> {
+    let document = match report {
         Ok(document) => document,
         Err(why) => {
             warnings.push(format!(
@@ -69,22 +97,7 @@ pub(super) fn read_step(
         }
     };
 
-    let leaves = document.leaves();
-    let red = leaves.iter().filter(|l| l.status.is_red()).count();
-    let mut notes: Vec<String> = step.note.take().into_iter().collect();
-    notes.push(format!("{} substeps, {red} red", leaves.len()));
-    let contradicted = match code {
-        0 => document.verdict != Verdict::Pass,
-        1 => document.verdict == Verdict::Pass,
-        _ => false,
-    };
-    if contradicted {
-        notes.push(format!("producer exit {code} contradicts document verdict"));
-        step.status = StepStatus::Fail;
-    }
-    step.note = Some(notes.join("; "));
-
-    for leaf in leaves.iter().filter(|l| l.status.is_red()) {
+    for leaf in document.leaves().iter().filter(|l| l.status.is_red()) {
         for log in &leaf.logs {
             let log = Path::new(log);
             keep_log(ctx, &step.name, &leaf.id, log, &mut result.logs, warnings)
@@ -96,7 +109,9 @@ pub(super) fn read_step(
         at: result.steps.len(),
         step: step.name.clone(),
         docker: step.argv.iter().any(|a| a == "--docker"),
-        attributable: code == 1 && document.verdict == Verdict::Fail && document.complete,
+        attributable: step.exit == Some(1)
+            && document.verdict == Verdict::Fail
+            && document.complete,
         failures: document.failures,
     })
 }

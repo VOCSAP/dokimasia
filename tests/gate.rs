@@ -2252,6 +2252,42 @@ fn a_red_left_by_a_sister_in_a_shared_file_is_not_called_a_regression() {
 
 #[cfg(windows)]
 #[test]
+fn a_replay_member_is_never_shown_passed_before_its_document_decides_it() {
+    let bench = Bench::replay("group-early-report", "", &document("fail", true, &[]), &[]);
+    let release = bench.home.join("release");
+    bench.configure(&replay_config(&[
+        joined(replay_step("0", "doc.json", &[]), "g"),
+        joined(
+            step("slow", &["wait-file", release.to_str().unwrap(), "60"]),
+            "g",
+        ),
+    ]));
+    let holder = Holder::over(&bench, &["gate", "--no-lot"], release.clone());
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let ended = loop {
+        let status = status_while(&bench, &holder.run_id, "slow");
+        assert!(!has_line(&status, "PASS replay "), "{:?}", status.stdout);
+        let progress = &status.envelope["progress"];
+        let listed = progress["steps"].as_array().unwrap();
+        let replay = listed.iter().find(|s| s["name"] == "replay");
+        if let Some(replay) = replay {
+            assert_eq!(replay["status"], "fail", "{progress}");
+            break status;
+        }
+        assert!(Instant::now() < deadline, "{progress}");
+        sleep(Duration::from_millis(20));
+    };
+    assert!(has_line(&ended, "FAIL replay "), "{:?}", ended.stdout);
+    assert_eq!(
+        names(&ended.envelope["progress"]["current_steps"]),
+        ["slow"]
+    );
+    assert_eq!(holder.release(), 1);
+}
+
+#[cfg(windows)]
+#[test]
 fn a_status_of_a_wide_group_counts_the_steps_it_cannot_show() {
     let bench = Bench::new("group-wide", "");
     let release = bench.home.join("release");
