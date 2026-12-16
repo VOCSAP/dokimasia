@@ -30,8 +30,10 @@ const DEFAULT_TIMEOUT_S: u32 = 300;
 const TEST_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(60);
 const MIB: u64 = 1 << 20;
+#[cfg(any(windows, test))]
 const GIB: u64 = 1 << 30;
 
+#[cfg(any(windows, test))]
 fn memory_cap_bytes(baseline_peak: u64, physical_memory: u64, configured_mib: Option<u64>) -> u64 {
     if let Some(mib) = configured_mib {
         return baseline_peak.max(mib.saturating_mul(MIB));
@@ -189,6 +191,7 @@ fn load_battery(
 /// What the battery runs, checked before the lock is taken.
 struct Plan<'a> {
     settings: &'a Mutate,
+    #[cfg_attr(not(windows), allow(dead_code))]
     memory_cap_mib: Option<u64>,
     weak: Vec<Regex>,
     specs: Vec<MutantSpec>,

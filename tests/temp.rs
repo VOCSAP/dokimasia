@@ -83,10 +83,11 @@ fn a_hanging_provider_is_cut_by_its_timeout_with_its_tree() {
     assert_eq!(survivors(&wait_for_pids(&pidfile, 1)), Vec::<u32>::new());
 }
 
+#[cfg(windows)]
 #[test]
 fn provider_commands_inherit_the_environment_without_reserved_keys() {
     const RESERVED: &str = "DOKIMASIA_PROVIDER_PROBE";
-    // SAFETY: no other test of this binary reads or writes this variable.
+    // SAFETY: Windows only, where `set_var` is safe in a multithreaded process.
     unsafe { std::env::set_var(RESERVED, "leaked") };
     let dir = scratch("provider-env");
     let probe = probe_exe();

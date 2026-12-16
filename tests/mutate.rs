@@ -122,6 +122,7 @@ impl Bench {
         );
     }
 
+    #[cfg(windows)]
     fn user_config(&self, text: &str) {
         fs::write(self.home.join("config.toml"), text).unwrap();
     }

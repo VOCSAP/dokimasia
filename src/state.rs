@@ -483,6 +483,7 @@ enum Probed {
     /// No such process.
     Gone,
     /// A process that could not be opened, so nothing is known of it.
+    #[cfg_attr(not(windows), allow(dead_code))]
     Unreadable,
     /// `created` is `None` where it could not be read.
     Found { created: Option<u64>, running: bool },

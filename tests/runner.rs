@@ -28,6 +28,7 @@ fn probe_spec(args: &[&str], cwd: &Path, log: Option<PathBuf>) -> Spec {
     spec(&argv, cwd, log)
 }
 
+#[cfg(windows)]
 fn echoed(log: &Path) -> Vec<String> {
     fs::read_to_string(log)
         .unwrap()
@@ -37,6 +38,7 @@ fn echoed(log: &Path) -> Vec<String> {
         .collect()
 }
 
+#[cfg(windows)]
 fn hex(text: &str) -> String {
     text.bytes().map(|b| format!("{b:02x}")).collect()
 }
@@ -44,6 +46,7 @@ fn hex(text: &str) -> String {
 /// Tree processes sleep 60 s: a run that only ends when they do was not confined.
 const BOUNDED: Duration = Duration::from_secs(20);
 
+#[cfg(windows)]
 const TRICKY: &[&str] = &[
     "plain",
     "with space",

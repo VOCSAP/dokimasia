@@ -4,7 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::SystemTime;
+#[cfg(windows)]
+use std::time::{Duration, Instant};
 
 use common::{probe_exe, scratch};
 use dokimasia::config::{self, Config};
@@ -1123,11 +1125,18 @@ fn drop_never_hands_a_link_or_a_folder_of_the_source_to_the_provider() {
     let mut bench = project("drop-unsafe");
     let trash = provider(&mut bench, "scratch-remove");
     let top = built(&bench);
+    #[cfg(windows)]
     let link = bench.top.join("link");
+    #[cfg(windows)]
     junction(&link, &top);
     let inside = bench.repo.join("src");
     let mut record = mirror::record(&bench.home, &bench.project_id).unwrap();
-    for (path, reason) in [(&link, "or a link"), (&inside, "inside the source")] {
+    let refused = [
+        #[cfg(windows)]
+        (&link, "or a link"),
+        (&inside, "inside the source"),
+    ];
+    for (path, reason) in refused {
         record.path = path.to_string_lossy().into_owned();
         let bytes = serde_json::to_vec(&record).unwrap();
         fs::write(record_file(&bench), &bytes).unwrap();

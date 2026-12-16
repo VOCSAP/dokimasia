@@ -54,10 +54,11 @@ fn failed_probe_keeps_its_output_in_the_log() {
     assert!(tool_log(&probe).is_file());
 }
 
+#[cfg(windows)]
 #[test]
 fn probe_applies_the_project_env_purge() {
     const SECRET: &str = "DOKIMASIA_PROBE_SECRET_TOKEN";
-    // SAFETY: no other test of this binary reads or writes this variable.
+    // SAFETY: Windows only, where `set_var` is safe in a multithreaded process.
     unsafe { std::env::set_var(SECRET, "leaked") };
     let dir = scratch("purge");
     let env = EnvSection {
