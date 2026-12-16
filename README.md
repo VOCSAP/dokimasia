@@ -19,6 +19,32 @@ The work folder and `--json` reservations hold between the gates of one state di
 
 Gates of different repositories still share the machine: a test that needs a fixed port or a shared cache can fail while another gate runs.
 
+## Steps run at the same time
+
+Gate steps run one after the other. On Windows, consecutive steps that name the same `parallel_group` run at the same time:
+
+```toml
+[gate]
+steps = [
+  { name = "generate", argv = ["node", "scripts/generate.mjs"] },
+  { name = "rust tests", argv = ["cargo", "test", "--locked"], parallel_group = "checks", env = { CARGO_TARGET_DIR = "{work}/rust-target" } },
+  { name = "web tests", argv = ["bun", "test"], parallel_group = "checks" },
+  { name = "package", argv = ["node", "scripts/validate-package.mjs"] },
+]
+```
+
+The step after a group starts once every member has ended.
+
+- A blank group name, one holding a control character, and one that comes back after other steps are refused. A group of one step is an ordinary step. Installs take no group. Two members that publish a report cannot name the same document. Off Windows, a group of several steps is refused with exit code 2.
+- A red step, or one whose program does not start, does not stop the others. `timeout_min` stays one budget for the whole gate: when it ends, every running member is stopped. Ctrl-C stops them all.
+- A gate holds one place whatever the width of its groups. `max_parallel` counts gates, not steps: N gates with groups of W steps run up to N x W commands at once, each with its own threads and processes.
+- Each member of a group gets its own `TEMP`, `TMP` and `TMPDIR` under `{work}/tmp`. An `env` entry of the step overrides them, and two members given the same folder share it.
+- Everything else is shared: the clone, build and cache folders, generated files, ports, databases, containers, the home directory. The gate does not check that the members are independent. Read them with the `parallel-test-audit` skill of the plugin, then compare a few grouped runs with a sequential one.
+
+No failure is attributed in a run where a group ran: a rerun in a clone that several commands wrote at once could blame one for what another left there. Nothing is rerun, on the lot or on the base, for any step of the run, the sequential ones included. Each reported failure stays `unknown` and `not-checked`, `baseline.reasons` says why, and `rerun_on_base` does nothing. Step results and the exit code are unchanged.
+
+`gate status` lists the running steps, as many as its 20 lines hold, then counts the others. `--json` lists them all in `progress.current_steps`.
+
 ## Failed tests of a gate
 
 A gate needs at least one entry in `[gate].steps`: without one, `dokimasia gate` exits 2 before anything runs, and `dokimasia doctor` says so. The other commands accept such a config.

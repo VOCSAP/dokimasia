@@ -22,6 +22,8 @@ Whether a hazard matters depends on what runs at the same time. Find the runner 
 | several commands at once (gate steps, CI jobs on one runner, two suites on one checkout) | whole commands | the checkout, build dir (`target/`, `node_modules/.cache`), ports, databases, containers |
 | other runners | read their docs for the unit: thread, process or machine | thread: all hazards. Process on one host: all but in-process state. Machine: external services only |
 
+For the gate steps of a repository with a `dokimasia.toml`, the concurrent sets are its waves: the consecutive `[gate].steps` that name the same `parallel_group`. Audit each wave on its own, since two waves never run at the same time. For each member, list what it writes and what it reads, then compare the members two by two. The gate separates only `TEMP`, `TMP` and `TMPDIR`, one folder per member, unless the `env` of a step sets them: report two members given the same folder. The members share the rest, the clone included: build and cache folders, generated files, snapshots, ports, databases, containers, the home directory. A build lock shared by two members does not break them, but can cancel the time the group was meant to save.
+
 ## 2. Search every hazard class
 
 List every test target first (each test file, each Rust test binary, each command). Then search the whole test tree plus its helpers, setup and fixture files (`tests/common`, preload scripts, `conftest.py`, shared config modules) and the production code the tests start (a server with a default port). Follow a constant to its definition: a port exported by a helper and imported by two files is one shared port.
@@ -47,6 +49,9 @@ In a Rust binary with several threads, treat `env::set_var` and `env::remove_var
 - **blocking**: under the requested mode, this target and another one that can run at the same time use the same exclusive resource (port, writable path, database, container name), or it changes process state that concurrent tests in the same process read. Parallel runs break without a code change.
 - **isolate**: the hazard stays inside this target or a named group, or it is timing that may fail under load. Safe if the target or group runs alone or serially (its own step, `test.serial`, one thread for that binary, a nextest test group).
 - **parallelizable**: no hazard found by this read. Write it that way; never write "safe".
+- **unknown**: the read cannot follow what the target uses (an opaque script, a dependency's own runner, a path or port computed at run time). It is not a candidate for a `parallel_group` until it is read or measured.
+
+For a wave, `blocking` and `isolate` both mean the member leaves the group or changes before it joins, and only `parallelizable` members are candidates.
 
 One row per target, the clean ones included, so the reader sees what was covered.
 
@@ -60,6 +65,7 @@ Write these five sections, in this order, every time:
 4. **Confirmation measure**: commands for the detected runner, to be run by the user or with their go-ahead (it runs the suite three times or more):
    - a sequential baseline: `bun test`, or `cargo test -- --test-threads=1`;
    - two runs in the requested mode: `bun test --parallel` twice, or `cargo test` twice (or `cargo nextest run` twice), with `--shard=i/n` jobs started together on one host when sharding is the plan;
+   - for a `parallel_group`: one `dokimasia gate --keep` without it and at least two with it, comparing the per-test outcomes in the step logs of the kept work directories, since a gate where a group ran attributes no failure;
    - a comparison of the per-test outcomes, not only the totals: a junit report (`bun test --reporter=junit --reporter-outfile=<file>`, `cargo nextest run` with a junit profile), or the `test <name> ... ok|FAILED` lines of libtest.
    A test whose outcome differs between runs is interference or flakiness. Equal outcomes raise confidence; they do not prove absence. When a test writes into the checkout or uses a shared external service, run the measure in a disposable clone, not in the user's checkout.
 5. **Not verified**: what this read could not settle, named: paths, ports or names computed at run time; code outside the repo (dependencies, compose services, CI images); timing under load; targets not opened. Never leave it empty: a static read always leaves something.

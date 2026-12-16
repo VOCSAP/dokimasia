@@ -4,6 +4,12 @@ All notable changes to Dokimasia are documented in this file.
 
 ## Unreleased
 
+### Added
+
+- `parallel_group` on gate steps: consecutive steps of one group run at the same time, on Windows. Each member of a group gets its own temporary directory, and the gate still takes one place.
+- `gate status` lists every step running at once, and `progress.current_steps` carries them in its JSON.
+- A run where a group ran attributes no test failure: nothing is rerun on the lot or on the base, each failure stays `unknown`, and the step results and exit code are unchanged.
+
 ### Changed
 
 - `[gate] max_parallel` above 1 is no longer experimental: the warning on stderr and in `dokimasia doctor` is gone. It holds on Windows, for one `DOKIMASIA_HOME`, with a scratch provider that gives every gate a new folder of its own.
