@@ -427,9 +427,16 @@ fn execute(
         }
         Command::Mirror(MirrorCommand::Drop { id }) => {
             let target = drop_target(&cwd, id.as_deref(), project)?;
+            let root = Path::new(&target.project.root);
+            // A provider may need a repository to start in; a gone project has none left.
+            let start = if !root.is_dir() && !state::protected_dirs(&cwd).is_empty() {
+                cwd.as_path()
+            } else {
+                root
+            };
             let provider = user_config::load(&target.home)?
                 .and_then(|loaded| loaded.config.scratch)
-                .and_then(|scratch| scratch.provider(Some(Path::new(&target.project.root))));
+                .and_then(|scratch| scratch.provider(Some(start)));
             // Before the lock, which creates and removes files in that folder.
             mirror::check_folder(&target.home)?;
             let _lock = lock::acquire(

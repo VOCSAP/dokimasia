@@ -1283,7 +1283,55 @@ fn started_in(seen: &Path) -> PathBuf {
 }
 
 #[test]
-fn drop_starts_the_provider_in_the_project_and_drop_by_id_of_a_gone_project_in_the_temp_dir() {
+fn drop_by_id_of_a_gone_project_starts_the_provider_in_the_callers_repository() {
+    let mut bench = project("drop-cwd-caller");
+    provider(&mut bench, "scratch-remove");
+    let top = built(&bench);
+    let seen = recording_remove(&bench);
+    let caller = bench.top.join("caller").join("sub");
+    fs::create_dir_all(&caller).unwrap();
+    git(&bench.top.join("caller"), &["init", "-q"]);
+    let id = bench.project_id.clone();
+    project_gone(&bench);
+
+    let ran = cli(&bench, &caller, &["mirror", "drop", "--id", &id]);
+
+    assert_eq!(ran.code, 0, "{} {}", ran.stdout, ran.stderr);
+    assert!(!top.exists());
+    assert_eq!(started_in(&seen), fs::canonicalize(&caller).unwrap());
+}
+
+#[test]
+fn a_refused_removal_of_a_gone_project_asks_to_delete_the_folder_and_drop_again() {
+    let mut bench = project("drop-id-refused");
+    provider(&mut bench, "scratch-refuse");
+    let top = built(&bench);
+    let id = bench.project_id.clone();
+    project_gone(&bench);
+    let args = ["mirror", "drop", "--id", id.as_str()];
+
+    let ran = cli(&bench, &bench.top, &args);
+
+    assert_eq!(ran.code, 3, "{} {}", ran.stdout, ran.stderr);
+    assert!(top.join("repo").is_dir());
+    let advice = format!(
+        "delete the folder {}, then run `mirror drop --id {id}` again",
+        top.display()
+    );
+    assert!(ran.stdout.contains(&advice), "{}", ran.stdout);
+    assert!(!ran.stdout.contains("scratch-refuse"), "{}", ran.stdout);
+    assert!(ran.envelope["cleanup"]["operator_command"].is_null());
+
+    fs::rename(&top, bench.top.join("removed-by-hand")).unwrap();
+    let ran = cli(&bench, &bench.top, &args);
+
+    assert_eq!(ran.code, 0, "{} {}", ran.stdout, ran.stderr);
+    assert!(ran.stdout.contains("already gone"), "{}", ran.stdout);
+    assert!(!record_file(&bench).exists());
+}
+
+#[test]
+fn drop_starts_the_provider_in_the_project_or_for_a_gone_one_outside_a_repository_in_temp() {
     let mut bench = project("drop-cwd");
     provider(&mut bench, "scratch-remove");
     built(&bench);

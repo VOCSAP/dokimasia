@@ -91,6 +91,8 @@ pub struct Dropped {
     pub result: DropResult,
     /// What became of the folder.
     pub cleanup: Cleanup,
+    /// The id to drop again once the folder is removed by hand: the mirror of a gone project.
+    pub by_hand: Option<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -214,6 +216,7 @@ pub fn drop_recorded(
                     record_erased: false,
                 },
                 cleanup: Cleanup::none(),
+                by_hand: None,
             });
         }
         read => read.map_err(|e| environment(&path, e))?,
@@ -221,7 +224,7 @@ pub fn drop_recorded(
     let record: Record = serde_json::from_slice(&bytes)
         .map_err(|e| refused(format!("{}: unreadable mirror record: {e}", path.display())))?;
     let top = PathBuf::from(&record.path);
-    let cleanup = match fs::symlink_metadata(&top) {
+    let mut cleanup = match fs::symlink_metadata(&top) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Cleanup::none(),
         Err(e) => return Err(environment(&top, e)),
         Ok(_) => {
@@ -254,12 +257,22 @@ pub fn drop_recorded(
             }
         }
     }
+    let gone = record
+        .project
+        .as_deref()
+        .is_some_and(|root| !Path::new(root).is_dir());
+    let by_hand = (gone && !record_erased).then(|| project_id.to_string());
+    if by_hand.is_some() {
+        // A provider that scopes folders by repository refuses this command too.
+        cleanup.operator_command = None;
+    }
     Ok(Dropped {
         result: DropResult {
             mirror: Some(record.into()),
             record_erased,
         },
         cleanup,
+        by_hand,
     })
 }
 
@@ -300,6 +313,11 @@ pub fn drop_summary(dropped: &Dropped) -> Vec<String> {
     }];
     if let Some(command) = &cleanup.operator_command {
         lines.push(format!("remove by hand: {command}"));
+    }
+    if let Some(id) = &dropped.by_hand {
+        lines.push(format!(
+            "remove by hand: delete the folder {path}, then run `mirror drop --id {id}` again"
+        ));
     }
     lines
 }
