@@ -116,6 +116,8 @@ pub struct Step {
     pub logs: Option<String>,
     #[serde(default)]
     pub rerun_on_base: bool,
+    /// Consecutive gate steps with the same value form one group.
+    pub parallel_group: Option<String>,
 }
 
 /// How a step's result is read.
@@ -312,6 +314,7 @@ fn validate(c: &Config) -> Result<(), Failure> {
     }
     if let Some(g) = &c.gate {
         names("gate.steps", g.steps.iter().map(|s| s.name.as_str()))?;
+        groups(&g.steps)?;
     }
     let toolchain = c
         .toolchain
@@ -409,6 +412,35 @@ fn names<'a>(section: &str, names: impl Iterator<Item = &'a str>) -> Result<(), 
         if !seen.insert(name) {
             return Err(usage(format!("{section} {name:?}: name used twice")));
         }
+    }
+    Ok(())
+}
+
+/// A group is one unbroken run of steps: a name met again further down is refused rather than
+/// merged at a distance.
+fn groups(steps: &[Step]) -> Result<(), Failure> {
+    let mut seen = std::collections::HashSet::new();
+    let mut previous = None;
+    for step in steps {
+        let group = step.parallel_group.as_deref();
+        if let Some(name) = group {
+            let refused = |why: &str| {
+                Err(usage(format!(
+                    "gate.steps {:?}: parallel_group {name:?} {why}",
+                    step.name
+                )))
+            };
+            if name.trim().is_empty() {
+                return refused("is empty");
+            }
+            if name.chars().any(char::is_control) {
+                return refused("holds a control character");
+            }
+            if group != previous && !seen.insert(name) {
+                return refused("resumes after other steps, list the steps of a group together");
+            }
+        }
+        previous = group;
     }
     Ok(())
 }
@@ -746,6 +778,71 @@ redirect = [{ match = "\\breplay\\.ts\\b", message = "Use the gate." }]
              [gate]\nsteps = [{ name = \"build\", argv = [\"t\"] }]",
         );
         assert!(parse(text.as_bytes()).is_ok());
+    }
+
+    /// Gate steps named `s0`, `s1`, ... in the groups given, `None` for a step of its own.
+    fn grouped(groups: &[Option<&str>]) -> String {
+        let steps: String = groups
+            .iter()
+            .enumerate()
+            .map(|(i, group)| {
+                let group = group.map_or(String::new(), |g| format!("parallel_group = {g:?}\n"));
+                format!("[[gate.steps]]\nname = \"s{i}\"\nargv = [\"t\"]\n{group}")
+            })
+            .collect();
+        with(&steps)
+    }
+
+    #[test]
+    fn a_group_of_consecutive_steps_is_accepted_and_a_singleton_too() {
+        let groups = [
+            None,
+            Some("checks"),
+            Some("checks"),
+            Some("lone"),
+            Some("builds"),
+            Some("builds"),
+            None,
+        ];
+        let c = parse(grouped(&groups).as_bytes()).unwrap();
+        let read: Vec<Option<String>> = c
+            .gate
+            .unwrap()
+            .steps
+            .into_iter()
+            .map(|s| s.parallel_group)
+            .collect();
+        assert_eq!(read, groups.map(|g| g.map(str::to_string)));
+    }
+
+    #[test]
+    fn a_blank_or_controlled_group_name_is_refused() {
+        for name in ["", "  "] {
+            let reason = reason(&grouped(&[Some(name)]));
+            assert!(reason.contains("is empty"), "{reason}");
+        }
+        let reason = reason(&grouped(&[Some("a\tb")]));
+        assert!(reason.contains("control character"), "{reason}");
+    }
+
+    #[test]
+    fn a_group_name_resuming_after_other_steps_is_refused() {
+        for between in [None, Some("other")] {
+            let reason = reason(&grouped(&[Some("g"), between, Some("g")]));
+            assert!(reason.contains("\"s2\""), "{reason}");
+            assert!(reason.contains("resumes"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn an_install_step_cannot_join_a_group() {
+        let text =
+            with("[[workspace.install]]\nname = \"i\"\nargv = [\"t\"]\nparallel_group = \"g\"");
+        let reason = reason(&text);
+        assert!(
+            reason.contains("unknown field `parallel_group`"),
+            "{reason}"
+        );
     }
 
     #[test]
