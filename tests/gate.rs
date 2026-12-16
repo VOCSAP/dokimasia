@@ -596,6 +596,23 @@ fn ctrl_c_stops_every_member_of_a_group_and_its_tree() {
             ("skipped", "interrupted"),
         ]
     );
+
+    let id = envelope["run_id"].as_str().unwrap();
+    let recorded =
+        |suffix| serde_json::from_slice::<Value>(&fs::read(bench.runs(id, suffix)).unwrap());
+    let verdict = recorded("verdict.json").unwrap();
+    assert_eq!(verdict, envelope);
+    assert_eq!(verdict["exit_code"], 130);
+    let schema = dokimasia::schema::schema_for("gate").unwrap();
+    admission::check(&schema, &schema, &verdict).unwrap_or_else(|why| panic!("{why}"));
+    assert!(bench.runs(id, "done").is_file());
+    let state = recorded("state.json").unwrap();
+    assert_eq!(state["run_id"], id);
+    assert_eq!(state["cleanup"], verdict["cleanup"]);
+    assert_eq!(state["progress"]["current_steps"], json!([]), "{state}");
+    assert_eq!(state["progress"]["current"], Value::Null, "{state}");
+    assert_eq!(state["progress"]["steps"], verdict["result"]["steps"]);
+
     let pids = common::read_pids(&pidfile);
     assert_eq!(pids.len(), 4, "two roots and two grandchildren");
     assert_eq!(common::survivors(&pids), Vec::<u32>::new());
@@ -2320,6 +2337,8 @@ fn a_status_of_a_wide_group_counts_the_steps_it_cannot_show() {
         status.stdout
     );
     assert!(status.stdout[19].starts_with("verdict  "));
+    let schema = dokimasia::schema::schema_for("gate").unwrap();
+    admission::check(&schema, &schema, &status.envelope).unwrap_or_else(|why| panic!("{why}"));
     assert_eq!(holder.release(), 0);
 }
 
@@ -3207,7 +3226,7 @@ mod admission {
 
     /// Checks `value` against `schema` with the keywords the gate schema uses, and fails on
     /// any other, so that nothing passes unchecked.
-    fn check(root: &Value, schema: &Value, value: &Value) -> Result<(), String> {
+    pub(super) fn check(root: &Value, schema: &Value, value: &Value) -> Result<(), String> {
         let refused = |why: &str| Err(format!("{why}: {value} against {schema}"));
         for (keyword, rule) in schema.as_object().expect("an object schema") {
             match keyword.as_str() {
@@ -3348,7 +3367,6 @@ mod admission {
         }
     }
 
-    /// A gate of `bench` whose two grouped steps both run, until released.
     fn holding_group(bench: &Bench) -> Holder {
         let release = bench.repo.with_extension("release");
         let (one, two) = (bench.home.join("one.up"), bench.home.join("two.up"));

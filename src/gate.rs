@@ -1325,7 +1325,10 @@ fn run_steps(
             ended.stopped = Some("interrupted");
         }
         let [p] = members else {
-            let failure = run_group(ctx, members, deadline, result, warnings, &mut ended);
+            let execute = |spec: &Spec, stop: &Cancel| runner::run_until(spec, stop, deadline);
+            let failure = run_group(
+                ctx, members, deadline, result, warnings, &mut ended, execute,
+            );
             broken = broken.or(failure);
             continue;
         };
@@ -1394,6 +1397,7 @@ fn run_group(
     result: &mut GateResult,
     warnings: &mut Vec<String>,
     ended: &mut Ended,
+    execute: impl Fn(&Spec, &Cancel) -> Run + Sync,
 ) -> Option<Failure> {
     let work = ctx.work.to_string_lossy().into_owned();
     let mut steps: Vec<Step> = members.iter().map(|p| unrun_step(ctx, p, &work)).collect();
@@ -1451,31 +1455,26 @@ fn run_group(
     }
     let specs: Vec<Spec> = launches.iter().map(|l| l.spec.clone()).collect();
     let mut since = vec![None; members.len()];
-    let wave = wave::run_wave(
-        &specs,
-        ctx.cancel,
-        |spec, stop| runner::run_until(spec, stop, deadline),
-        |active, known| {
-            let running = active
-                .iter()
-                .map(|&at| Started {
-                    name: members[at].name.clone(),
-                    unix_s: *since[at].get_or_insert_with(unix_now),
-                })
-                .collect();
-            let mut steps = result.steps.clone();
-            for (launch, member) in launches.iter_mut().zip(known) {
-                if let wave::Member::Ran(run) = member {
-                    let published = match launch.published.take() {
-                        Some(published) => published,
-                        None => finish(ctx, launch, run, None),
-                    };
-                    steps.push(launch.published.insert(published).step.clone());
-                }
+    let wave = wave::run_wave(&specs, ctx.cancel, execute, |active, known| {
+        let running = active
+            .iter()
+            .map(|&at| Started {
+                name: members[at].name.clone(),
+                unix_s: *since[at].get_or_insert_with(unix_now),
+            })
+            .collect();
+        let mut steps = result.steps.clone();
+        for (launch, member) in launches.iter_mut().zip(known) {
+            if let wave::Member::Ran(run) = member {
+                let published = match launch.published.take() {
+                    Some(published) => published,
+                    None => finish(ctx, launch, run, None),
+                };
+                steps.push(launch.published.insert(published).step.clone());
             }
-            ctx.record_running(&steps, running)
-        },
-    );
+        }
+        ctx.record_running(&steps, running)
+    });
     let launched = wave.members.iter();
     let launched = launched.filter(|m| !matches!(m, wave::Member::NotLaunched));
     ended.concurrent |= launched.count() > 1;
@@ -1817,6 +1816,8 @@ pub fn status(run_id: &str, json: Option<&Path>) -> Result<ExitCode, Failure> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
 
     #[test]
@@ -2173,26 +2174,43 @@ mod tests {
             "panicked-log",
             Duration::from_secs(60),
             |ctx, mut result| {
-                let work = ctx.work.to_string_lossy().into_owned();
+                let members = [
+                    member_of_g("spoke", &["echo", "said before the panic"]),
+                    member_of_g("silent", &["exit", "0"]),
+                ];
                 let (mut warnings, mut ended) = (Vec::new(), Ended::default());
-                // The second one panicked before its command wrote anything.
-                for (name, said) in [("spoke", Some("said before the panic\n")), ("silent", None)] {
-                    let p = member_of_g(name, &["exit", "0"]);
-                    let step = unrun_step(ctx, &p, &work);
-                    let launch =
-                        launch_of(ctx, &p, &work, step, ctx.child_env(), None, &mut result);
-                    if let Some(said) = said {
-                        fs::write(&launch.log, said).unwrap();
+                let spoke = AtomicBool::new(false);
+                // The second one panics before its command starts.
+                let execute = |spec: &Spec, stop: &Cancel| -> Run {
+                    if spec.argv[1] == "echo" {
+                        runner::run(spec, stop);
+                        spoke.store(true, Ordering::SeqCst);
+                    } else {
+                        let deadline = Instant::now() + Duration::from_secs(20);
+                        while !spoke.load(Ordering::SeqCst) {
+                            assert!(Instant::now() < deadline, "the other never ran");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
                     }
-                    settle_panicked(ctx, launch, &mut result, &mut warnings, &mut ended);
-                }
-
-                let [kept] = result.logs.as_slice() else {
-                    panic!("{:?}", result.logs);
+                    panic!("injected worker panic")
                 };
+
+                run_group(
+                    ctx,
+                    &members,
+                    None,
+                    &mut result,
+                    &mut warnings,
+                    &mut ended,
+                    execute,
+                );
+
+                let kept = ctx.files.log(LogKind::Step, "spoke");
+                assert_eq!(result.logs, [kept.to_string_lossy().into_owned()]);
                 assert_eq!(fs::read_to_string(kept).unwrap(), "said before the panic\n");
                 assert!(warnings.is_empty(), "{warnings:?}");
-                assert_eq!(result.steps[1].status, StepStatus::Fail);
+                let statuses: Vec<StepStatus> = result.steps.iter().map(|s| s.status).collect();
+                assert_eq!(statuses, [StepStatus::Fail, StepStatus::Fail]);
             },
         );
     }
