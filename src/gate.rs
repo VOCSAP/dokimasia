@@ -2193,7 +2193,6 @@ mod tests {
                 ];
                 let (mut warnings, mut ended) = (Vec::new(), Ended::default());
                 let spoke = AtomicBool::new(false);
-                // The second one panics before its command starts.
                 let execute = |spec: &Spec, stop: &Cancel| -> Run {
                     if spec.argv[1] == "echo" {
                         runner::run(spec, stop);
