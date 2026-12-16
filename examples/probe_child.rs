@@ -483,6 +483,14 @@ fn main() {
                 .write_all(&vec![b'x'; count])
                 .expect("stdout");
         }
+        // A green `bun test` summary on stderr, then `rest[0]` more bytes of it.
+        "flood-stderr" => {
+            let count: usize = rest[0].parse().expect("byte count");
+            eprintln!("\n 1 pass\n 0 fail\nRan 1 tests across 1 files. [1.0s]");
+            std::io::stderr()
+                .write_all(&vec![b'x'; count])
+                .expect("stderr");
+        }
         "exit" => std::process::exit(rest[0].parse().expect("exit code")),
         "measure" => measure(rest),
         "hold" => hold(

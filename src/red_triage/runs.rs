@@ -151,7 +151,7 @@ pub struct Evidence {
     pub interrupted: bool,
     /// `None` when the base was never asked for.
     pub base: Option<Result<BaseReady, String>>,
-    /// Processes started.
+    /// Probe invocations, including those that failed before a process started.
     pub probe_calls: u32,
 }
 

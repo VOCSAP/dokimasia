@@ -6,6 +6,7 @@ mod common;
 use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::rc::Rc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,7 +18,7 @@ use dokimasia::red_triage::runs::{
     self, AttemptOutcome, AttemptRecord, AttemptSpec, BaseReady, BaseSource, Evidence, Limits,
     NotRun, Phase, Probe, Probed, Scope, Target,
 };
-use dokimasia::runner::{Cancel, EnvPolicy};
+use dokimasia::runner::{Cancel, EnvPolicy, LOG_LIMIT};
 
 const FILES: &str = "{files}";
 
@@ -852,13 +853,36 @@ fn a_hanging_file_is_a_timeout_whose_reporter_is_incomplete() {
 
 #[test]
 fn the_markers_that_hide_passing_tests_never_reach_the_runner() {
-    let project = Project::new("proc-env", &[("a.test.ts", GREEN)]);
-    let mut probe = project.probe(&["env", "CLAUDECODE"]);
-    probe.env.set.push(("CLAUDECODE".into(), "1".into()));
-    let evidence = project.rerun(&mut probe, "a.test.ts", 1, Duration::from_secs(30));
+    for marker in ["AGENT", "REPL_ID", "CLAUDECODE", "FORCE_COLOR"] {
+        // SAFETY: the probe removes these from every child, so no other test of this binary
+        // depends on them.
+        unsafe { std::env::set_var(marker, "1") };
+        for explicit in [false, true] {
+            let project = Project::new("proc-env", &[("a.test.ts", GREEN)]);
+            let mut probe = project.probe(&["env", marker]);
+            if explicit {
+                probe.env.set.push((marker.into(), "1".into()));
+            }
+            let evidence = project.rerun(&mut probe, "a.test.ts", 1, Duration::from_secs(30));
 
-    let stdout = fs::read_to_string(evidence.records[0].stdout_log.as_ref().unwrap()).unwrap();
-    assert_eq!(stdout.trim(), "<unset>");
+            let log = evidence.records[0].stdout_log.as_ref().unwrap();
+            let stdout = fs::read_to_string(log).unwrap();
+            assert_eq!(stdout.trim(), "<unset>", "{marker}, set: {explicit}");
+        }
+    }
+}
+
+#[test]
+fn a_stderr_cut_at_the_log_limit_leaves_the_attempt_incomplete() {
+    for (bytes, complete) in [(1, true), (LOG_LIMIT, false)] {
+        let project = Project::new("proc-cut", &[("a.test.ts", GREEN)]);
+        let mut probe = project.probe(&["flood-stderr", &bytes.to_string()]);
+        let evidence = project.rerun(&mut probe, "a.test.ts", 1, Duration::from_secs(30));
+
+        let record = &evidence.records[0];
+        assert_eq!(record.outcome, AttemptOutcome::Pass, "{bytes}");
+        assert_eq!(record.complete, complete, "{bytes}");
+    }
 }
 
 #[test]
@@ -883,7 +907,20 @@ fn a_path_that_is_no_file_of_the_project_is_never_started() {
     fs::write(outside.join("o.test.ts"), GREEN).unwrap();
     let project = Project::new("proc-refused", &[("a.test.ts", GREEN)]);
     fs::create_dir(project.dir.join("folder")).unwrap();
-    for path in ["../o.test.ts", "missing.test.ts", "folder"] {
+    let linked = Command::new(probe_exe())
+        .arg("link")
+        .arg(project.dir.join("out-link"))
+        .arg(&outside)
+        .status()
+        .unwrap();
+    assert!(linked.success());
+    let sibling = outside.file_name().unwrap().to_str().unwrap();
+    let up = format!("../{sibling}/o.test.ts");
+    let through = "out-link/o.test.ts";
+    for path in [up.as_str(), through] {
+        assert!(project.dir.join(path).is_file(), "{path} names no file");
+    }
+    for path in [up.as_str(), through, "missing.test.ts", "folder"] {
         let mut probe = project.probe(&["bun-like", FILES]);
         let evidence = project.rerun(&mut probe, path, 1, Duration::from_secs(30));
         let record = &evidence.records[0];
@@ -915,6 +952,7 @@ fn a_capture_that_cannot_be_written_is_a_failed_start_never_a_pass() {
         &evidence.records[0].outcome,
         AttemptOutcome::SpawnFailed(why) if why.contains("cannot create log")
     ));
+    assert_eq!(evidence.probe_calls, 1);
 }
 
 #[test]
