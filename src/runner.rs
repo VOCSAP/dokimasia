@@ -372,6 +372,7 @@ fn pump(mut source: impl Read + Send + 'static, sink: Arc<Mutex<Sink>>) -> JoinH
 
 /// Runs `spec` with every descendant confined: on Windows a kill-on-close Job Object,
 /// elsewhere a process group. Never panics on a launch problem: it becomes `SpawnFailed`.
+/// A command cancelled before its child could run never runs, and has no `pid`.
 ///
 /// On Windows the first call that attempts a launch irreversibly puts the calling process in
 /// a kill-on-close Job Object: every process the caller creates afterwards, outside this
@@ -380,8 +381,8 @@ pub fn run(spec: &Spec, cancel: &Cancel) -> Run {
     run_with_limit(spec, cancel, None, None)
 }
 
-/// `run`, ended by `deadline` as well as by `spec.timeout`. Past the deadline nothing is
-/// launched and the outcome is `TimedOut`.
+/// `run`, ended by `deadline` as well as by `spec.timeout`. A child that could not run before
+/// the deadline never runs: the outcome is `TimedOut`, with no `pid`.
 pub fn run_until(spec: &Spec, cancel: &Cancel, deadline: Option<Instant>) -> Run {
     run_with_limit(spec, cancel, None, deadline)
 }
@@ -493,8 +494,16 @@ fn run_with_limit(
         command.stdout(Stdio::null()).stderr(Stdio::null());
     }
 
-    let mut confined = match confine::spawn(&mut command, memory_limit) {
-        Ok(confined) => confined,
+    let may_start = || !cancel.is_cancelled() && !past_deadline();
+    let mut confined = match confine::spawn(&mut command, memory_limit, may_start) {
+        Ok(Some(confined)) => confined,
+        Ok(None) => {
+            return unstarted(if cancel.is_cancelled() {
+                Outcome::Interrupted
+            } else {
+                Outcome::TimedOut
+            });
+        }
         Err(reason) => return failed(reason),
     };
     let pid = confined.child.id();
@@ -781,7 +790,12 @@ mod confine {
     /// The child is created suspended and joins the job before its first instruction, so
     /// nothing it starts can escape. Stable `Command` exposes no job attribute list, and
     /// building the command line by hand would lose its batch-file argument escaping.
-    pub fn spawn(command: &mut Command, memory_limit: Option<u64>) -> Result<Confined, String> {
+    /// `may_start` is asked last, while the child is still suspended: `Ok(None)` when it says no.
+    pub fn spawn(
+        command: &mut Command,
+        memory_limit: Option<u64>,
+        may_start: impl FnOnce() -> bool,
+    ) -> Result<Option<Confined>, String> {
         confine_own_process()?;
         let job = create_job(memory_limit)?;
         command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
@@ -794,18 +808,20 @@ mod confine {
         let assigned = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) };
         let started = if assigned == 0 {
             Err(os_error("AssignProcessToJobObject"))
+        } else if may_start() {
+            resume(child.id()).map(|()| true)
         } else {
-            resume(child.id())
+            Ok(false)
         };
-        if let Err(reason) = started {
+        if !matches!(started, Ok(true)) {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(reason);
+            return started.map(|_| None);
         }
-        Ok(Confined {
+        Ok(Some(Confined {
             child,
             job: Some(job),
-        })
+        }))
     }
 }
 
@@ -852,13 +868,21 @@ mod confine {
     }
 
     /// The child leads a new process group; killing the group reaches its descendants.
-    pub fn spawn(command: &mut Command, _memory_limit: Option<u64>) -> Result<Confined, String> {
+    /// `Ok(None)`, with nothing launched, when `may_start` says no.
+    pub fn spawn(
+        command: &mut Command,
+        _memory_limit: Option<u64>,
+        may_start: impl FnOnce() -> bool,
+    ) -> Result<Option<Confined>, String> {
+        if !may_start() {
+            return Ok(None);
+        }
         command.process_group(0);
         let child = command.spawn().map_err(|e| format!("spawn failed: {e}"))?;
-        Ok(Confined {
+        Ok(Some(Confined {
             child,
             group_open: true,
-        })
+        }))
     }
 }
 
@@ -1017,6 +1041,75 @@ mod tests {
             }
             thread::sleep(POLL);
         }
+    }
+
+    #[cfg(windows)]
+    thread_local! {
+        static WHILE_SUSPENDED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(windows)]
+    fn run_while_suspended(_: u32) {
+        if let Some(act) = WHILE_SUSPENDED.take() {
+            act();
+        }
+    }
+
+    /// Runs a command that writes a marker, `act` taking place while its child is suspended.
+    #[cfg(windows)]
+    fn stopped_while_suspended(
+        name: &str,
+        cancel: &Cancel,
+        deadline: Option<Instant>,
+        act: impl FnOnce() + 'static,
+    ) {
+        // The other tests of this process find nothing to run in the hook.
+        confine::AFTER_SPAWN.get_or_init(|| run_while_suspended);
+        let marker = format!("dokimasia-unit-{}-{name}", std::process::id());
+        let spec = Spec {
+            argv: ["cmd", "/c", &format!("echo ran>{marker}")]
+                .map(OsString::from)
+                .to_vec(),
+            cwd: std::env::temp_dir(),
+            env: EnvPolicy {
+                inherit: true,
+                ..EnvPolicy::default()
+            },
+            timeout: None,
+            output: Output::Discard,
+        };
+        WHILE_SUSPENDED.set(Some(Box::new(act)));
+
+        let run = run_until(&spec, cancel, deadline);
+
+        assert!(WHILE_SUSPENDED.take().is_none(), "no child was spawned");
+        let expected = if cancel.is_cancelled() {
+            Outcome::Interrupted
+        } else {
+            Outcome::TimedOut
+        };
+        assert_eq!((run.outcome, run.pid), (expected, None));
+        assert!(!std::env::temp_dir().join(marker).exists(), "it ran");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_deadline_passing_while_the_child_is_suspended_never_resumes_it() {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        stopped_while_suspended("late", &Cancel::new(), Some(deadline), move || {
+            while Instant::now() <= deadline {
+                thread::sleep(POLL);
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_cancellation_while_the_child_is_suspended_never_resumes_it() {
+        let cancel = Cancel::new();
+        let raised = cancel.clone();
+        stopped_while_suspended("cancelled", &cancel, None, move || raised.cancel());
     }
 
     #[test]
