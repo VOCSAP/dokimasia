@@ -540,7 +540,6 @@ fn only_a_run_with_a_group_of_several_steps_records_a_list_of_running_steps() {
     assert_eq!(alone.get("current_steps"), None, "{alone}");
 }
 
-/// A step that writes into the temporary directory it was given.
 #[cfg(windows)]
 fn writes_in_temp(name: &str) -> String {
     joined(
