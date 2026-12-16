@@ -17,7 +17,7 @@ use crate::contract::{
 };
 use crate::git_source::Source;
 use crate::lot::{self, FileState, LotManifest};
-use crate::runner::{self, Cancel, EnvPolicy, Outcome, Output, Spec};
+use crate::runner::{self, Cancel, EnvPolicy, Outcome, Output, Run, Spec};
 use crate::selected_run::FILES;
 use crate::state::{self, LogKind, RunFiles, RunState};
 use crate::temp::{self, WorkDir};
@@ -27,6 +27,7 @@ pub use crate::admission::{AdmissionReport, RefusalCode};
 pub use crate::clone::{LotRequest, LotSource, ToolchainCheck};
 
 mod attribution;
+mod wave;
 
 pub const KIND: &str = "gate";
 
@@ -280,7 +281,8 @@ fn environment(reason: impl Into<String>) -> Failure {
     Failure::new(ExitCode::Environment, reason)
 }
 
-fn plan(config: &Config) -> Result<Vec<Planned>, Failure> {
+/// `groups_run` says whether steps of one wave can run at the same time here.
+fn plan(config: &Config, groups_run: bool) -> Result<Vec<Planned>, Failure> {
     if !config.has_gate_step() {
         return Err(usage(config::NO_GATE_STEP));
     }
@@ -351,6 +353,12 @@ fn plan(config: &Config) -> Result<Vec<Planned>, Failure> {
                     member.name
                 )));
             }
+        }
+        if !groups_run {
+            return Err(usage(format!(
+                "parallel_group {:?}: the steps of a group run at the same time on Windows only",
+                members[0].parallel_group.as_deref().unwrap_or_default()
+            )));
         }
     }
     Ok(planned)
@@ -495,7 +503,7 @@ pub fn run(
     started: (SystemTime, Instant),
     cancel: &Cancel,
 ) -> Result<ExitCode, Failure> {
-    let planned = plan(gated.config)?;
+    let planned = plan(gated.config, cfg!(windows))?;
     let carry = carry_names(gated.config)?;
     let home = state::home()?;
     state::refuse_home_in_source(&home, &[cwd, gated.root])?;
@@ -795,14 +803,20 @@ impl Context<'_> {
     }
 
     fn record_progress(&self, steps: &[Step], current: Option<&str>) -> Result<(), Failure> {
+        let current = current.map(|name| Started {
+            name: name.to_string(),
+            unix_s: unix_now(),
+        });
+        self.record_started(steps, current)
+    }
+
+    /// `record_progress` for a step that started earlier.
+    fn record_started(&self, steps: &[Step], current: Option<Started>) -> Result<(), Failure> {
         let failed = |e: std::io::Error| environment(format!("cannot write run state: {e}"));
         let mut recorded = state::read_state(self.files).map_err(failed)?;
         recorded.progress = Some(Progress {
             steps: steps.to_vec(),
-            current: current.map(|name| Started {
-                name: name.to_string(),
-                unix_s: unix_now(),
-            }),
+            current,
             current_steps: None,
             timeout_s: self.budget.map(|b| b.as_secs()),
             deadline_unix_s: self.deadline_unix_s.get(),
@@ -845,7 +859,7 @@ fn execute(
     check_toolchain(ctx, result)?;
     let mut ran = run_steps(ctx, planned, result, warnings);
     *logs_only_in_work = ran.logs_only_in_work;
-    if let Some(failure) = ran.unrecorded.take() {
+    if let Some(failure) = ran.broken.take() {
         return Err(failure);
     }
     if ran.complete {
@@ -1036,8 +1050,187 @@ struct StepsRun {
     red_on_lot: Vec<(usize, Spec)>,
     /// End of the `timeout_min` budget, which the reruns share.
     deadline: Option<Instant>,
-    /// The progress could not be recorded: no step started after it.
-    unrecorded: Option<Failure>,
+    /// The gate could not go on: no step started after it.
+    broken: Option<Failure>,
+}
+
+/// What the steps ended so far mean for the run.
+#[derive(Default)]
+struct Ended {
+    /// Why no further step starts.
+    stopped: Option<&'static str>,
+    interrupted: bool,
+    spawn_failed: bool,
+    escaped: bool,
+    logs_only_in_work: bool,
+    replays: Vec<attribution::Replayed>,
+    red_on_lot: Vec<(usize, Spec)>,
+}
+
+/// The command of a step, and what the gate reads once it has ended.
+struct Launch<'a> {
+    planned: &'a Planned,
+    step: Step,
+    spec: Spec,
+    log_kind: LogKind,
+    log: PathBuf,
+    document: Option<PathBuf>,
+    /// The document was there before the step.
+    existed: bool,
+}
+
+fn unrun_step(ctx: &Context, p: &Planned, work: &str) -> Step {
+    Step {
+        name: p.name.clone(),
+        kind: p.kind,
+        argv: p.argv.iter().map(|a| substitute(a, work)).collect(),
+        cwd: ctx
+            .clone_project()
+            .join(&p.cwd)
+            .to_string_lossy()
+            .into_owned(),
+        exit: None,
+        status: StepStatus::Skipped,
+        duration_s: 0.0,
+        note: None,
+        parallel_group: p.parallel_group.clone(),
+    }
+}
+
+fn launch_of<'a>(
+    ctx: &Context,
+    p: &'a Planned,
+    work: &str,
+    step: Step,
+    mut env: EnvPolicy,
+    timeout: Option<Duration>,
+    result: &mut GateResult,
+) -> Launch<'a> {
+    let cwd = ctx.clone_project().join(&p.cwd);
+    if state::inside_source(&cwd, ctx.source_top) {
+        result.isolation.children_cwd_in_source += 1;
+    }
+    for (key, value) in &p.env {
+        env.set.push((key.into(), substitute(value, work).into()));
+    }
+    let log_kind = match p.kind {
+        StepKind::Install => LogKind::Install,
+        _ => LogKind::Step,
+    };
+    let log = ctx
+        .logs()
+        .join(format!("{}.log", state::file_id(log_kind, &p.name)));
+    let spec = Spec {
+        argv: step.argv.iter().map(OsString::from).collect(),
+        cwd,
+        env,
+        timeout,
+        output: Output::Log(log.clone()),
+    };
+    let document = p
+        .document
+        .as_ref()
+        .map(|d| PathBuf::from(substitute(d, work)));
+    // Left there by an earlier run of an adopted work directory, it says nothing of this one.
+    let existed = document
+        .as_ref()
+        .is_some_and(|d| fs::symlink_metadata(d).is_ok());
+    Launch {
+        planned: p,
+        step,
+        spec,
+        log_kind,
+        log,
+        document,
+        existed,
+    }
+}
+
+/// Records a step whose command has ended. `stopped_by_gate` says why the gate itself ended
+/// commands, which is not an interruption of the user.
+fn settle(
+    ctx: &Context,
+    launch: Launch,
+    run: Run,
+    stopped_by_gate: Option<&str>,
+    result: &mut GateResult,
+    warnings: &mut Vec<String>,
+    ended: &mut Ended,
+) {
+    let p = launch.planned;
+    let mut step = launch.step;
+    step.duration_s = run.duration.as_secs_f64();
+    match run.outcome {
+        Outcome::Exited { code } => {
+            step.exit = Some(code);
+            step.status = if code == 0 {
+                StepStatus::Pass
+            } else {
+                StepStatus::Fail
+            };
+        }
+        Outcome::TimedOut => {
+            step.status = StepStatus::Timeout;
+            step.note = Some("gate timeout_min reached".to_string());
+            ended.stopped = Some("gate timeout_min reached");
+        }
+        Outcome::Interrupted => {
+            step.status = StepStatus::Fail;
+            match stopped_by_gate.filter(|_| !ctx.cancel.is_cancelled()) {
+                Some(why) => step.note = Some(format!("stopped: {why}")),
+                None => {
+                    step.note = Some("interrupted".to_string());
+                    ended.interrupted = true;
+                    ended.stopped = Some("interrupted");
+                }
+            }
+        }
+        Outcome::SpawnFailed { reason } => {
+            step.status = StepStatus::Fail;
+            step.note = Some(reason);
+            ended.spawn_failed = true;
+        }
+    }
+    if run.log_truncated {
+        step.note
+            .get_or_insert_with(|| format!("log truncated at {} bytes", runner::LOG_LIMIT));
+    }
+    if let Some(document) = &launch.document {
+        ended.replays.extend(attribution::read_step(
+            ctx,
+            &mut step,
+            document,
+            launch.existed,
+            result,
+            warnings,
+            &mut ended.logs_only_in_work,
+        ));
+    }
+    if step.status != StepStatus::Pass {
+        if p.kind == StepKind::Install && ended.stopped.is_none() {
+            ended.stopped = Some("an install failed");
+        }
+        let kept = ctx.files.log(launch.log_kind, &p.name);
+        if launch.log.is_file() {
+            match fs::copy(&launch.log, &kept) {
+                Ok(_) => result.logs.push(kept.to_string_lossy().into_owned()),
+                Err(e) => {
+                    ended.logs_only_in_work = true;
+                    warnings.push(format!(
+                        "log of {:?} not copied to {} ({e}); it stays at {} in the kept work directory",
+                        p.name,
+                        kept.display(),
+                        launch.log.display()
+                    ));
+                }
+            }
+        }
+    }
+    // Only a step that ended red by itself can be red on the base for the same reason.
+    if p.rerun_on_base && step.exit.is_some_and(|code| code != 0) {
+        ended.red_on_lot.push((result.steps.len(), launch.spec));
+    }
+    result.steps.push(step);
 }
 
 fn run_steps(
@@ -1050,159 +1243,57 @@ fn run_steps(
     let deadline = ctx.budget.map(|budget| Instant::now() + budget);
     ctx.deadline_unix_s
         .set(ctx.budget.map(|budget| unix_now() + budget.as_secs()));
-    let mut stopped: Option<&'static str> = None;
-    let (mut interrupted, mut spawn_failed, mut escaped) = (false, false, false);
-    let mut logs_only_in_work = false;
-    let mut replays = Vec::new();
-    let mut red_on_lot = Vec::new();
-    let mut unrecorded = None;
-    for p in planned {
-        let argv: Vec<String> = p.argv.iter().map(|a| substitute(a, &work)).collect();
-        let cwd = ctx.clone_project().join(&p.cwd);
-        let mut step = Step {
-            name: p.name.clone(),
-            kind: p.kind,
-            argv: argv.clone(),
-            cwd: cwd.to_string_lossy().into_owned(),
-            exit: None,
-            status: StepStatus::Skipped,
-            duration_s: 0.0,
-            note: None,
-            parallel_group: p.parallel_group.clone(),
-        };
-        if stopped.is_none() && ctx.cancel.is_cancelled() {
-            interrupted = true;
-            stopped = Some("interrupted");
+    let mut ended = Ended::default();
+    let mut broken = None;
+    for wave in waves(planned) {
+        let members = &planned[wave];
+        if ended.stopped.is_none() && ctx.cancel.is_cancelled() {
+            ended.interrupted = true;
+            ended.stopped = Some("interrupted");
         }
-        if let Some(why) = stopped {
+        let [p] = members else {
+            let failure = run_group(ctx, members, deadline, result, warnings, &mut ended);
+            broken = broken.or(failure);
+            continue;
+        };
+        let mut step = unrun_step(ctx, p, &work);
+        if let Some(why) = ended.stopped {
             step.note = Some(why.to_string());
             result.steps.push(step);
             continue;
         }
-        if let Err(why) = ctx.confine(&cwd) {
+        if let Err(why) = ctx.confine(&ctx.clone_project().join(&p.cwd)) {
             step.status = StepStatus::Fail;
             step.note = Some(why);
-            escaped = true;
-            stopped = Some("a step cwd left the project");
+            ended.escaped = true;
+            ended.stopped = Some("a step cwd left the project");
             result.steps.push(step);
             continue;
         }
         let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-        if state::inside_source(&cwd, ctx.source_top) {
-            result.isolation.children_cwd_in_source += 1;
-        }
-        let mut env = ctx.child_env();
-        for (key, value) in &p.env {
-            env.set.push((key.into(), substitute(value, &work).into()));
-        }
-        let log_kind = match p.kind {
-            StepKind::Install => LogKind::Install,
-            _ => LogKind::Step,
-        };
-        let log = ctx
-            .logs()
-            .join(format!("{}.log", state::file_id(log_kind, &p.name)));
-        let spec = Spec {
-            argv: argv.iter().map(OsString::from).collect(),
-            cwd,
-            env,
-            timeout: remaining,
-            output: Output::Log(log.clone()),
-        };
-        let document = p
-            .document
-            .as_ref()
-            .map(|d| PathBuf::from(substitute(d, &work)));
-        // Left there by an earlier run of an adopted work directory, it says nothing of this one.
-        let existed = document
-            .as_ref()
-            .is_some_and(|d| fs::symlink_metadata(d).is_ok());
+        let env = ctx.child_env();
+        let launch = launch_of(ctx, p, &work, step, env, remaining, result);
         if let Err(failure) = ctx.record_progress(&result.steps, Some(&p.name)) {
+            let mut step = launch.step;
             step.note = Some(failure.reason.clone());
-            unrecorded = Some(failure);
-            stopped = Some("progress not recorded");
+            broken = Some(failure);
+            ended.stopped = Some("progress not recorded");
             result.steps.push(step);
             continue;
         }
-        let run = runner::run(&spec, ctx.cancel);
-        step.duration_s = run.duration.as_secs_f64();
-        match run.outcome {
-            Outcome::Exited { code } => {
-                step.exit = Some(code);
-                step.status = if code == 0 {
-                    StepStatus::Pass
-                } else {
-                    StepStatus::Fail
-                };
-            }
-            Outcome::TimedOut => {
-                step.status = StepStatus::Timeout;
-                step.note = Some("gate timeout_min reached".to_string());
-                stopped = Some("gate timeout_min reached");
-            }
-            Outcome::Interrupted => {
-                step.status = StepStatus::Fail;
-                step.note = Some("interrupted".to_string());
-                interrupted = true;
-                stopped = Some("interrupted");
-            }
-            Outcome::SpawnFailed { reason } => {
-                step.status = StepStatus::Fail;
-                step.note = Some(reason);
-                spawn_failed = true;
-            }
-        }
-        if run.log_truncated {
-            step.note
-                .get_or_insert_with(|| format!("log truncated at {} bytes", runner::LOG_LIMIT));
-        }
-        if let Some(document) = &document {
-            replays.extend(attribution::read_step(
-                ctx,
-                &mut step,
-                document,
-                existed,
-                result,
-                warnings,
-                &mut logs_only_in_work,
-            ));
-        }
-        if step.status != StepStatus::Pass {
-            if p.kind == StepKind::Install && stopped.is_none() {
-                stopped = Some("an install failed");
-            }
-            let kept = ctx.files.log(log_kind, &p.name);
-            if log.is_file() {
-                match fs::copy(&log, &kept) {
-                    Ok(_) => result.logs.push(kept.to_string_lossy().into_owned()),
-                    Err(e) => {
-                        logs_only_in_work = true;
-                        warnings.push(format!(
-                            "log of {:?} not copied to {} ({e}); it stays at {} in the kept work directory",
-                            p.name,
-                            kept.display(),
-                            log.display()
-                        ));
-                    }
-                }
-            }
-        }
-        // Only a step that ended red by itself can be red on the base for the same reason.
-        if p.rerun_on_base && step.exit.is_some_and(|code| code != 0) {
-            red_on_lot.push((result.steps.len(), spec));
-        }
-        result.steps.push(step);
+        let run = runner::run(&launch.spec, ctx.cancel);
+        settle(ctx, launch, run, None, result, warnings, &mut ended);
     }
-    let unrecorded = unrecorded.or(ctx.record_progress(&result.steps, None).err());
+    let broken = broken.or(ctx.record_progress(&result.steps, None).err());
     let failed = result
         .steps
         .iter()
         .any(|s| matches!(s.status, StepStatus::Fail | StepStatus::Timeout));
-    let code = if interrupted {
+    let code = if ended.interrupted {
         ExitCode::Interrupted
-    } else if escaped {
+    } else if ended.escaped {
         ExitCode::Integrity
-    } else if spawn_failed {
+    } else if ended.spawn_failed {
         ExitCode::Environment
     } else if failed {
         ExitCode::Red
@@ -1211,13 +1302,125 @@ fn run_steps(
     };
     StepsRun {
         code,
-        complete: stopped.is_none(),
-        logs_only_in_work,
-        replays,
-        red_on_lot,
+        complete: ended.stopped.is_none(),
+        logs_only_in_work: ended.logs_only_in_work,
+        replays: ended.replays,
+        red_on_lot: ended.red_on_lot,
         deadline,
-        unrecorded,
+        broken,
     }
+}
+
+/// Runs the steps of one group at the same time and records them in the order of the plan.
+/// Returns the failure that made the gate stop them, if one did.
+fn run_group(
+    ctx: &Context,
+    members: &[Planned],
+    deadline: Option<Instant>,
+    result: &mut GateResult,
+    warnings: &mut Vec<String>,
+    ended: &mut Ended,
+) -> Option<Failure> {
+    let work = ctx.work.to_string_lossy().into_owned();
+    let mut steps: Vec<Step> = members.iter().map(|p| unrun_step(ctx, p, &work)).collect();
+    let mut skip = |mut steps: Vec<Step>, why: &str| {
+        for step in &mut steps {
+            if step.status == StepStatus::Skipped {
+                step.note = Some(why.to_string());
+            }
+        }
+        result.steps.append(&mut steps);
+    };
+    if let Some(why) = ended.stopped {
+        skip(steps, why);
+        return None;
+    }
+    // The group is checked whole: none of it starts unless all of it can.
+    let mut escapes = false;
+    for (step, p) in steps.iter_mut().zip(members) {
+        if let Err(why) = ctx.confine(&ctx.clone_project().join(&p.cwd)) {
+            step.status = StepStatus::Fail;
+            step.note = Some(why);
+            escapes = true;
+        }
+    }
+    if escapes {
+        ended.escaped = true;
+        ended.stopped = Some("a step cwd left the project");
+        skip(steps, "a step cwd left the project");
+        return None;
+    }
+    if deadline.is_some_and(|at| Instant::now() >= at) {
+        // One of them carries the red.
+        steps[0].status = StepStatus::Timeout;
+        steps[0].note = Some("gate timeout_min reached".to_string());
+        ended.stopped = Some("gate timeout_min reached");
+        skip(steps, "gate timeout_min reached");
+        return None;
+    }
+    let mut temps = Vec::with_capacity(members.len());
+    for p in members {
+        let dir = ctx.tmp().join(state::file_id(LogKind::Step, &p.name));
+        if let Err(e) = fs::create_dir_all(&dir) {
+            let failure = environment(format!("{}: {e}", dir.display()));
+            ended.stopped = Some("no temporary directory for a step");
+            skip(steps, &failure.reason);
+            return Some(failure);
+        }
+        temps.push(dir);
+    }
+    let mut launches = Vec::with_capacity(members.len());
+    for ((p, step), temp) in members.iter().zip(steps).zip(&temps) {
+        let mut env = ctx.child_env();
+        env.set.extend(clone::tmp_vars(temp));
+        launches.push(launch_of(ctx, p, &work, step, env, None, result));
+    }
+    let specs: Vec<Spec> = launches.iter().map(|l| l.spec.clone()).collect();
+    let mut since = vec![None; members.len()];
+    let wave = wave::run_wave(
+        &specs,
+        ctx.cancel,
+        |spec, stop| runner::run_until(spec, stop, deadline),
+        |active| {
+            for &at in active {
+                since[at].get_or_insert_with(unix_now);
+            }
+            let current = active.first().and_then(|&at| {
+                since[at].map(|unix_s| Started {
+                    name: members[at].name.clone(),
+                    unix_s,
+                })
+            });
+            ctx.record_started(&result.steps, current)
+        },
+    );
+    let (label, failure) = wave.broken.unzip();
+    let reason = failure.as_ref().map(|f| f.reason.as_str());
+    for (launch, member) in launches.into_iter().zip(wave.members) {
+        match member {
+            wave::Member::Ran(run) => settle(ctx, launch, run, reason, result, warnings, ended),
+            wave::Member::Panicked => {
+                let mut step = launch.step;
+                step.status = StepStatus::Fail;
+                step.note = Some("its worker panicked".to_string());
+                result.steps.push(step);
+            }
+            wave::Member::NotLaunched => {
+                // Only the user and a broken wave keep a member from its launch.
+                if label.is_none() {
+                    ended.interrupted = true;
+                    ended.stopped = Some("interrupted");
+                }
+                let mut step = launch.step;
+                step.note = Some(label.unwrap_or("interrupted").to_string());
+                result.steps.push(step);
+            }
+        }
+    }
+    if label.is_some() {
+        ended.stopped = label;
+    }
+    failure
 }
 
 pub(crate) fn short(sha: &str) -> &str {
@@ -1533,7 +1736,10 @@ mod tests {
 
     /// The plan of a config made of `text` after the schema line.
     fn plan_of(text: &str) -> Result<Vec<Planned>, Failure> {
-        plan(&crate::config::parse(format!("schema = 1\n{text}").as_bytes()).unwrap())
+        plan(
+            &crate::config::parse(format!("schema = 1\n{text}").as_bytes()).unwrap(),
+            true,
+        )
     }
 
     fn gate_step(name: &str, extra: &str) -> String {
@@ -1701,6 +1907,181 @@ mod tests {
             rerun_on_base: false,
             parallel_group: None,
         }
+    }
+
+    fn run_bare(name: &str, budget: Duration, steps: &[Planned]) -> (ExitCode, Vec<Step>) {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let top = std::env::temp_dir().join(format!(
+            "dokimasia-unit-{}-{nanos:x}-{name}",
+            std::process::id()
+        ));
+        let (root, work, runs) = (top.join("source"), top.join("work"), top.join("runs"));
+        for dir in [
+            &root,
+            &work.join("repo"),
+            &work.join("logs"),
+            &work.join("tmp"),
+            &runs,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&root)
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let config = crate::config::parse(b"schema = 1").unwrap();
+        let project = Project {
+            root: root.to_string_lossy().into_owned(),
+            id: name.to_string(),
+            config_md5: String::new(),
+        };
+        let gated = Gated {
+            root: &root,
+            config: &config,
+            project: &project,
+        };
+        let source = Source::open(&root).unwrap();
+        let files = RunFiles::new(&runs, "20261210T000000-gate-0000");
+        let recorded =
+            RunState::for_current_process(files.run_id(), KIND, project.clone(), SystemTime::now());
+        state::write_state(&files, &recorded).unwrap();
+        let env = EnvPolicy {
+            inherit: true,
+            ..Default::default()
+        };
+        let cancel = Cancel::new();
+        let ctx = Context {
+            gated: &gated,
+            source: &source,
+            source_top: &root,
+            prefix: Path::new(""),
+            home: &top,
+            files: &files,
+            work: &work,
+            env: &env,
+            cancel: &cancel,
+            carry: &[],
+            budget: Some(budget),
+            deadline_unix_s: Cell::new(None),
+            log_room: Cell::new(0),
+        };
+        let mut result = GateResult {
+            base: String::new(),
+            checkout_head: String::new(),
+            lot: LotInfo {
+                source: LotSource::None,
+                name: None,
+                files: 0,
+                added: Vec::new(),
+                removed: Vec::new(),
+            },
+            toolchain: Vec::new(),
+            steps: Vec::new(),
+            failures: Vec::new(),
+            baseline: Baseline {
+                mode: BaselineMode::None,
+                regressions: 0,
+                pre_existing: 0,
+                unknown: 0,
+                not_checked: 0,
+                deps_from_lot: false,
+                comparison_valid: false,
+                reasons: Vec::new(),
+            },
+            isolation: Isolation {
+                work_dir: String::new(),
+                source_git_optional_locks: false,
+                children_cwd_in_source: 0,
+            },
+            logs: Vec::new(),
+        };
+        let ran = run_steps(&ctx, steps, &mut result, &mut Vec::new());
+        (ran.code, result.steps)
+    }
+
+    fn member_of_g(name: &str, args: &[&str]) -> Planned {
+        let mut argv = vec![probe_exe().to_string_lossy().into_owned()];
+        argv.extend(args.iter().map(|a| a.to_string()));
+        let mut step = planned(name, argv);
+        step.parallel_group = Some("g".to_string());
+        step
+    }
+
+    #[test]
+    fn the_shared_deadline_stops_every_member_of_a_group_and_launches_no_more() {
+        let pids = std::env::temp_dir().join(format!(
+            "dokimasia-unit-{}-group-deadline.pids",
+            std::process::id()
+        ));
+        let pidfile = pids.to_str().unwrap();
+        let mut last = member_of_g("after", &["exit", "0"]);
+        last.parallel_group = None;
+        let steps = [
+            member_of_g("one", &["tree", pidfile, "stay"]),
+            member_of_g("two", &["tree", pidfile, "stay"]),
+            last,
+        ];
+        let started = Instant::now();
+
+        let (code, steps) = run_bare("group-deadline", Duration::from_secs(5), &steps);
+
+        assert!(started.elapsed() < Duration::from_secs(30), "not stopped");
+        assert_eq!(code, ExitCode::Red);
+        let statuses: Vec<StepStatus> = steps.iter().map(|s| s.status).collect();
+        assert_eq!(
+            statuses,
+            [
+                StepStatus::Timeout,
+                StepStatus::Timeout,
+                StepStatus::Skipped
+            ]
+        );
+        let recorded = fs::read_to_string(&pids).unwrap();
+        fs::remove_file(&pids).unwrap();
+        assert_eq!(recorded.lines().count(), 4, "{recorded}");
+        for line in recorded.lines() {
+            let (pid, created) = line.split_once(' ').unwrap();
+            let (pid, created) = (pid.parse().unwrap(), created.parse().unwrap());
+            assert!(!state::process_alive(pid, Some(created)), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_group_reached_past_the_deadline_launches_nothing() {
+        let marker =
+            std::env::temp_dir().join(format!("dokimasia-unit-{}-group-late", std::process::id()));
+        let write = ["write", marker.to_str().unwrap(), "ran"];
+        let steps = [member_of_g("one", &write), member_of_g("two", &write)];
+
+        let (code, steps) = run_bare("group-late", Duration::ZERO, &steps);
+
+        assert_eq!(code, ExitCode::Red);
+        let ended: Vec<(StepStatus, f64)> =
+            steps.iter().map(|s| (s.status, s.duration_s)).collect();
+        assert_eq!(
+            ended,
+            [(StepStatus::Timeout, 0.0), (StepStatus::Skipped, 0.0)]
+        );
+        assert!(!marker.exists(), "a member was launched");
+    }
+
+    #[test]
+    fn a_group_of_several_steps_is_refused_where_it_cannot_run() {
+        let text =
+            gate_step("a", "parallel_group = \"g\"") + &gate_step("b", "parallel_group = \"g\"");
+        let config = crate::config::parse(format!("schema = 1\n{text}").as_bytes()).unwrap();
+        let failure = plan(&config, false).err().expect("refused");
+        assert_eq!(failure.code, ExitCode::Usage);
+        assert!(failure.reason.contains("Windows"), "{}", failure.reason);
+        assert!(plan(&config, true).is_ok());
+        let alone = gate_step("a", "parallel_group = \"g\"");
+        let config = crate::config::parse(format!("schema = 1\n{alone}").as_bytes()).unwrap();
+        assert!(plan(&config, false).is_ok());
     }
 
     #[test]

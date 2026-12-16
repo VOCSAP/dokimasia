@@ -146,6 +146,43 @@ fn meet(mine: &Path, theirs: &Path) {
     }
 }
 
+/// Runs `args` as a probe of its own and ends with its exit code.
+fn then(args: &[String]) -> ! {
+    let status = Command::new(env::current_exe().expect("exe"))
+        .args(args)
+        .status()
+        .expect("child");
+    std::process::exit(status.code().unwrap_or(1))
+}
+
+fn wait_for_lines(file: &Path, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while lines(file) < count {
+        assert!(
+            Instant::now() < deadline,
+            "{count} lines of {}",
+            file.display()
+        );
+        sleep(Duration::from_millis(10));
+    }
+}
+
+/// Waits for the first process of `pidfile` to have ended, then long enough for whoever
+/// waited on it to have acted.
+fn outlast(pidfile: &Path) {
+    wait_for_lines(pidfile, 1);
+    let text = fs::read_to_string(pidfile).expect("pidfile");
+    let mut first = text.split_whitespace();
+    let mut next = || first.next().expect("pid and creation").parse::<u64>();
+    let (pid, created) = (next().expect("pid") as u32, next().expect("creation"));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while dokimasia::state::process_alive(pid, Some(created)) {
+        assert!(Instant::now() < deadline, "{pid} never ended");
+        sleep(Duration::from_millis(10));
+    }
+    sleep(Duration::from_millis(500));
+}
+
 /// Never returns in time: records this process and a child of it, then sleeps.
 fn hang(pidfile: &Path) {
     record(pidfile);
@@ -498,7 +535,41 @@ fn main() {
             rest[1].parse().expect("CPU ms"),
             &rest[2..],
         ),
-        "meet" => meet(Path::new(&rest[0]), Path::new(&rest[1])),
+        // `<mine> <theirs> [mode...]`: meets, then runs `mode`.
+        "meet" => {
+            meet(Path::new(&rest[0]), Path::new(&rest[1]));
+            if rest.len() > 2 {
+                then(&rest[2..]);
+            }
+        }
+        // `<file> <lines> <mode...>`: runs `mode` once `file` holds that many lines.
+        "after" => {
+            wait_for_lines(Path::new(&rest[0]), rest[1].parse().expect("lines"));
+            then(&rest[2..]);
+        }
+        // `<pidfile> <code>`: records itself and exits.
+        "sign" => {
+            record(Path::new(&rest[0]));
+            std::process::exit(rest[1].parse().expect("exit code"));
+        }
+        // `<pidfile> <code>`: exits only once the process that signed `pidfile` is gone.
+        "outlast" => {
+            outlast(Path::new(&rest[0]));
+            std::process::exit(rest[1].parse().expect("exit code"));
+        }
+        // `<ms> <file>`: writes `file` after that long.
+        "linger" => {
+            sleep(Duration::from_millis(
+                rest[0].parse().expect("milliseconds"),
+            ));
+            fs::write(&rest[1], "").expect("write");
+        }
+        // Fails unless every file of `rest` exists.
+        "require" => {
+            if rest.iter().any(|file| !Path::new(file).exists()) {
+                std::process::exit(1);
+            }
+        }
         "write" => fs::write(&rest[0], &rest[1]).expect("write"),
         // A package install: fills a dependency folder and counts itself in a log.
         "install" => {

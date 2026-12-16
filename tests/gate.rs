@@ -297,8 +297,222 @@ fn failing_install_stops_the_gate_before_its_steps() {
 }
 
 /// `step` as a member of `group`.
+fn joined(step: String, group: &str) -> String {
+    step.replace(" }", &format!(", parallel_group = \"{group}\" }}"))
+}
+
 fn member(name: &str, group: &str) -> String {
-    step(name, &["exit", "0"]).replace(" }", &format!(", parallel_group = \"{group}\" }}"))
+    joined(step(name, &["exit", "0"]), group)
+}
+
+fn gate_of(steps: &[String]) -> String {
+    format!("[gate]\nsteps = [{}]\n", steps.join(", "))
+}
+
+#[cfg(windows)]
+#[test]
+fn the_steps_of_a_group_run_at_once_and_the_next_waits_for_them_all() {
+    let bench = Bench::new("together", "");
+    let flag = |name: &str| bench.home.join(name).to_str().unwrap().to_string();
+    let (left, right) = (flag("left"), flag("right"));
+    let (left_done, right_done) = (flag("left.done"), flag("right.done"));
+    bench.configure(&gate_of(&[
+        joined(
+            step(
+                "left",
+                &["meet", &left, &right, "write", &left_done, "done"],
+            ),
+            "g",
+        ),
+        joined(
+            step(
+                "right",
+                &["meet", &right, &left, "linger", "500", &right_done],
+            ),
+            "g",
+        ),
+        step("next", &["require", &left_done, &right_done]),
+    ]));
+
+    let ran = bench.run(&["gate", "--no-lot"]);
+
+    assert_eq!(ran.code, 0, "{}", ran.envelope);
+    assert_eq!(statuses(&ran)[3], ("next".into(), "pass".into()));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_group_reports_in_plan_order_and_a_red_member_stops_nobody() {
+    let bench = Bench::new("plan-order", "");
+    let signed = bench.home.join("quick.pids");
+    let signed = signed.to_str().unwrap();
+    bench.configure(&gate_of(&[
+        joined(step("slow", &["outlast", signed, "3"]), "g"),
+        "{ name = \"ghost\", argv = [\"dokimasia-no-such-program\"], parallel_group = \"g\" }"
+            .to_string(),
+        joined(step("quick", &["sign", signed, "4"]), "g"),
+        step("next", &["exit", "0"]),
+    ]));
+
+    let ran = bench.run(&["gate", "--no-lot"]);
+
+    assert_eq!(ran.code, 3, "{}", ran.envelope);
+    let expected = [
+        ("clone+overlay", "pass"),
+        ("slow", "fail"),
+        ("ghost", "fail"),
+        ("quick", "fail"),
+        ("next", "pass"),
+    ]
+    .map(|(name, status)| (name.to_string(), status.to_string()));
+    assert_eq!(statuses(&ran), expected);
+    let steps = &ran.envelope["result"]["steps"];
+    assert_eq!(
+        (&steps[1]["exit"], &steps[3]["exit"]),
+        (&json!(3), &json!(4))
+    );
+    assert!(
+        steps[2]["note"].as_str().unwrap().contains("not found"),
+        "{steps}"
+    );
+    let logs = ran.envelope["result"]["logs"].as_array().unwrap();
+    assert_eq!(logs.len(), 2, "{logs:?}");
+    for (log, slug) in logs.iter().zip(["step-slow-", "step-quick-"]) {
+        assert!(log.as_str().unwrap().contains(slug), "{logs:?}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_progress_that_cannot_be_recorded_stops_the_members_still_running() {
+    let bench = Bench::new("group-state", "");
+    let pidfile = bench.home.join("hang.pids");
+    let pidfile = pidfile.to_str().unwrap();
+    let (runs, marker) = (bench.home.join("runs"), bench.home.join("next-ran"));
+    bench.configure(&gate_of(&[
+        joined(step("hang", &["tree", pidfile, "stay"]), "g"),
+        joined(
+            step(
+                "spoil",
+                &[
+                    "after",
+                    pidfile,
+                    "2",
+                    "spoil-state",
+                    runs.to_str().unwrap(),
+                    "folder",
+                ],
+            ),
+            "g",
+        ),
+        step("next", &["write", marker.to_str().unwrap(), "ran"]),
+    ]));
+
+    let started = Instant::now();
+    let ran = bench.run(&["gate", "--no-lot"]);
+
+    assert!(started.elapsed() < Duration::from_secs(30), "not stopped");
+    assert_eq!(ran.code, 3, "{}", ran.envelope);
+    assert_eq!(ran.envelope["verdict"], "error");
+    let reason = ran.envelope["reason"].as_str().unwrap();
+    assert!(reason.contains("run state"), "{reason}");
+    let steps = &ran.envelope["result"]["steps"];
+    let note = steps[1]["note"].as_str().unwrap();
+    assert!(note.contains("run state"), "{steps}");
+    assert_eq!(statuses(&ran)[3], ("next".into(), "skipped".into()));
+    assert!(!marker.exists(), "the next step ran");
+}
+
+#[cfg(windows)]
+#[test]
+fn each_member_of_a_group_gets_its_own_temp_dir() {
+    let bench = Bench::new("group-temp", "");
+    let printing = |name: &str, key: &str| joined(step(name, &["env", key]), "g");
+    bench.configure(&gate_of(&[
+        step("solo", &["env", "TEMP"]),
+        printing("left", "TEMP"),
+        printing("right", "TMPDIR"),
+        printing("third", "TMP"),
+        printing("kept", "TEMP").replace(" }", ", env = { TEMP = \"{work}/shared\" } }"),
+    ]));
+
+    let ran = bench.run(&["gate", "--no-lot"]);
+
+    assert_eq!(ran.code, 0, "{}", ran.envelope);
+    let work = work_dir(&ran);
+    let printed = |name: &str| PathBuf::from(work_log(&ran, &format!("step-{name}")).trim());
+    assert_eq!(printed("solo"), work.join("tmp"));
+    for name in ["left", "right", "third"] {
+        let own = printed(name);
+        assert_eq!(own.parent(), Some(work.join("tmp").as_path()), "{name}");
+        let folder = own.file_name().unwrap().to_string_lossy();
+        assert!(folder.starts_with(&format!("step-{name}-")), "{folder}");
+        assert!(own.is_dir(), "{name}");
+    }
+    assert_eq!(
+        canonical_text(&printed("kept")),
+        canonical_text(&work.join("shared"))
+    );
+}
+
+/// `path` with one separator, for a path a config wrote with `/`.
+fn canonical_text(path: &Path) -> String {
+    path.to_string_lossy().replace('/', "\\")
+}
+
+#[cfg(windows)]
+#[test]
+fn ctrl_c_stops_every_member_of_a_group_and_its_tree() {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let bench = Bench::new("group-ctrl-c", "");
+    let pidfile = bench.home.join("tree.pids");
+    let tree = |name: &str| {
+        joined(
+            step(name, &["tree", pidfile.to_str().unwrap(), "stay"]),
+            "g",
+        )
+    };
+    bench.configure(&gate_of(&[
+        tree("one"),
+        tree("two"),
+        step("after", &["exit", "0"]),
+    ]));
+    let json = bench.home.with_file_name("envelope.json");
+    let output = Command::new(probe_exe())
+        .args(["console-events", "clear"])
+        .arg(&pidfile)
+        .args(["4", "c"])
+        .arg(env!("CARGO_BIN_EXE_dokimasia"))
+        .arg("--json")
+        .arg(&json)
+        .args(["gate", "--no-lot"])
+        .current_dir(&bench.repo)
+        .env("DOKIMASIA_HOME", &bench.home)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .unwrap();
+
+    let code = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    assert_eq!(code, "130", "{}", String::from_utf8_lossy(&output.stderr));
+    let envelope: Value = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
+    let steps = envelope["result"]["steps"].as_array().unwrap();
+    let ended: Vec<(&str, &str)> = steps[1..]
+        .iter()
+        .map(|s| (s["status"].as_str().unwrap(), s["note"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        ended,
+        [
+            ("fail", "interrupted"),
+            ("fail", "interrupted"),
+            ("skipped", "interrupted"),
+        ]
+    );
+    let pids = common::read_pids(&pidfile);
+    assert_eq!(pids.len(), 4, "two roots and two grandchildren");
+    assert_eq!(common::survivors(&pids), Vec::<u32>::new());
 }
 
 #[test]
@@ -2814,6 +3028,42 @@ mod admission {
         let ended = bench.run(&["gate", "--no-lot"]).envelope;
         assert_eq!(ended["result"]["steps"][1]["parallel_group"], "checks");
         check(&schema, &schema, &ended).unwrap();
+    }
+
+    #[test]
+    fn a_running_group_holds_one_place_and_its_repository() {
+        let bench = Bench::new("group-place", &one_step());
+        let other = neighbour(&bench, "group-place-other");
+        let release = bench.repo.with_extension("release");
+        let (one, two) = (bench.home.join("one.up"), bench.home.join("two.up"));
+        let waiting = |name: &str, mine: &Path, theirs: &Path| {
+            let args = [
+                "meet",
+                text(mine),
+                text(theirs),
+                "wait-file",
+                text(&release),
+                "60",
+            ];
+            joined(step(name, &args), "g")
+        };
+        bench.configure(&gate_of(&[
+            waiting("one", &one, &two),
+            waiting("two", &two, &one),
+        ]));
+        let holder = Holder::over(&bench, &["gate", "--no-lot"], release.clone());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !(one.exists() && two.exists()) {
+            assert!(Instant::now() < deadline, "the two never ran together");
+            sleep(Duration::from_millis(20));
+        }
+
+        for (refused, code) in [(&other, "capacity"), (&bench, "repository")] {
+            let ran = refused.run(&["gate", "--no-lot"]);
+            assert_eq!(ran.code, 5, "{}", ran.envelope);
+            assert_eq!(ran.envelope["admission"]["reason_code"], code);
+        }
+        assert_eq!(holder.release(), 0);
     }
 
     #[test]
