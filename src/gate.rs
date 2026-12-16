@@ -1388,6 +1388,19 @@ fn run_steps(
     }
 }
 
+/// Creates the temporary folder of one step of a group. An entry already there, or a `tmp`
+/// that is a link, is refused: either would let the step write out of the work directory.
+fn new_temp(tmp: &Path, step: &str) -> Result<PathBuf, Failure> {
+    let dir = tmp.join(state::file_id(LogKind::Step, step));
+    let refused = |why: String| environment(format!("{}: {why}", dir.display()));
+    let parent = fs::symlink_metadata(tmp).map_err(|e| refused(e.to_string()))?;
+    if temp::is_link(&parent) {
+        return Err(refused(format!("{} is a link or junction", tmp.display())));
+    }
+    fs::create_dir(&dir).map_err(|e| refused(e.to_string()))?;
+    Ok(dir)
+}
+
 /// Runs the steps of one group at the same time and records them in the order of the plan.
 /// Returns the failure that made the gate stop them, if one did.
 fn run_group(
@@ -1438,14 +1451,14 @@ fn run_group(
     }
     let mut temps = Vec::with_capacity(members.len());
     for p in members {
-        let dir = ctx.tmp().join(state::file_id(LogKind::Step, &p.name));
-        if let Err(e) = fs::create_dir_all(&dir) {
-            let failure = environment(format!("{}: {e}", dir.display()));
-            ended.stopped = Some("no temporary directory for a step");
-            skip(steps, &failure.reason);
-            return Some(failure);
+        match new_temp(&ctx.tmp(), &p.name) {
+            Ok(dir) => temps.push(dir),
+            Err(failure) => {
+                ended.stopped = Some("no temporary directory for a step");
+                skip(steps, &failure.reason);
+                return Some(failure);
+            }
         }
-        temps.push(dir);
     }
     let mut launches = Vec::with_capacity(members.len());
     for ((p, step), temp) in members.iter().zip(steps).zip(&temps) {

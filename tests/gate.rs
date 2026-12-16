@@ -540,6 +540,71 @@ fn only_a_run_with_a_group_of_several_steps_records_a_list_of_running_steps() {
     assert_eq!(alone.get("current_steps"), None, "{alone}");
 }
 
+/// A step that writes into the temporary directory it was given.
+#[cfg(windows)]
+fn writes_in_temp(name: &str) -> String {
+    joined(
+        format!("{{ name = \"{name}\", argv = ['cmd', '/c', 'echo x>%TEMP%\\{name}.txt'] }}"),
+        "g",
+    )
+}
+
+#[cfg(windows)]
+fn junction(link: &Path, target: &Path) {
+    let made = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "mklink {}", link.display());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_link_waiting_where_a_member_temp_goes_starts_no_member() {
+    let bench = Bench::new("group-temp-planted", "");
+    let target = scratch("group-temp-planted-target");
+    let work = bench.home.parent().unwrap().join("adopted");
+    let tmp = work.join("tmp");
+    fs::create_dir_all(&tmp).unwrap();
+    junction(
+        &tmp.join(dokimasia::state::file_id(
+            dokimasia::state::LogKind::Step,
+            "right",
+        )),
+        &target,
+    );
+    bench.configure(&gate_of(&[writes_in_temp("left"), writes_in_temp("right")]));
+
+    let ran = bench.run(&["gate", "--no-lot", "--work", work.to_str().unwrap()]);
+
+    assert_eq!(ran.code, 3, "{}", ran.envelope);
+    assert_eq!(
+        statuses(&ran)[1..],
+        [("left", "skipped"), ("right", "skipped")].map(|(a, b)| (a.to_string(), b.to_string()))
+    );
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 0, "written outside");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_temp_folder_an_install_turned_into_a_link_starts_no_member() {
+    let bench = Bench::new("group-temp-moved", "");
+    let target = scratch("group-temp-moved-target");
+    bench.configure(&format!(
+        "[workspace]\ninstall = [{{ name = \"move\", argv = ['cmd', '/c', 'rmdir {{work}}\\tmp && mklink /J {{work}}\\tmp {}'] }}]\n{}",
+        target.display(),
+        gate_of(&[writes_in_temp("left"), writes_in_temp("right")]),
+    ));
+
+    let ran = bench.run(&["gate", "--no-lot"]);
+
+    assert_eq!(ran.code, 3, "{}", ran.envelope);
+    assert_eq!(statuses(&ran)[1], ("move".into(), "pass".into()));
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 0, "written outside");
+}
+
 /// `path` with one separator, for a path a config wrote with `/`.
 #[cfg(windows)]
 fn canonical_text(path: &Path) -> String {
