@@ -1,0 +1,363 @@
+//! Samples what a running gate costs, publishes the last sample under its run id, and learns
+//! the run into the project profile when it ends. What a killed gate published is learned by a
+//! later admission.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde::{Deserialize, Serialize};
+
+use crate::admission;
+use crate::contract::{self, Failure};
+use crate::gate_memory::{self, Observation, ProjectProfile};
+use crate::resources;
+use crate::state::{self, Liveness};
+
+/// The peak counter never goes down, so this only bounds what a killed gate loses.
+const INTERVAL: Duration = Duration::from_secs(1);
+
+/// What the samples of a run are about, fixed when it starts.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Subject {
+    pub project_id: String,
+    /// Canonical project root.
+    pub root: String,
+    /// Fingerprint of the plan.
+    pub plan: String,
+}
+
+/// The last sample of a run. One thread writes it, atomically and outside the admission
+/// transaction: a gate that asks for admission is refused while that is held.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sidecar {
+    pub run_id: String,
+    pub pid: u32,
+    pub process_created: Option<u64>,
+    pub subject: Subject,
+    /// Counts the samples of this run.
+    pub sequence: u64,
+    pub sampled_at: String,
+    pub duration_s: f64,
+    /// Highest committed memory of the gate's process tree so far; `None` with `unavailable`
+    /// set when nothing was ever measured.
+    pub peak_bytes: Option<u64>,
+    pub cpu_user_s: Option<f64>,
+    pub cpu_kernel_s: Option<f64>,
+    /// Why the last sample failed.
+    pub unavailable: Option<String>,
+}
+
+/// How much of the plan ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Workload {
+    /// No work directory was obtained: there is nothing to learn.
+    NotStarted,
+    Complete,
+    /// Why the peak may fall short of what the whole plan takes.
+    Partial(String),
+}
+
+impl Sidecar {
+    fn new(run_id: &str, pid: u32, process_created: Option<u64>, subject: Subject) -> Sidecar {
+        Sidecar {
+            run_id: run_id.to_string(),
+            pid,
+            process_created,
+            subject,
+            sequence: 0,
+            sampled_at: String::new(),
+            duration_s: 0.0,
+            peak_bytes: None,
+            cpu_user_s: None,
+            cpu_kernel_s: None,
+            unavailable: None,
+        }
+    }
+
+    /// A failed sample leaves the figures of the last good one.
+    fn sample(&mut self, started: Instant) {
+        self.sequence += 1;
+        self.sampled_at = state::rfc3339_utc(SystemTime::now());
+        self.duration_s = started.elapsed().as_secs_f64();
+        match resources::snapshot() {
+            Ok(snapshot) => {
+                self.peak_bytes = Some(snapshot.peak_memory_bytes);
+                self.cpu_user_s = Some(snapshot.cpu_user.as_secs_f64());
+                self.cpu_kernel_s = Some(snapshot.cpu_kernel.as_secs_f64());
+                self.unavailable = None;
+            }
+            Err(why) => self.unavailable = Some(why),
+        }
+    }
+
+    /// `None` when nothing was measured.
+    fn observation(&self, incomplete: Option<String>) -> Option<Observation> {
+        Some(Observation {
+            run_id: self.run_id.clone(),
+            observed_at: self.sampled_at.clone(),
+            duration_s: self.duration_s,
+            peak_bytes: self.peak_bytes?,
+            cpu_user_s: self.cpu_user_s?,
+            cpu_kernel_s: self.cpu_kernel_s?,
+            incomplete,
+        })
+    }
+}
+
+fn folder(home: &Path) -> PathBuf {
+    home.join("admission").join("resources")
+}
+
+fn sidecar_path(home: &Path, run_id: &str) -> PathBuf {
+    folder(home).join(format!("{run_id}.json"))
+}
+
+/// A lost sample only ages what is read of a running gate: the run is learned from its own
+/// final one.
+fn publish(home: &Path, sidecar: &Sidecar) {
+    let _ = fs::create_dir_all(folder(home))
+        .and_then(|()| contract::write_json_atomic(&sidecar_path(home, &sidecar.run_id), sidecar));
+}
+
+/// The sampling of the gate this process runs. Dropped before `finish`, it leaves its sidecar
+/// to be learned as an interrupted run.
+pub struct Monitor {
+    home: PathBuf,
+    started: Instant,
+    /// Dropped to stop the sampling thread.
+    stop: Option<Sender<()>>,
+    thread: Option<JoinHandle<Sidecar>>,
+}
+
+impl Monitor {
+    pub fn start(home: &Path, run_id: &str, subject: Subject) -> Monitor {
+        let pid = std::process::id();
+        let mut sidecar = Sidecar::new(run_id, pid, state::process_created(pid), subject);
+        let started = Instant::now();
+        sidecar.sample(started);
+        publish(home, &sidecar);
+        let (stop, stopped) = mpsc::channel();
+        let target = home.to_path_buf();
+        let thread = thread::spawn(move || {
+            while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(INTERVAL) {
+                sidecar.sample(started);
+                publish(&target, &sidecar);
+            }
+            sidecar
+        });
+        Monitor {
+            home: home.to_path_buf(),
+            started,
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+
+    fn join(&mut self) -> Option<Sidecar> {
+        self.stop.take();
+        self.thread.take()?.join().ok()
+    }
+
+    /// Takes the final sample, learns the run and removes the sidecar. Returns a warning for
+    /// the verdict; nothing here changes it.
+    pub fn finish(mut self, workload: Workload) -> Option<String> {
+        let mut sidecar = self.join()?;
+        let warning = match workload {
+            Workload::NotStarted => None,
+            workload => {
+                sidecar.sample(self.started);
+                let incomplete = match (&sidecar.unavailable, workload) {
+                    (Some(why), _) => Some(format!("the final sample failed: {why}")),
+                    (None, Workload::Partial(why)) => Some(why),
+                    (None, _) => None,
+                };
+                match sidecar.observation(incomplete) {
+                    Some(observation) => admission::publication_transaction(&self.home)
+                        .and_then(|_held| learn(&self.home, &sidecar.subject, observation))
+                        .unwrap_or_else(|failure| {
+                            Some(format!("this run was not learned: {}", failure.reason))
+                        }),
+                    None => sidecar
+                        .unavailable
+                        .map(|why| format!("memory profile: this run was not measured: {why}")),
+                }
+            }
+        };
+        let _ = fs::remove_file(sidecar_path(&self.home, &sidecar.run_id));
+        warning
+    }
+}
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        self.join();
+    }
+}
+
+/// Adds one run to its project's profile, under the admission transaction. Returns what the
+/// user should be told about the profile.
+fn learn(
+    home: &Path,
+    subject: &Subject,
+    observation: Observation,
+) -> Result<Option<String>, Failure> {
+    let root = Path::new(&subject.root);
+    let mut profile = gate_memory::load(home, &subject.project_id, root)?
+        .unwrap_or_else(|| ProjectProfile::new(root));
+    let notice = profile.outdated_plan_version().map(|version| {
+        format!(
+            "memory profile: learned under plan version {version}, this build writes version {}: \
+             exact peaks no longer apply, the project's highest is inherited",
+            gate_memory::PLAN_VERSION
+        )
+    });
+    profile.learn(&subject.plan, observation);
+    profile.save(home, &subject.project_id)?;
+    Ok(notice)
+}
+
+/// Learns what gates that ended without learning it left behind, as incomplete observations.
+/// Only under the admission transaction. A sample that cannot be learned stays for a later one.
+pub(crate) fn reap(home: &Path) {
+    let Ok(entries) = fs::read_dir(folder(home)) else {
+        return;
+    };
+    for path in entries.flatten().map(|entry| entry.path()) {
+        // An atomic write leaves temporary files under another extension.
+        if path.extension() != Some(OsStr::new("json")) {
+            continue;
+        }
+        let Some(sidecar) = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Sidecar>(&bytes).ok())
+        else {
+            continue;
+        };
+        if state::liveness(sidecar.pid, sidecar.process_created) != Liveness::Dead {
+            continue;
+        }
+        let why = "the gate ended without finishing".to_string();
+        let learned = sidecar
+            .observation(Some(why))
+            .map(|observation| learn(home, &sidecar.subject, observation));
+        if !matches!(learned, Some(Err(_))) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::config;
+
+    const GIB: u64 = 1 << 30;
+
+    /// A state home and a project of its own.
+    fn bench(name: &str) -> (PathBuf, Subject) {
+        let home =
+            std::env::temp_dir().join(format!("dokimasia-mon-{}-{name}", std::process::id()));
+        // A process id can come back with the folder of an earlier run.
+        for stale in [folder(&home), home.join("resources").join("gate")] {
+            if let Ok(entries) = fs::read_dir(stale) {
+                entries.flatten().for_each(|e| {
+                    let _ = fs::remove_file(e.path());
+                });
+            }
+        }
+        let root = Path::new("/path/to/project");
+        let subject = Subject {
+            project_id: config::project_id(root),
+            root: root.to_string_lossy().into_owned(),
+            plan: "a".to_string(),
+        };
+        (home, subject)
+    }
+
+    /// The sample of a gate that held `peak_bytes`, running if `alive`.
+    fn left(subject: &Subject, run_id: &str, alive: bool, peak_bytes: Option<u64>) -> Sidecar {
+        let pid = std::process::id();
+        // No process was created at time 1: this process id counts as reused.
+        let created = if alive {
+            state::process_created(pid)
+        } else {
+            Some(1)
+        };
+        Sidecar {
+            sequence: 1,
+            sampled_at: "2030-01-01T00:00:00Z".to_string(),
+            peak_bytes,
+            cpu_user_s: peak_bytes.map(|_| 1.0),
+            cpu_kernel_s: peak_bytes.map(|_| 1.0),
+            ..Sidecar::new(run_id, pid, created, subject.clone())
+        }
+    }
+
+    fn learned(home: &Path, subject: &Subject) -> Option<ProjectProfile> {
+        gate_memory::load(home, &subject.project_id, Path::new(&subject.root)).unwrap()
+    }
+
+    #[test]
+    fn only_the_sample_of_an_ended_gate_is_learned_and_once() {
+        let (home, subject) = bench("reap");
+        let running = left(&subject, "running", true, Some(8 * GIB));
+        let ended = left(&subject, "ended", false, Some(2 * GIB));
+        publish(&home, &running);
+        publish(&home, &ended);
+
+        reap(&home);
+        assert!(sidecar_path(&home, "running").is_file());
+        assert!(!sidecar_path(&home, "ended").exists());
+        let profile = learned(&home, &subject).unwrap();
+        let known = &profile.plans["a"];
+        assert_eq!(known.complete, None);
+        let partial = known.partial.as_ref().unwrap();
+        assert_eq!(
+            (partial.run_id.as_str(), partial.peak_bytes),
+            ("ended", 2 * GIB)
+        );
+
+        // Saved but not removed, the sample comes back.
+        publish(&home, &ended);
+        reap(&home);
+        assert_eq!(learned(&home, &subject), Some(profile));
+        assert!(!sidecar_path(&home, "ended").exists());
+    }
+
+    #[test]
+    fn a_gate_that_never_started_leaves_no_sample_and_teaches_nothing() {
+        let (home, subject) = bench("not-started");
+        let monitor = Monitor::start(&home, "run", subject.clone());
+        assert!(sidecar_path(&home, "run").is_file());
+        assert_eq!(monitor.finish(Workload::NotStarted), None);
+        assert!(!sidecar_path(&home, "run").exists());
+        assert_eq!(learned(&home, &subject), None);
+    }
+
+    #[test]
+    fn a_sample_with_no_measure_teaches_nothing() {
+        let (home, subject) = bench("unmeasured");
+        publish(&home, &left(&subject, "ended", false, None));
+        reap(&home);
+        assert!(!sidecar_path(&home, "ended").exists());
+        assert_eq!(learned(&home, &subject), None);
+    }
+
+    #[test]
+    fn a_sample_whose_profile_cannot_be_read_stays() {
+        let (home, subject) = bench("broken");
+        let profile = gate_memory::profile_path(&home, &subject.project_id).unwrap();
+        fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        fs::write(&profile, "{").unwrap();
+        publish(&home, &left(&subject, "ended", false, Some(GIB)));
+        reap(&home);
+        assert!(sidecar_path(&home, "ended").is_file());
+        assert_eq!(fs::read_to_string(&profile).unwrap(), "{");
+    }
+}

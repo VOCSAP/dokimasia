@@ -677,6 +677,15 @@ fn ctrl_c_stops_every_member_of_a_group_and_its_tree() {
     assert_eq!(state["progress"]["current"], Value::Null, "{state}");
     assert_eq!(state["progress"]["steps"], verdict["result"]["steps"]);
 
+    let profile = memory::profile(&bench.home, &envelope);
+    let plans: Vec<&Value> = profile["plans"].as_object().unwrap().values().collect();
+    assert_eq!(plans.len(), 1, "{profile}");
+    assert_eq!(plans[0]["complete"], Value::Null, "{profile}");
+    assert_eq!(
+        plans[0]["partial"]["incomplete"], "interrupted",
+        "{profile}"
+    );
+
     let pids = common::read_pids(&pidfile);
     assert_eq!(pids.len(), 4, "two roots and two grandchildren");
     assert_eq!(common::survivors(&pids), Vec::<u32>::new());
@@ -3900,5 +3909,187 @@ mod admission {
         let ran = bench.run(&["gate", "--no-lot"]);
         assert_eq!(ran.code, 2, "{}", ran.envelope);
         assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+    }
+}
+
+/// What a gate learns about its memory cost.
+#[cfg(windows)]
+mod memory {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    fn stored(home: &Path, envelope: &Value) -> PathBuf {
+        let id = envelope["project"]["id"].as_str().unwrap();
+        dokimasia::gate_memory::profile_path(home, id).unwrap()
+    }
+
+    pub(super) fn profile(home: &Path, envelope: &Value) -> Value {
+        let path = stored(home, envelope);
+        let bytes = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// The plan `run` was learned under, and what is known of it.
+    fn learned<'a>(profile: &'a Value, run: &str) -> (&'a str, &'a Value) {
+        let plans = profile["plans"].as_object().unwrap();
+        let (plan, known) = plans
+            .iter()
+            .find(|(_, known)| known["last"]["run_id"] == run)
+            .unwrap_or_else(|| panic!("run {run} not learned: {profile}"));
+        (plan, known)
+    }
+
+    fn samples(home: &Path) -> Vec<PathBuf> {
+        fs::read_dir(home.join("admission").join("resources"))
+            .map(|entries| entries.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default()
+    }
+
+    fn peak(observation: &Value) -> u64 {
+        observation["peak_bytes"].as_u64().unwrap()
+    }
+
+    #[test]
+    fn a_gate_learns_the_peak_of_its_whole_tree_not_the_sum_of_its_steps() {
+        let bench = Bench::new("memory-tree", "");
+        let hold = |name: &str| step(name, &["hold", "200", "0"]);
+        bench.configure(&gate_of(&[hold("one"), hold("two")]));
+        let in_turn = bench.run(&["gate", "--no-lot"]);
+        assert_eq!(in_turn.code, 0, "{}", in_turn.envelope);
+
+        let before = profile(&bench.home, &in_turn.envelope);
+        let (_, known) = learned(&before, &run_id(&in_turn));
+        assert_eq!(known["complete"]["incomplete"], Value::Null, "{before}");
+        let sequential = peak(&known["complete"]);
+        assert!((200 * MIB..400 * MIB).contains(&sequential), "{sequential}");
+        assert_eq!(samples(&bench.home), Vec::<PathBuf>::new());
+
+        // Each step raises its flag while it holds its memory and waits for its sister's.
+        let flag = |name: &str| bench.home.join(name).to_string_lossy().into_owned();
+        let together = |name: &str, mine: &str, theirs: &str| {
+            let (mine, theirs) = (flag(mine), flag(theirs));
+            let held = step(name, &["hold", "200", "0", "meet", &mine, &theirs]);
+            joined(held, "g")
+        };
+        bench.configure(&gate_of(&[
+            together("one", "a", "b"),
+            together("two", "b", "a"),
+        ]));
+        let at_once = bench.run(&["gate", "--no-lot"]);
+        assert_eq!(at_once.code, 0, "{}", at_once.envelope);
+
+        let after = profile(&bench.home, &at_once.envelope);
+        let second = run_id(&at_once);
+        let (plan, known) = learned(&after, &second);
+        let grouped = peak(&known["complete"]);
+        assert!(grouped >= 400 * MIB, "{grouped}");
+        assert_eq!(after["plans"].as_object().unwrap().len(), 2, "{after}");
+        let maximum = &after["maximum"];
+        assert_eq!(maximum["plan"], plan, "{after}");
+        assert_eq!(maximum["run_id"], second.as_str(), "{after}");
+        assert_eq!(
+            maximum["observed_at"], known["complete"]["observed_at"],
+            "{after}"
+        );
+        assert_eq!(maximum["peak_bytes"], grouped, "{after}");
+        assert_eq!(maximum["sequence"], 2, "{after}");
+        assert_eq!(after["sequence"], 2, "{after}");
+    }
+
+    #[test]
+    fn only_work_cut_short_is_learned_as_partial() {
+        let bench = Bench::new("memory-partial", "");
+        let outcome = |config: &str| {
+            bench.configure(config);
+            let ran = bench.run(&["gate", "--no-lot"]);
+            let profile = profile(&bench.home, &ran.envelope);
+            let (_, known) = learned(&profile, &run_id(&ran));
+            let why = known["last"]["incomplete"].clone();
+            assert_eq!(samples(&bench.home), Vec::<PathBuf>::new());
+            let warnings = ran.envelope["warnings"].to_string();
+            assert!(!warnings.contains("memory"), "{warnings}");
+            (ran.code, why)
+        };
+
+        let red = gate_of(&[step("red", &["exit", "1"])]);
+        assert_eq!(outcome(&red), (1, Value::Null));
+
+        let missing = "[gate]\nsteps = [{ name = \"gone\", argv = ['no-such-program'] }]\n";
+        let (code, why) = outcome(missing);
+        assert_eq!(code, 3);
+        assert!(why.is_string(), "{why}");
+
+        let after_a_failed_install = format!(
+            "[workspace]\ninstall = [{}]\n[gate]\nsteps = [{}]\n",
+            step("deps", &["exit", "1"]),
+            step("skipped", &["exit", "0"])
+        );
+        let (code, why) = outcome(&after_a_failed_install);
+        assert_eq!(code, 1);
+        assert!(why.is_string(), "{why}");
+    }
+
+    #[test]
+    fn a_profile_that_cannot_be_updated_warns_and_changes_no_verdict() {
+        let bench = Bench::new("memory-broken", &one_step());
+        let first = bench.run(&["gate", "--no-lot"]);
+        assert_eq!(first.code, 0, "{}", first.envelope);
+        let path = stored(&bench.home, &first.envelope);
+        fs::write(&path, "{").unwrap();
+
+        let ran = bench.run(&["gate", "--no-lot"]);
+        assert_eq!(ran.code, 0, "{}", ran.envelope);
+        assert_eq!(ran.envelope["verdict"], "green");
+        let warnings = ran.envelope["warnings"].to_string();
+        assert!(warnings.contains("memory profile"), "{warnings}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{");
+        assert_eq!(samples(&bench.home), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn what_a_killed_gate_held_is_learned_once_by_the_next_admission() {
+        let bench = Bench::new("memory-killed", "");
+        let pidfile = bench.home.join("tree.pids");
+        let tree = pidfile.to_str().unwrap();
+        bench.configure(&gate_of(&[step(
+            "held",
+            &["hold", "200", "0", "tree", tree, "stay"],
+        )]));
+        let mut gate = bench.spawn(&["gate", "--no-lot"]);
+        let pids = common::wait_for_pids(&pidfile, 2);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let sample = loop {
+            let published = samples(&bench.home)
+                .into_iter()
+                .filter_map(|path| serde_json::from_slice::<Value>(&fs::read(path).ok()?).ok())
+                .find(|sample| sample["peak_bytes"].as_u64() >= Some(200 * MIB));
+            if let Some(sample) = published {
+                break sample;
+            }
+            assert!(Instant::now() < deadline, "no sample of the held memory");
+            sleep(Duration::from_millis(50));
+        };
+        gate.kill().unwrap();
+        gate.wait().unwrap();
+        assert_eq!(common::survivors(&pids), Vec::<u32>::new());
+        let killed = sample["run_id"].as_str().unwrap();
+
+        bench.configure(&one_step());
+        let next = bench.run(&["gate", "--no-lot"]);
+        assert_eq!(next.code, 0, "{}", next.envelope);
+        assert_eq!(samples(&bench.home), Vec::<PathBuf>::new());
+        let after_one = profile(&bench.home, &next.envelope);
+        let (_, known) = learned(&after_one, killed);
+        assert_eq!(known["complete"], Value::Null, "{after_one}");
+        assert!(peak(&known["partial"]) >= 200 * MIB, "{after_one}");
+        assert!(known["partial"]["incomplete"].is_string(), "{after_one}");
+        assert_eq!(after_one["sequence"], 2, "{after_one}");
+
+        let last = bench.run(&["gate", "--no-lot"]);
+        assert_eq!(last.code, 0, "{}", last.envelope);
+        let after_two = profile(&bench.home, &last.envelope);
+        assert_eq!(learned(&after_two, killed).1, known);
+        assert_eq!(after_two["sequence"], 3, "{after_two}");
     }
 }

@@ -181,12 +181,26 @@ fn a_state_home_inside_the_checkout_is_refused_by_every_command_that_writes() {
 #[test]
 fn a_folder_of_the_state_home_that_links_into_the_checkout_is_refused() {
     let bench = Bench::new("guard-linked");
-    for folder in ["runs", "lots", "work", "mirrors", "graph"] {
-        let held = bench.repo.join(folder);
+    for folder in [
+        "runs",
+        "lots",
+        "work",
+        "mirrors",
+        "graph",
+        "resources",
+        "resources/gate",
+        "admission/resources",
+    ] {
+        let name = folder.replace('/', "-");
+        let held = bench.repo.join(&name);
         fs::create_dir_all(&held).unwrap();
-        let home = bench.top.join(format!("home-{folder}"));
-        fs::create_dir_all(&home).unwrap();
-        link_dir(&home.join(folder), &held);
+        let home = bench.top.join(format!("home-{name}"));
+        // `mklink` reads a `/` as the start of a switch.
+        let link = folder
+            .split('/')
+            .fold(home.clone(), |path, part| path.join(part));
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        link_dir(&link, &held);
         let reason = format!(
             "{} is inside the source checkout",
             home.join(folder).display()

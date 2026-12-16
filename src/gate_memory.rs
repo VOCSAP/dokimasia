@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::{self, Report};
-use crate::contract::{ExitCode, Failure};
+use crate::contract::{self, ExitCode, Failure};
 use crate::gate::{BaselineMode, StepKind};
 use crate::resources::PhysicalMemory;
 
@@ -99,10 +99,27 @@ pub struct ProjectProfile {
     pub memory_metric: String,
     /// Canonical project root, to catch two projects that share an id.
     pub root: String,
+    /// `PLAN_VERSION` of the last run learned.
+    pub plan_version: u32,
+    /// How many runs have been learned.
+    pub sequence: u64,
     /// The highest peak ever observed for this project, on any plan.
-    pub max_peak_bytes: u64,
+    pub maximum: Option<ProjectMaximum>,
     /// Keyed by plan fingerprint.
     pub plans: BTreeMap<String, PlanProfile>,
+}
+
+/// A project's highest peak and the run it comes from.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectMaximum {
+    pub peak_bytes: u64,
+    /// Fingerprint of the plan that reached it.
+    pub plan: String,
+    pub run_id: String,
+    pub observed_at: String,
+    /// `ProjectProfile::sequence` once it was learned.
+    pub sequence: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -131,14 +148,46 @@ impl ProjectProfile {
             backend: BACKEND.to_string(),
             memory_metric: MEMORY_METRIC.to_string(),
             root: root_key(root),
-            max_peak_bytes: 0,
+            plan_version: PLAN_VERSION,
+            sequence: 0,
+            maximum: None,
             plans: BTreeMap::new(),
         }
     }
 
-    /// An incomplete observation never lowers the last complete one.
+    /// An incomplete observation never lowers the last complete one. A run already learned
+    /// for its plan is not learned twice, and one older than the last complete run of that
+    /// plan only counts for the project's maximum.
     pub fn learn(&mut self, plan: &str, observation: Observation) {
-        self.max_peak_bytes = self.max_peak_bytes.max(observation.peak_bytes);
+        let known = self.plans.get(plan);
+        let learned = known.is_some_and(|known| {
+            [&known.complete, &known.partial]
+                .into_iter()
+                .flatten()
+                .chain([&known.last])
+                .any(|seen| seen.run_id == observation.run_id)
+        });
+        if learned {
+            return;
+        }
+        let stale = known
+            .and_then(|known| known.complete.as_ref())
+            .is_some_and(|complete| observation.observed_at < complete.observed_at);
+        self.sequence += 1;
+        self.plan_version = PLAN_VERSION;
+        let highest = self.maximum.as_ref().map(|maximum| maximum.peak_bytes);
+        if highest.is_none_or(|highest| highest < observation.peak_bytes) {
+            self.maximum = Some(ProjectMaximum {
+                peak_bytes: observation.peak_bytes,
+                plan: plan.to_string(),
+                run_id: observation.run_id.clone(),
+                observed_at: observation.observed_at.clone(),
+                sequence: self.sequence,
+            });
+        }
+        if stale {
+            return;
+        }
         let known = self
             .plans
             .entry(plan.to_string())
@@ -148,8 +197,10 @@ impl ProjectProfile {
                 last: observation.clone(),
             });
         if observation.incomplete.is_none() {
+            known
+                .partial
+                .take_if(|partial| partial.observed_at <= observation.observed_at);
             known.complete = Some(observation.clone());
-            known.partial = None;
         } else if known
             .partial
             .as_ref()
@@ -159,12 +210,30 @@ impl ProjectProfile {
         }
         known.last = observation;
     }
+
+    /// The plan version this profile was learned with, when it is not this build's: no
+    /// fingerprint of this build names one of its plans.
+    pub fn outdated_plan_version(&self) -> Option<u32> {
+        (!self.plans.is_empty() && self.plan_version != PLAN_VERSION).then_some(self.plan_version)
+    }
+
+    pub fn save(&self, home: &Path, project_id: &str) -> Result<(), Failure> {
+        let path = profile_path(home, project_id)?;
+        let folder = path.parent().expect("a profile is in a folder");
+        fs::create_dir_all(folder)
+            .and_then(|()| contract::write_json_atomic(&path, self))
+            .map_err(|e| {
+                Failure::new(
+                    ExitCode::Environment,
+                    format!("memory profile {}: {e}", path.display()),
+                )
+            })
+    }
 }
 
 /// What a run of `plan` is expected to need.
 pub fn estimate(profile: Option<&ProjectProfile>, plan: &str) -> Estimate {
-    let measured = profile.filter(|profile| !profile.plans.is_empty());
-    let own = measured
+    let own = profile
         .and_then(|profile| profile.plans.get(plan))
         .and_then(|known| {
             let complete = known.complete.as_ref().map(|o| o.peak_bytes);
@@ -175,8 +244,11 @@ pub fn estimate(profile: Option<&ProjectProfile>, plan: &str) -> Estimate {
                 _ => complete.map(|complete| (complete, Quality::Complete)),
             }
         });
-    let inherited =
-        || measured.map(|profile| (profile.max_peak_bytes, Quality::InheritedUnqualified));
+    let inherited = || {
+        profile
+            .and_then(|profile| profile.maximum.as_ref())
+            .map(|maximum| (maximum.peak_bytes, Quality::InheritedUnqualified))
+    };
     match own.or_else(inherited) {
         Some((bytes, quality)) => Estimate {
             bytes: Some(bytes),
@@ -202,7 +274,7 @@ pub fn profile_path(home: &Path, project_id: &str) -> Result<PathBuf, Failure> {
         .join(format!("{project_id}.json")))
 }
 
-fn root_key(root: &Path) -> String {
+pub(crate) fn root_key(root: &Path) -> String {
     root.canonicalize()
         .unwrap_or_else(|_| root.to_path_buf())
         .to_string_lossy()
@@ -425,13 +497,17 @@ pub struct ResourceReport {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use super::*;
 
     const GIB: u64 = 1 << 30;
 
+    /// Each call is a run of its own, all of one second.
     fn seen(peak_bytes: u64, incomplete: Option<&str>) -> Observation {
+        static RUNS: AtomicU32 = AtomicU32::new(0);
         Observation {
-            run_id: "r".to_string(),
+            run_id: format!("r{}", RUNS.fetch_add(1, Ordering::Relaxed)),
             observed_at: "2030-01-01T00:00:00Z".to_string(),
             duration_s: 1.0,
             peak_bytes,
@@ -512,6 +588,90 @@ mod tests {
             estimate(Some(&p), "b"),
             of(6 * GIB, Quality::InheritedUnqualified)
         );
+    }
+
+    fn at(second: u8, mut observation: Observation) -> Observation {
+        observation.observed_at = format!("2030-01-01T00:00:{second:02}Z");
+        observation
+    }
+
+    #[test]
+    fn an_observation_older_than_the_last_complete_run_does_not_stand_for_the_plan() {
+        let mut p = profile();
+        let whole = at(2, seen(4 * GIB, None));
+        p.learn("a", whole.clone());
+        let learned = p.clone();
+
+        let mut again = at(3, seen(6 * GIB, Some("gate killed")));
+        again.run_id = whole.run_id.clone();
+        p.learn("a", again);
+        assert_eq!(p, learned);
+
+        p.learn("a", at(1, seen(5 * GIB, Some("gate killed"))));
+        p.learn("a", at(1, seen(3 * GIB, None)));
+        assert_eq!(p.plans["a"], learned.plans["a"]);
+        assert_eq!(
+            estimate(Some(&p), "b"),
+            of(5 * GIB, Quality::InheritedUnqualified)
+        );
+    }
+
+    #[test]
+    fn a_complete_run_keeps_the_partial_observations_made_after_it() {
+        let mut p = profile();
+        p.learn("a", at(3, seen(8 * GIB, Some("interrupted"))));
+        p.learn("a", at(2, seen(4 * GIB, None)));
+        assert_eq!(estimate(Some(&p), "a"), of(8 * GIB, Quality::LowerBound));
+        p.learn("a", at(4, seen(4 * GIB, None)));
+        assert_eq!(estimate(Some(&p), "a"), of(4 * GIB, Quality::Complete));
+    }
+
+    #[test]
+    fn the_project_maximum_names_the_run_it_comes_from() {
+        let mut p = profile();
+        let heavy = seen(6 * GIB, None);
+        p.learn("a", seen(2 * GIB, None));
+        p.learn("b", heavy.clone());
+        p.learn("a", seen(3 * GIB, None));
+        assert_eq!(p.sequence, 3);
+        assert_eq!(
+            p.maximum,
+            Some(ProjectMaximum {
+                peak_bytes: 6 * GIB,
+                plan: "b".to_string(),
+                run_id: heavy.run_id,
+                observed_at: heavy.observed_at,
+                sequence: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn another_plan_version_is_reported_until_a_run_is_learned_and_its_maximum_kept() {
+        let mut p = profile();
+        assert_eq!(p.outdated_plan_version(), None);
+        p.learn("a", seen(6 * GIB, None));
+        assert_eq!(p.outdated_plan_version(), None);
+        p.plan_version = PLAN_VERSION + 1;
+        assert_eq!(p.outdated_plan_version(), Some(PLAN_VERSION + 1));
+        assert_eq!(
+            estimate(Some(&p), "under-this-version"),
+            of(6 * GIB, Quality::InheritedUnqualified)
+        );
+        p.learn("under-this-version", seen(GIB, None));
+        assert_eq!(p.outdated_plan_version(), None);
+        assert_eq!(p.maximum.map(|m| m.peak_bytes), Some(6 * GIB));
+    }
+
+    #[test]
+    fn a_saved_profile_is_read_back_from_a_home_that_had_none() {
+        let home = std::env::temp_dir().join(format!("dokimasia-mem-{}-save", std::process::id()));
+        let root = Path::new("/path/to/project");
+        let id = config::project_id(root);
+        let mut stored = ProjectProfile::new(root);
+        stored.learn("a", seen(GIB, None));
+        stored.save(&home, &id).unwrap();
+        assert_eq!(load(&home, &id, root).unwrap(), Some(stored));
     }
 
     fn folder(name: &str) -> PathBuf {

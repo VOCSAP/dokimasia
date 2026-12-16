@@ -100,6 +100,9 @@ pub(crate) fn refuse_home_in_source(home: &Path, clients: &[&Path]) -> Result<()
         "graph",
         "admission",
         "admission/gates",
+        "admission/resources",
+        "resources",
+        "resources/gate",
     ] {
         let path = home.join(folder);
         if inside_repository_of(&path, clients) {

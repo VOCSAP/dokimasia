@@ -516,8 +516,8 @@ fn linked_folder(
     Ok(links::linked_folder(repo, paths.split_terminator('\0')))
 }
 
-const SPENT: &str = "gate timeout_min reached: reruns stopped";
-const INTERRUPTED: &str = "interrupted: reruns stopped";
+pub(super) const SPENT: &str = "gate timeout_min reached: reruns stopped";
+pub(super) const INTERRUPTED: &str = "interrupted: reruns stopped";
 
 fn budget(ctx: &Context, deadline: Option<Instant>) -> Result<Option<Duration>, String> {
     let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));

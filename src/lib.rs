@@ -11,6 +11,7 @@ pub mod contract;
 pub mod doctor;
 pub mod gate;
 pub mod gate_memory;
+pub mod gate_monitor;
 pub mod git_source;
 pub mod glob;
 pub mod graph;

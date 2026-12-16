@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config;
 use crate::contract::{self, ExitCode, Failure};
+use crate::gate_monitor;
 use crate::lock::{self, Lock};
 use crate::runner::Cancel;
 use crate::state::{self, RunFiles};
@@ -444,7 +445,7 @@ fn refuse_lock_in_source(home: &Path) -> Result<(), Failure> {
 }
 
 /// The transaction, waited for at most `PUBLISH_WAIT`.
-fn publication_transaction(home: &Path) -> Result<Lock, Failure> {
+pub(crate) fn publication_transaction(home: &Path) -> Result<Lock, Failure> {
     let deadline = Instant::now() + PUBLISH_WAIT;
     let cancel = Cancel::new();
     loop {
@@ -529,6 +530,9 @@ impl Candidate<'_> {
         };
         fs::create_dir_all(&gates).map_err(|e| environment(&gates, e))?;
         let live = places(&gates, COUNTED)?;
+        if COUNTED {
+            gate_monitor::reap(self.home);
+        }
         if let Some((code, why)) = conflict(
             &live,
             self.work.as_deref(),

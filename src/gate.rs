@@ -15,7 +15,8 @@ use crate::config::{self, Config, Report, md5_hex};
 use crate::contract::{
     self, Cleanup, CleanupStatus, Envelope, ExitCode, Failure, Project, SUMMARY_LINES, TOOL_VERSION,
 };
-use crate::gate_memory::{PLAN_VERSION, PlanIdentity, PlanStep, ToolProbe};
+use crate::gate_memory::{self, PLAN_VERSION, PlanIdentity, PlanStep, ToolProbe};
+use crate::gate_monitor::{Monitor, Subject, Workload};
 use crate::git_source::Source;
 use crate::lot::{self, FileState, LotManifest};
 use crate::runner::{self, Cancel, EnvPolicy, Outcome, Output, Run, Spec};
@@ -561,6 +562,33 @@ fn check_work(dir: &Path, source_top: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Whether every planned phase ran to its end: only then is the measured peak that of the
+/// whole plan. A red step that ended by itself counts as run.
+fn workload(outcome: &Result<ExitCode, Failure>, result: &GateResult, cancelled: bool) -> Workload {
+    let partial = |why: &str| Workload::Partial(why.to_string());
+    if cancelled {
+        return partial("interrupted");
+    }
+    match outcome {
+        Err(failure) => return partial(&failure.reason),
+        Ok(ExitCode::Green | ExitCode::Red) => {}
+        Ok(code) => return partial(&format!("the steps ended with exit {}", code.code())),
+    }
+    let cut = |status| matches!(status, StepStatus::Timeout | StepStatus::Skipped);
+    if result.steps.iter().any(|step| cut(step.status)) {
+        return partial("a step timed out or did not run");
+    }
+    let unfinished = [attribution::SPENT, attribution::INTERRUPTED];
+    let reasons = &result.baseline.reasons;
+    match reasons
+        .iter()
+        .find(|why| unfinished.contains(&why.as_str()))
+    {
+        Some(why) => partial(why),
+        None => Workload::Complete,
+    }
+}
+
 pub fn run(
     gated: Gated,
     cwd: &Path,
@@ -639,6 +667,14 @@ pub fn run(
     state::write_state(&files, &run_state)
         .map_err(|e| environment(format!("cannot write run state: {e}")))?;
     admission.announce()?;
+    let monitor = cfg!(windows).then(|| {
+        let subject = Subject {
+            project_id: gated.project.id.clone(),
+            root: gate_memory::root_key(gated.root),
+            plan: identity_of(gated.config, &planned, request.baseline).fingerprint(),
+        };
+        Monitor::start(&home, &run_id, subject)
+    });
     let marker = format!(
         "dokimasia gate: run {run_id} started, verdict {}",
         files.verdict().display()
@@ -704,6 +740,7 @@ pub fn run(
             found.start(&files, &mut run_state)
         }),
     };
+    let mut measured = Workload::NotStarted;
     let (code, reason, cleanup) = match work {
         // A directory adopted or created before the failure was finalized when it was
         // dropped, and a refused provider folder was recorded; either is in the run state.
@@ -749,6 +786,7 @@ pub fn run(
                     &mut logs_only_in_work,
                 )
             });
+            measured = workload(&outcome, &result, cancel.is_cancelled());
             let cleanup = if request.keep || logs_only_in_work {
                 work.keep()
             } else {
@@ -765,6 +803,8 @@ pub fn run(
     } else {
         code
     };
+    // After the cleanup, whose processes are part of the tree, and while the place is held.
+    warnings.extend(monitor.and_then(|monitor| monitor.finish(measured)));
 
     let report = reason.as_deref().and_then(admission::refusal_report);
     let envelope = Envelope {
