@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use std::time::{Duration, Instant, SystemTime};
 
-use common::{probe_exe, scratch, survivors, wait_for_pids};
+use common::{in_child_with_env, probe_exe, scratch, survivors, wait_for_pids};
 use dokimasia::contract::{Cleanup, CleanupStatus, ExitCode, Failure, Project};
 use dokimasia::runner::{self, Cancel, EnvPolicy, Outcome, Output, Spec};
 use dokimasia::state::{self, RunFiles, RunState};
@@ -83,26 +83,40 @@ fn a_hanging_provider_is_cut_by_its_timeout_with_its_tree() {
     assert_eq!(survivors(&wait_for_pids(&pidfile, 1)), Vec::<u32>::new());
 }
 
-#[cfg(windows)]
 #[test]
 fn provider_commands_inherit_the_environment_without_reserved_keys() {
     const RESERVED: &str = "DOKIMASIA_PROVIDER_PROBE";
-    // SAFETY: Windows only, where `set_var` is safe in a multithreaded process.
-    unsafe { std::env::set_var(RESERVED, "leaked") };
+    const KEPT: &str = "PROVIDER_KEPT_PROBE";
+    if !in_child_with_env(
+        "provider_commands_inherit_the_environment_without_reserved_keys",
+        &[(RESERVED, "leaked"), (KEPT, "inherited")],
+    ) {
+        return;
+    }
     let dir = scratch("provider-env");
     let probe = probe_exe();
-    let provider = ScratchProvider {
-        create: argv(&[
-            probe.as_os_str(),
-            "scratch-create-unless-env".as_ref(),
-            RESERVED.as_ref(),
-            dir.as_os_str(),
-        ]),
-        remove: argv(&[probe.as_os_str(), "scratch-refuse".as_ref()]),
-        ..ScratchProvider::default()
+    // The probe creates the folder only when it does not see `name`.
+    let created_unless_seen = |name: &str| {
+        let provider = ScratchProvider {
+            create: argv(&[
+                probe.as_os_str(),
+                "scratch-create-unless-env".as_ref(),
+                name.as_ref(),
+                dir.as_os_str(),
+            ]),
+            remove: argv(&[probe.as_os_str(), "scratch-refuse".as_ref()]),
+            ..ScratchProvider::default()
+        };
+        create(Some(&provider), &dir, LIMIT)
     };
-    let work = create(Some(&provider), &dir, LIMIT);
+    let work = created_unless_seen(RESERVED);
     assert!(work.is_ok(), "provider saw {RESERVED}: {:?}", work.err());
+    let seen = created_unless_seen(KEPT).expect_err("KEPT was not inherited");
+    assert!(
+        seen.reason.contains("leaked into the provider"),
+        "{}",
+        seen.reason
+    );
 }
 
 fn run_in(work: &WorkDir, args: &[&str], timeout: Option<Duration>) -> Outcome {

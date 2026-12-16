@@ -3,6 +3,7 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,6 +21,31 @@ pub fn probe_exe() -> PathBuf {
                 exe.display()
             )
         })
+}
+
+/// Runs the test `name` of this binary again in a process born with `vars`: outside Windows,
+/// changing the environment is unsound while other threads read it. `true` in that process,
+/// which is to run the body of the test.
+pub fn in_child_with_env(name: &str, vars: &[(&str, &str)]) -> bool {
+    if vars
+        .iter()
+        .all(|(key, value)| env::var_os(key).is_some_and(|got| got == *value))
+    {
+        return true;
+    }
+    let child = Command::new(env::current_exe().expect("test exe"))
+        .args(["--exact", name])
+        .envs(vars.iter().copied())
+        .output()
+        .expect("test child");
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    // A name no test has runs nothing and still succeeds.
+    assert!(
+        child.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    false
 }
 
 /// A fresh directory under the temp dir; tests never delete, the temp dir owner does.

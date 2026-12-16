@@ -3,7 +3,7 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use common::{probe_exe, scratch};
+use common::{in_child_with_env, probe_exe, scratch};
 use dokimasia::config::{self, EnvSection};
 use dokimasia::doctor::{self, Probe, SystemProbe, UserSource};
 use dokimasia::runner::Cancel;
@@ -69,20 +69,27 @@ fn failed_probe_keeps_its_output_in_the_log() {
     assert!(tool_log(&probe).is_file());
 }
 
-#[cfg(windows)]
 #[test]
 fn probe_applies_the_project_env_purge() {
-    const SECRET: &str = "DOKIMASIA_PROBE_SECRET_TOKEN";
-    // SAFETY: Windows only, where `set_var` is safe in a multithreaded process.
-    unsafe { std::env::set_var(SECRET, "leaked") };
+    // Not a reserved prefix: those never reach a child, whatever the project purges.
+    const SECRET: &str = "PROBE_SECRET_TOKEN";
+    const KEPT: &str = "PROBE_KEPT_VALUE";
+    if !in_child_with_env(
+        "probe_applies_the_project_env_purge",
+        &[(SECRET, "leaked"), (KEPT, "inherited")],
+    ) {
+        return;
+    }
     let dir = scratch("purge");
     let env = EnvSection {
-        purge_prefixes: vec!["DOKIMASIA_PROBE_SECRET_".to_string()],
+        purge_prefixes: vec!["PROBE_SECRET_".to_string()],
         ..EnvSection::default()
     };
     let probe = system_probe(&dir, &env);
     let got = probe.output("tool", &probe_argv(&["env-or-fail", SECRET]), &dir);
     assert_eq!(got, Ok("clean".to_string()));
+    let got = probe.output("tool", &probe_argv(&["env", KEPT]), &dir);
+    assert_eq!(got, Ok("inherited".to_string()));
 }
 
 struct FixedProbe;
