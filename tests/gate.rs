@@ -4031,6 +4031,55 @@ mod memory {
     }
 
     #[test]
+    fn a_gate_interrupted_during_its_cleanup_is_not_learned_as_complete() {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        let bench = Bench::new("memory-cleanup", &one_step());
+        let (root, removing) = (scratch("cleanup-root"), bench.home.join("removing.pids"));
+        // The removal records itself and then takes a while, for the interrupt to meet it.
+        fs::write(
+            bench.home.join("config.toml"),
+            format!(
+                "[scratch]\ncreate = [{p}, 'scratch-create', '{}']\n\
+                 remove = [{p}, 'sign-linger', '{}', '2000']\n",
+                root.display(),
+                removing.display(),
+                p = probe()
+            ),
+        )
+        .unwrap();
+        let json = bench.home.with_file_name("envelope.json");
+        let output = Command::new(probe_exe())
+            .args(["console-events", "clear"])
+            .arg(&removing)
+            .args(["1", "c"])
+            .arg(env!("CARGO_BIN_EXE_dokimasia"))
+            .arg("--json")
+            .arg(&json)
+            .args(["gate", "--no-lot"])
+            .current_dir(&bench.repo)
+            .env("DOKIMASIA_HOME", &bench.home)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        let code = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        assert_eq!(code, "130", "{}", String::from_utf8_lossy(&output.stderr));
+        let envelope: Value = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
+        // Every step had ended: only the cleanup was interrupted.
+        assert_eq!(
+            envelope["result"]["steps"][1]["status"], "pass",
+            "{envelope}"
+        );
+
+        let profile = profile(&bench.home, &envelope);
+        let run = envelope["run_id"].as_str().unwrap();
+        let (_, known) = learned(&profile, run);
+        assert_eq!(known["complete"], Value::Null, "{profile}");
+        assert_eq!(known["partial"]["incomplete"], "interrupted", "{profile}");
+    }
+
+    #[test]
     fn a_profile_that_cannot_be_updated_warns_and_changes_no_verdict() {
         let bench = Bench::new("memory-broken", &one_step());
         let first = bench.run(&["gate", "--no-lot"]);

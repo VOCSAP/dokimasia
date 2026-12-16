@@ -564,11 +564,8 @@ fn check_work(dir: &Path, source_top: &Path) -> Result<(), Failure> {
 
 /// Whether every planned phase ran to its end: only then is the measured peak that of the
 /// whole plan. A red step that ended by itself counts as run.
-fn workload(outcome: &Result<ExitCode, Failure>, result: &GateResult, cancelled: bool) -> Workload {
+fn workload(outcome: &Result<ExitCode, Failure>, result: &GateResult) -> Workload {
     let partial = |why: &str| Workload::Partial(why.to_string());
-    if cancelled {
-        return partial("interrupted");
-    }
     match outcome {
         Err(failure) => return partial(&failure.reason),
         Ok(ExitCode::Green | ExitCode::Red) => {}
@@ -786,7 +783,7 @@ pub fn run(
                     &mut logs_only_in_work,
                 )
             });
-            measured = workload(&outcome, &result, cancel.is_cancelled());
+            measured = workload(&outcome, &result);
             let cleanup = if request.keep || logs_only_in_work {
                 work.keep()
             } else {
@@ -803,6 +800,10 @@ pub fn run(
     } else {
         code
     };
+    // Read after the cleanup: an interrupt met there cuts the run short too.
+    if code == ExitCode::Interrupted && measured != Workload::NotStarted {
+        measured = Workload::Partial("interrupted".to_string());
+    }
     // After the cleanup, whose processes are part of the tree, and while the place is held.
     warnings.extend(monitor.and_then(|monitor| monitor.finish(measured)));
 

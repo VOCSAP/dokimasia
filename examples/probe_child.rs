@@ -556,6 +556,13 @@ fn main() {
             record(Path::new(&rest[0]));
             std::process::exit(rest[1].parse().expect("exit code"));
         }
+        // `<pidfile> <ms>`: records itself and exits after that long.
+        "sign-linger" => {
+            record(Path::new(&rest[0]));
+            sleep(Duration::from_millis(
+                rest[1].parse().expect("milliseconds"),
+            ));
+        }
         // `<pidfile> <code>`: exits only once the process that signed `pidfile` is gone.
         "outlast" => {
             outlast(Path::new(&rest[0]));
