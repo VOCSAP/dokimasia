@@ -320,7 +320,7 @@ fn a_split_log_keeps_stdout_and_stderr_in_two_files() {
 
 #[test]
 fn a_split_log_refuses_a_path_that_already_exists_on_either_side() {
-    for taken in ["out.log", "err.log"] {
+    for (taken, other) in [("out.log", "err.log"), ("err.log", "out.log")] {
         let dir = scratch("split-taken");
         let target = dir.join("outside.txt");
         fs::write(&target, b"original bytes").unwrap();
@@ -332,6 +332,8 @@ fn a_split_log_refuses_a_path_that_already_exists_on_either_side() {
             result.outcome
         );
         assert_eq!(fs::read(&target).unwrap(), b"original bytes", "{taken}");
+        assert!(dir.join(taken).exists(), "{taken} removed");
+        assert!(!dir.join(other).exists(), "{taken}: {other} left behind");
     }
 }
 

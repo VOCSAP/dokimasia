@@ -446,13 +446,24 @@ fn run_with_limit(spec: &Spec, cancel: &Cancel, memory_limit: Option<u64>) -> Ru
             }
             Err(reason) => return failed(reason),
         },
-        Output::Split { stdout, stderr } => match (new_log(stdout), new_log(stderr)) {
-            (Ok(out), Ok(err)) => (
+        Output::Split { stdout, stderr } => {
+            let out = match new_log(stdout) {
+                Ok(file) => file,
+                Err(reason) => return failed(reason),
+            };
+            let err = match new_log(stderr) {
+                Ok(file) => file,
+                Err(reason) => {
+                    drop(out);
+                    let _ = std::fs::remove_file(stdout);
+                    return failed(reason);
+                }
+            };
+            (
                 Some(Sink::new(Target::File(out), LOG_LIMIT)),
                 Some(Sink::new(Target::File(err), LOG_LIMIT)),
-            ),
-            (Err(reason), _) | (_, Err(reason)) => return failed(reason),
-        },
+            )
+        }
         Output::Capture { limit } => (
             Some(Sink::new(Target::Memory(Vec::new()), *limit as u64)),
             Some(Sink::new(Target::Memory(Vec::new()), *limit as u64)),
