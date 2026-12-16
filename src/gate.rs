@@ -1058,6 +1058,8 @@ struct StepsRun {
     deadline: Option<Instant>,
     /// The gate could not go on: no step started after it.
     broken: Option<Failure>,
+    /// Steps ran at the same time: what the clone holds cannot be told apart step by step.
+    concurrent: bool,
 }
 
 /// What the steps ended so far mean for the run.
@@ -1071,6 +1073,7 @@ struct Ended {
     logs_only_in_work: bool,
     replays: Vec<attribution::Replayed>,
     red_on_lot: Vec<(usize, Spec)>,
+    concurrent: bool,
 }
 
 /// The command of a step, and what the gate reads once it has ended.
@@ -1314,6 +1317,7 @@ fn run_steps(
         red_on_lot: ended.red_on_lot,
         deadline,
         broken,
+        concurrent: ended.concurrent,
     }
 }
 
@@ -1400,6 +1404,9 @@ fn run_group(
             ctx.record_started(&result.steps, current)
         },
     );
+    let launched = wave.members.iter();
+    let launched = launched.filter(|m| !matches!(m, wave::Member::NotLaunched));
+    ended.concurrent |= launched.count() > 1;
     let (label, failure) = wave.broken.unzip();
     let reason = failure.as_ref().map(|f| f.reason.as_str());
     for (launch, member) in launches.into_iter().zip(wave.members) {

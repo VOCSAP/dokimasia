@@ -181,6 +181,7 @@ pub(super) fn attribute(
         replays,
         mut red_on_lot,
         deadline,
+        concurrent,
         ..
     } = ran;
     // A step that left the clone leaves nothing safe to run in it.
@@ -189,6 +190,14 @@ pub(super) fn attribute(
         red_on_lot.clear();
     }
     let mut reasons = BTreeSet::new();
+    // A rerun in this clone, or in a base switched from it, could blame a step for what another
+    // one left there at the same time.
+    const SHARED_CLONE: &str = "steps ran at the same time in the clone: no comparison with the \
+        base is valid, nothing is rerun";
+    if concurrent && !red_on_lot.is_empty() {
+        reasons.insert(SHARED_CLONE.to_string());
+        red_on_lot.clear();
+    }
     let rerun_argv = ctx
         .gated
         .config
@@ -206,6 +215,8 @@ pub(super) fn attribute(
             Some("baseline none: no rerun".to_string())
         } else if escaped {
             Some("a step cwd left the project: nothing is rerun".to_string())
+        } else if concurrent {
+            Some(SHARED_CLONE.to_string())
         } else if !replayed.attributable {
             Some(format!(
                 "step {:?}: red or incomplete beyond its own failures, none is rerun",

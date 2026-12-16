@@ -2064,6 +2064,72 @@ fn a_test_red_in_a_group_and_green_alone_is_unknown_and_never_compared() {
     assert!(work_dir(&ran).join("repo").join("marker.txt").is_file());
 }
 
+#[cfg(windows)]
+#[test]
+fn no_red_of_a_run_with_a_concurrent_wave_is_attributed() {
+    const RED_EVERYWHERE: &str = "tests/red.test.ts";
+    let replay = |name: &str, document: &str| {
+        replay_step("1", "doc.json", &[])
+            .replace("name = \"replay\"", &format!("name = \"{name}\""))
+            .replace("result.json", document)
+    };
+    let steps = |other_group: &str| {
+        [
+            joined(replay("together", "one.json"), "g"),
+            joined(
+                step("writer", &["write", "marker.txt", "kept"]),
+                other_group,
+            ),
+            replay("after", "two.json"),
+            step("check", &["bun-like", RED_EVERYWHERE]).replace(" }", ", rerun_on_base = true }"),
+        ]
+    };
+    let bench = Bench::replay(
+        "group-unattributed",
+        &replay_config(&steps("g")),
+        &document("fail", true, &[(Some(P2), "t")]),
+        &[(P2, "// pass t\n"), (RED_EVERYWHERE, "// fail t\n")],
+    );
+    bench.write(P2, "// fail t\n");
+
+    let ran = bench.run(&["gate", "--files", P2]);
+
+    assert_eq!(ran.code, 1, "{}", ran.envelope);
+    let unattributed = expected("not-run", "not-checked", "unknown");
+    assert_eq!(failure(&ran, 0), unattributed, "{}", ran.envelope);
+    assert_eq!(failure(&ran, 1), unattributed, "{}", ran.envelope);
+    let baseline = baseline(&ran);
+    assert_eq!(baseline["unknown"], 2);
+    assert_eq!(baseline["not_checked"], 2);
+    assert_eq!(baseline["regressions"], 0);
+    assert_eq!(baseline["comparison_valid"], false);
+    assert!(reasons(&ran).contains("at the same time"), "{baseline}");
+    assert!(!note(&ran, 4).contains("base"), "{}", ran.envelope);
+    let failed = ["clone+overlay", "together", "writer", "after", "check"]
+        .into_iter()
+        .zip(["pass", "fail", "pass", "fail", "fail"])
+        .map(|(name, status)| (name.to_string(), status.to_string()))
+        .collect::<Vec<_>>();
+    assert_eq!(statuses(&ran), failed);
+    // A switch to the base would have removed the untracked file.
+    assert!(work_dir(&ran).join("repo").join("marker.txt").is_file());
+
+    // The same steps one at a time are compared with the base.
+    bench.configure(&replay_config(&steps("h")));
+    let ran = bench.run(&["gate", "--files", P2]);
+    assert_eq!(
+        failure(&ran, 0),
+        expected("fails", "green", "regression"),
+        "{}",
+        ran.envelope
+    );
+    assert!(
+        note(&ran, 4).contains("red on base too"),
+        "{}",
+        ran.envelope
+    );
+}
+
 #[test]
 fn a_failure_that_the_base_does_not_have_is_a_regression() {
     let bench = failing_p2("regression", "t", "// pass t\n");
