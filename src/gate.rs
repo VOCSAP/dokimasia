@@ -1740,7 +1740,6 @@ mod tests {
         assert!(!plain_relative(absolute));
     }
 
-    /// The plan of a config made of `text` after the schema line.
     fn plan_of(text: &str) -> Result<Vec<Planned>, Failure> {
         plan(
             &crate::config::parse(format!("schema = 1\n{text}").as_bytes()).unwrap(),

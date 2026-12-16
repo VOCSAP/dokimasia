@@ -780,7 +780,6 @@ redirect = [{ match = "\\breplay\\.ts\\b", message = "Use the gate." }]
         assert!(parse(text.as_bytes()).is_ok());
     }
 
-    /// Gate steps named `s0`, `s1`, ... in the groups given, `None` for a step of its own.
     fn grouped(groups: &[Option<&str>]) -> String {
         let steps: String = groups
             .iter()

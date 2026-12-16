@@ -296,7 +296,6 @@ fn failing_install_stops_the_gate_before_its_steps() {
     );
 }
 
-/// `step` as a member of `group`.
 fn joined(step: String, group: &str) -> String {
     step.replace(" }", &format!(", parallel_group = \"{group}\" }}"))
 }
