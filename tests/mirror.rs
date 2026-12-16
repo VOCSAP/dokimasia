@@ -1576,14 +1576,13 @@ fn list_caps_its_summary_and_keeps_every_record_in_json() {
     assert_eq!(all, ids);
 }
 
+/// Runs a drop whose remove command never ends, sends it a Ctrl-C once that command runs, and
+/// returns what it printed and its JSON; both processes of the command must be dead.
 #[cfg(windows)]
-#[test]
-fn ctrl_c_during_a_drop_kills_the_provider_and_keeps_a_dirty_record() {
+fn interrupted_drop(bench: &Bench, cwd: &Path, args: &[&str]) -> (String, serde_json::Value) {
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-    let bench = project("drop-ctrl-c");
-    let top = built(&bench);
     let pidfile = bench.top.join("remove.pids");
     // The remove command records itself and a child, then never ends on its own.
     fs::write(
@@ -1598,6 +1597,7 @@ fn ctrl_c_during_a_drop_kills_the_provider_and_keeps_a_dirty_record() {
     )
     .unwrap();
     let json = bench.top.join("drop.json");
+    let printed = bench.top.join("drop.stdout");
     let started = Instant::now();
     // Its own hidden console: the Ctrl-C reaches the helper and dokimasia, not this test.
     let output = Command::new(probe_exe())
@@ -1607,9 +1607,10 @@ fn ctrl_c_during_a_drop_kills_the_provider_and_keeps_a_dirty_record() {
         .arg(env!("CARGO_BIN_EXE_dokimasia"))
         .arg("--json")
         .arg(&json)
-        .args(["mirror", "drop"])
-        .current_dir(&bench.repo)
+        .args(args)
+        .current_dir(cwd)
         .env("DOKIMASIA_HOME", &bench.home)
+        .env("CONSOLE_EVENTS_STDOUT", &printed)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .unwrap();
@@ -1624,14 +1625,91 @@ fn ctrl_c_during_a_drop_kills_the_provider_and_keeps_a_dirty_record() {
     let pids = common::read_pids(&pidfile);
     assert_eq!(pids.len(), 2, "remove command and its child recorded");
     assert_eq!(common::survivors(&pids), Vec::<u32>::new());
-    assert!(top.join("repo").is_dir());
-    assert_eq!(
-        mirror::record(&bench.home, &bench.project_id)
-            .unwrap()
-            .status,
-        Status::Dirty
-    );
     let envelope: serde_json::Value = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
     assert_eq!(envelope["exit_code"], 130);
     assert_eq!(envelope["result"]["record_erased"], false);
+    (fs::read_to_string(&printed).unwrap(), envelope)
+}
+
+fn mirror_status(bench: &Bench) -> Status {
+    mirror::record(&bench.home, &bench.project_id)
+        .unwrap()
+        .status
+}
+
+/// What a drop prints for the mirror of a gone project that is still at `top`.
+fn by_hand_advice(top: &Path, id: &str) -> String {
+    format!(
+        "delete the folder {}, then run `mirror drop --id {id}` again",
+        top.display()
+    )
+}
+
+#[cfg(windows)]
+#[test]
+fn ctrl_c_during_a_drop_kills_the_provider_and_keeps_a_dirty_record() {
+    let bench = project("drop-ctrl-c");
+    let top = built(&bench);
+
+    interrupted_drop(&bench, &bench.repo, &["mirror", "drop"]);
+
+    assert!(top.join("repo").is_dir());
+    assert_eq!(mirror_status(&bench), Status::Dirty);
+}
+
+#[cfg(windows)]
+#[test]
+fn ctrl_c_during_drop_by_id_of_a_gone_project_prints_manual_delete_advice() {
+    let bench = project("drop-id-ctrl-c");
+    let top = built(&bench);
+    let id = bench.project_id.clone();
+    project_gone(&bench);
+
+    let (printed, envelope) =
+        interrupted_drop(&bench, &bench.top, &["mirror", "drop", "--id", &id]);
+
+    assert!(top.join("repo").is_dir());
+    assert_eq!(mirror_status(&bench), Status::Dirty);
+    assert!(printed.contains(&by_hand_advice(&top, &id)), "{printed}");
+    assert!(!printed.contains("remove.pids"), "{printed}");
+    assert!(
+        envelope["cleanup"]["operator_command"].is_null(),
+        "{envelope}"
+    );
+}
+
+#[test]
+fn a_gone_project_s_folder_left_by_a_successful_provider_gets_the_manual_delete_advice() {
+    let bench = project("drop-id-left");
+    let top = built(&bench);
+    let log = bench.top.join("remove.log");
+    // The remove command takes note of the call and exits 0 without removing anything.
+    fs::write(
+        bench.home.join("config.toml"),
+        format!(
+            "[scratch]\ncreate = ['{probe}', 'scratch-create', '{}']\n\
+             remove = ['{probe}', 'scratch-remove-count', '{}']\n",
+            bench.top.display(),
+            log.display(),
+            probe = probe_exe().display(),
+        ),
+    )
+    .unwrap();
+    let id = bench.project_id.clone();
+    project_gone(&bench);
+
+    let ran = cli(&bench, &bench.top, &["mirror", "drop", "--id", &id]);
+
+    assert_eq!(ran.code, 3, "{} {}", ran.stdout, ran.stderr);
+    assert!(log.is_file(), "the provider was not called");
+    assert!(ran.stdout.contains("still there"), "{}", ran.stdout);
+    assert!(
+        ran.stdout.contains(&by_hand_advice(&top, &id)),
+        "{}",
+        ran.stdout
+    );
+    assert!(!ran.stdout.contains("remove.log"), "{}", ran.stdout);
+    assert!(ran.envelope["cleanup"]["operator_command"].is_null());
+    assert!(top.join("repo").is_dir());
+    assert_eq!(mirror_status(&bench), Status::Dirty);
 }

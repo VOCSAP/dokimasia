@@ -202,6 +202,7 @@ fn hang(pidfile: &Path) {
 /// cleared (`clear`), waits until `pidfile` lists `count` processes, then sends each event of
 /// the comma list `events` (`c`, `break`) to the console. After each event, prints the
 /// command's exit code, or `alive` if it still runs 5 s later. This process survives them.
+/// The command's stdout goes to the file `$CONSOLE_EVENTS_STDOUT` names, when it is set.
 #[cfg(windows)]
 fn console_events(flag: &str, pidfile: &Path, count: usize, events: &str, command: &[String]) {
     use std::process::Stdio;
@@ -218,9 +219,12 @@ fn console_events(flag: &str, pidfile: &Path, count: usize, events: &str, comman
         SetConsoleCtrlHandler(None, i32::from(flag == "ignore"));
         SetConsoleCtrlHandler(Some(swallow), 1);
     }
+    let stdout = env::var_os("CONSOLE_EVENTS_STDOUT").map_or_else(Stdio::null, |path| {
+        std::fs::File::create(path).expect("stdout file").into()
+    });
     let mut child = Command::new(&command[0])
         .args(&command[1..])
-        .stdout(Stdio::null())
+        .stdout(stdout)
         .spawn()
         .expect("command");
     let deadline = Instant::now() + Duration::from_secs(20);
