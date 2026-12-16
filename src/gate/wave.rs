@@ -165,6 +165,7 @@ mod tests {
             stdout: Vec::new(),
             stderr: Vec::new(),
             capture_truncated: false,
+            cleanup_error: None,
         }
     }
 

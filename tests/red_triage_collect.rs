@@ -57,6 +57,7 @@ fn run(code: i32, stdout: &str, stderr: &str) -> Run {
         stdout: stdout.as_bytes().to_vec(),
         stderr: stderr.as_bytes().to_vec(),
         capture_truncated: false,
+        cleanup_error: None,
     }
 }
 

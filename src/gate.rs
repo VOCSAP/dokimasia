@@ -1191,6 +1191,10 @@ fn ended_step(mut step: Step, run: &Run, stopped_by_gate: Option<&str>) -> Step 
             step.note = Some(reason.clone());
         }
     }
+    if let (Some(note), Some(left)) = (&mut step.note, &run.cleanup_error) {
+        note.push_str("; ");
+        note.push_str(left);
+    }
     if run.log_truncated {
         step.note
             .get_or_insert_with(|| format!("log truncated at {} bytes", runner::LOG_LIMIT));
@@ -1248,15 +1252,18 @@ fn settle(
         if p.kind == StepKind::Install && ended.stopped.is_none() {
             ended.stopped = Some("an install failed");
         }
-        keep_step_log(
-            ctx,
-            &p.name,
-            launch.log_kind,
-            &launch.log,
-            result,
-            warnings,
-            ended,
-        );
+        // A command that never started wrote no log: a file the system kept is not one.
+        if run.pid.is_some() {
+            keep_step_log(
+                ctx,
+                &p.name,
+                launch.log_kind,
+                &launch.log,
+                result,
+                warnings,
+                ended,
+            );
+        }
     }
     // Only a step that ended red by itself can be red on the base for the same reason.
     if p.rerun_on_base && step.exit.is_some_and(|code| code != 0) {
@@ -2223,6 +2230,32 @@ mod tests {
                 assert!(warnings.is_empty(), "{warnings:?}");
                 let statuses: Vec<StepStatus> = result.steps.iter().map(|s| s.status).collect();
                 assert_eq!(statuses, [StepStatus::Fail, StepStatus::Fail]);
+            },
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_log_the_system_keeps_after_a_refused_resume_is_named_and_never_listed() {
+        with_bare(
+            "kept-unstarted",
+            Duration::from_secs(60),
+            |ctx, mut result| {
+                let _refused = crate::runner::tests::Undeletable::new(&ctx.logs());
+                let cancel = ctx.cancel.clone();
+                crate::runner::tests::while_suspended(move || cancel.cancel());
+                let probe = probe_exe().to_string_lossy().into_owned();
+                let steps = [planned("late", vec![probe, "exit".into(), "0".into()])];
+
+                run_steps(ctx, &steps, &mut result, &mut Vec::new());
+
+                assert!(result.logs.is_empty(), "{:?}", result.logs);
+                let log = ctx
+                    .logs()
+                    .join(format!("{}.log", state::file_id(LogKind::Step, "late")));
+                let note = result.steps[0].note.as_deref().unwrap();
+                let left = format!("{} is left behind: ", log.display());
+                assert!(note.contains(&left), "{note}");
             },
         );
     }

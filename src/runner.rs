@@ -157,6 +157,8 @@ pub struct Run {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub capture_truncated: bool,
+    /// Names each log the system refused to remove after the resume was refused.
+    pub cleanup_error: Option<String>,
 }
 
 /// Shared cancellation flag; cancelling kills the whole process tree of a running step.
@@ -378,7 +380,8 @@ fn pump(mut source: impl Read + Send + 'static, sink: Arc<Mutex<Sink>>) -> JoinH
 /// Runs `spec` with every descendant confined: on Windows a kill-on-close Job Object,
 /// elsewhere a process group. Never panics on a launch problem: it becomes `SpawnFailed`.
 /// A command cancelled, or past `spec.timeout`, before its child could run never runs, and has
-/// no `pid`. A command that never started leaves none of the logs this call created.
+/// no `pid`. A command that never started leaves none of the logs this call created; one the
+/// system refuses to remove is named in the failure reason, or in `cleanup_error`.
 ///
 /// On Windows the first call that attempts a launch irreversibly puts the calling process in
 /// a kill-on-close Job Object: every process the caller creates afterwards, outside this
@@ -410,15 +413,19 @@ fn new_log(path: &Path) -> Result<File, String> {
     }
 }
 
-/// Removes logs created for a command that never started, naming in `reason` any that stays.
+/// Removes logs created for a command that never started and names those that stay.
 /// Their handles must be closed: on Windows an open file keeps its name after its removal.
-fn remove_logs(created: &[&PathBuf], mut reason: String) -> String {
-    for path in created {
-        if let Err(e) = std::fs::remove_file(path) {
-            reason = format!("{reason}; {} is left behind: {e}", path.display());
-        }
-    }
-    reason
+fn remove_logs(created: &[&PathBuf]) -> Option<String> {
+    let left: Vec<String> = created
+        .iter()
+        .filter_map(|path| match std::fs::remove_file(path) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                Some(format!("{} is left behind: {e}", path.display()))
+            }
+            _ => None,
+        })
+        .collect();
+    (!left.is_empty()).then(|| left.join("; "))
 }
 
 fn run_with_limit(
@@ -439,8 +446,15 @@ fn run_with_limit(
         stdout: Vec::new(),
         stderr: Vec::new(),
         capture_truncated: false,
+        cleanup_error: None,
     };
     let failed = |reason: String| unstarted(Outcome::SpawnFailed { reason });
+    let failed_leaving = |reason: String, left: Option<String>| {
+        failed(match left {
+            Some(left) => format!("{reason}; {left}"),
+            None => reason,
+        })
+    };
     if past_deadline() {
         return unstarted(Outcome::TimedOut);
     }
@@ -489,7 +503,7 @@ fn run_with_limit(
                 Ok(file) => file,
                 Err(reason) => {
                     drop(out);
-                    return failed(remove_logs(&[stdout], reason));
+                    return failed_leaving(reason, remove_logs(&[stdout]));
                 }
             };
             (
@@ -521,17 +535,17 @@ fn run_with_limit(
         Ok(Some(confined)) => confined,
         Ok(None) => {
             drop((out_sink, err_sink));
-            // This outcome has no reason to carry: a log that cannot be removed just stays.
-            remove_logs(&created, String::new());
-            return unstarted(if cancel.is_cancelled() {
+            let mut run = unstarted(if cancel.is_cancelled() {
                 Outcome::Interrupted
             } else {
                 Outcome::TimedOut
             });
+            run.cleanup_error = remove_logs(&created);
+            return run;
         }
         Err(reason) => {
             drop((out_sink, err_sink));
-            return failed(remove_logs(&created, reason));
+            return failed_leaving(reason, remove_logs(&created));
         }
     };
     let pid = confined.child.id();
@@ -594,6 +608,7 @@ fn run_with_limit(
         stdout,
         stderr,
         capture_truncated: !is_log && (out_truncated || err_truncated),
+        cleanup_error: None,
     }
 }
 
@@ -915,7 +930,7 @@ mod confine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn os(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
@@ -1084,6 +1099,79 @@ mod tests {
         }
     }
 
+    /// `act` runs on this thread while the next child it spawns is still suspended.
+    #[cfg(windows)]
+    pub(crate) fn while_suspended(act: impl FnOnce() + 'static) {
+        // The other tests of this process find nothing to run in the hook.
+        confine::AFTER_SPAWN.get_or_init(|| run_while_suspended);
+        WHILE_SUSPENDED.set(Some(Box::new(act)));
+    }
+
+    /// Everyone is denied deleting what is in the folder, later files included, until dropped.
+    #[cfg(windows)]
+    pub(crate) struct Undeletable(PathBuf);
+
+    #[cfg(windows)]
+    impl Undeletable {
+        pub(crate) fn new(dir: &Path) -> Undeletable {
+            icacls(dir, &["/deny", "*S-1-1-0:(OI)(CI)(DE,DC)"]);
+            Undeletable(dir.to_path_buf())
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Undeletable {
+        fn drop(&mut self) {
+            icacls(&self.0, &["/remove:d", "*S-1-1-0"]);
+        }
+    }
+
+    #[cfg(windows)]
+    fn icacls(dir: &Path, args: &[&str]) {
+        let done = Command::new("icacls").arg(dir).args(args).output().unwrap();
+        assert!(done.status.success(), "icacls {args:?}: {done:?}");
+    }
+
+    #[test]
+    fn a_log_already_gone_is_not_reported_as_left_behind() {
+        let gone = std::env::temp_dir().join(format!("dokimasia-unit-{}-gone", std::process::id()));
+        assert_eq!(remove_logs(&[&gone]), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn logs_the_system_keeps_after_a_refused_resume_are_each_named() {
+        let dir = std::env::temp_dir().join(format!("dokimasia-unit-{}-kept", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let (out, err) = (dir.join("out.log"), dir.join("err.log"));
+        let spec = Spec {
+            argv: ["cmd", "/c", "exit 0"].map(OsString::from).to_vec(),
+            cwd: dir.clone(),
+            env: EnvPolicy {
+                inherit: true,
+                ..EnvPolicy::default()
+            },
+            timeout: None,
+            output: Output::Split {
+                stdout: out.clone(),
+                stderr: err.clone(),
+            },
+        };
+        let _refused = Undeletable::new(&dir);
+        let cancel = Cancel::new();
+        let raised = cancel.clone();
+        while_suspended(move || raised.cancel());
+
+        let run = run(&spec, &cancel);
+
+        assert_eq!((run.outcome, run.pid), (Outcome::Interrupted, None));
+        let left = run.cleanup_error.expect("a refused removal");
+        for log in [out, err] {
+            let named = format!("{} is left behind: ", log.display());
+            assert!(left.contains(&named), "{left}");
+        }
+    }
+
     /// Runs a command that writes a marker, `act` taking place while its child is suspended.
     #[cfg(windows)]
     fn stopped_while_suspended(
@@ -1093,8 +1181,6 @@ mod tests {
         timeout: Option<Duration>,
         act: impl FnOnce() + 'static,
     ) {
-        // The other tests of this process find nothing to run in the hook.
-        confine::AFTER_SPAWN.get_or_init(|| run_while_suspended);
         let marker = format!("dokimasia-unit-{}-{name}", std::process::id());
         let spec = Spec {
             argv: ["cmd", "/c", &format!("echo ran>{marker}")]
@@ -1108,7 +1194,7 @@ mod tests {
             timeout,
             output: Output::Log(std::env::temp_dir().join(format!("{marker}.log"))),
         };
-        WHILE_SUSPENDED.set(Some(Box::new(act)));
+        while_suspended(act);
 
         let run = run_until(&spec, cancel, deadline);
 
