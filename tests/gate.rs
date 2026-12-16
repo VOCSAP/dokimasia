@@ -2215,6 +2215,78 @@ fn no_red_of_a_run_with_a_concurrent_wave_is_attributed() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn a_red_left_by_a_sister_in_a_shared_file_is_not_called_a_regression() {
+    let replay = |name: &str, document: &str| {
+        replay_step("1", "doc.json", &[])
+            .replace("name = \"replay\"", &format!("name = \"{name}\""))
+            .replace("result.json", document)
+    };
+    // The sister breaks the test file in the clone: rerun there it fails, and on the base,
+    // which restores the file, it passes.
+    let bench = Bench::replay(
+        "shared-file",
+        &replay_config(&[
+            joined(replay("together", "one.json"), "g"),
+            joined(step("clobber", &["write", P2, "// fail t"]), "g"),
+            replay("after", "two.json"),
+        ]),
+        &document("fail", true, &[(Some(P2), "t")]),
+        &[(P2, "// pass t\n")],
+    );
+
+    let ran = bench.run(&["gate", "--no-lot"]);
+
+    assert_eq!(ran.code, 1, "{}", ran.envelope);
+    let unattributed = expected("not-run", "not-checked", "unknown");
+    assert_eq!(failure(&ran, 0), unattributed, "{}", ran.envelope);
+    assert_eq!(failure(&ran, 1), unattributed, "{}", ran.envelope);
+    assert_eq!(baseline(&ran)["regressions"], 0);
+    assert!(
+        reasons(&ran).contains("at the same time"),
+        "{}",
+        reasons(&ran)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_status_of_a_wide_group_counts_the_steps_it_cannot_show() {
+    let bench = Bench::new("group-wide", "");
+    let release = bench.home.join("release");
+    let steps: Vec<String> = (0..22)
+        .map(|n| {
+            let args = ["wait-file", release.to_str().unwrap(), "60"];
+            joined(step(&format!("m{n}"), &args), "g")
+        })
+        .collect();
+    bench.configure(&gate_of(&steps));
+    let holder = Holder::over(&bench, &["gate", "--no-lot"], release.clone());
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        let status = status_while(&bench, &holder.run_id, "m0");
+        let running = status.envelope["progress"]["current_steps"].as_array();
+        if running.unwrap().len() == steps.len() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "{}", status.envelope);
+        sleep(Duration::from_millis(50));
+    };
+
+    assert_eq!(status.stdout.len(), 20, "{:?}", status.stdout);
+    let shown = status.stdout.iter().filter(|l| l.starts_with("RUN "));
+    assert_eq!(shown.count(), 16, "{:?}", status.stdout);
+    assert!(
+        has_line(&status, "... 6 more running"),
+        "{:?}",
+        status.stdout
+    );
+    assert!(status.stdout[19].starts_with("verdict  "));
+    assert_eq!(holder.release(), 0);
+}
+
 #[test]
 fn a_failure_that_the_base_does_not_have_is_a_regression() {
     let bench = failing_p2("regression", "t", "// pass t\n");
@@ -3232,12 +3304,21 @@ mod admission {
         check(&schema, &schema, &ended).unwrap();
     }
 
-    #[test]
-    fn a_running_group_holds_one_place_and_its_repository() {
-        let bench = Bench::new("group-place", &one_step());
-        let other = neighbour(&bench, "group-place-other");
+    fn appears(file: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !file.exists() {
+            assert!(Instant::now() < deadline, "no {}", file.display());
+            sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A gate of `bench` whose two grouped steps both run, until released.
+    fn holding_group(bench: &Bench) -> Holder {
         let release = bench.repo.with_extension("release");
         let (one, two) = (bench.home.join("one.up"), bench.home.join("two.up"));
+        for left in [&release, &one, &two] {
+            let _ = fs::remove_file(left);
+        }
         let waiting = |name: &str, mine: &Path, theirs: &Path| {
             let args = [
                 "meet",
@@ -3253,18 +3334,96 @@ mod admission {
             waiting("one", &one, &two),
             waiting("two", &two, &one),
         ]));
+        let holder = Holder::over(bench, &["gate", "--no-lot"], release.clone());
+        appears(&one);
+        appears(&two);
+        holder
+    }
+
+    #[test]
+    fn a_grouped_gate_keeps_its_place_until_its_cleanup_ends() {
+        let bench = Bench::new("group-cleanup", "");
+        let other = neighbour(&bench, "group-cleanup-other");
+        let beside = |name: &str| bench.home.with_file_name(name);
+        let (go, quick) = (beside("go"), beside("quick.done"));
+        let (arrived, release) = (beside("remove.arrived"), beside("remove.release"));
+        let allocated = beside("allocated");
+        fs::create_dir(&allocated).unwrap();
+        fs::write(
+            bench.home.join("config.toml"),
+            format!(
+                "[scratch]\ncreate = [{p}, 'scratch-create', '{}']\n\
+                 remove = [{p}, 'scratch-remove-held', '{}', '{}', '{}']\n",
+                allocated.display(),
+                arrived.display(),
+                release.display(),
+                beside("removed.log").display(),
+                p = probe(),
+            ),
+        )
+        .unwrap();
+        bench.configure(&gate_of(&[
+            joined(step("slow", &["wait-file", text(&go), "60"]), "g"),
+            joined(step("quick", &["write", text(&quick), "done"]), "g"),
+        ]));
         let holder = Holder::over(&bench, &["gate", "--no-lot"], release.clone());
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !(one.exists() && two.exists()) {
-            assert!(Instant::now() < deadline, "the two never ran together");
-            sleep(Duration::from_millis(20));
-        }
+
+        appears(&quick);
+        assert!(!arrived.exists(), "cleanup while a step runs");
+        fs::write(&go, "").unwrap();
+        appears(&arrived);
 
         for (refused, code) in [(&other, "capacity"), (&bench, "repository")] {
             let ran = refused.run(&["gate", "--no-lot"]);
             assert_eq!(ran.code, 5, "{}", ran.envelope);
             assert_eq!(ran.envelope["admission"]["reason_code"], code);
         }
+        assert_eq!(holder.release(), 0);
+    }
+
+    #[test]
+    fn every_envelope_of_a_grouped_run_matches_its_schema() {
+        let schema = dokimasia::schema::schema_for("gate").unwrap();
+        let bench = Bench::new("schema-group-run", "");
+        let holder = holding_group(&bench);
+        let running = bench.run(&["gate", "status", &holder.run_id]).envelope;
+        let refused = bench.run(&["gate", "--no-lot"]).envelope;
+        assert_eq!(holder.release(), 0);
+        let ended = bench.run(&["gate", "--no-lot"]).envelope;
+        let mut killed = holding_group(&bench);
+        killed.child.kill().unwrap();
+        killed.child.wait().unwrap();
+        let gone = bench.run(&["gate", "status", &killed.run_id]).envelope;
+
+        let listed = running["progress"]["current_steps"].as_array();
+        assert_eq!(listed.map(Vec::len), Some(2), "{running}");
+        assert!(refused["result"].is_null() && gone["result"].is_null());
+        assert_eq!(ended["result"]["steps"][2]["parallel_group"], "g");
+        for (name, envelope) in [
+            ("running", &running),
+            ("refused", &refused),
+            ("ended", &ended),
+            ("gone", &gone),
+        ] {
+            check(&schema, &schema, envelope).unwrap_or_else(|why| panic!("{name}: {why}"));
+        }
+    }
+
+    #[test]
+    fn a_running_group_holds_one_place_and_its_repository() {
+        let bench = Bench::new("group-place", &one_step());
+        let other = neighbour(&bench, "group-place-other");
+        let holder = holding_group(&bench);
+
+        for (refused, code) in [(&other, "capacity"), (&bench, "repository")] {
+            let ran = refused.run(&["gate", "--no-lot"]);
+            assert_eq!(ran.code, 5, "{}", ran.envelope);
+            assert_eq!(ran.envelope["admission"]["reason_code"], code);
+        }
+        // Its two steps take one place: a second one is left for the other repository.
+        places(&bench.home, 2);
+        let admitted = other.run(&["gate", "--no-lot"]);
+        assert_eq!(admitted.code, 0, "{}", admitted.envelope);
         assert_eq!(holder.release(), 0);
     }
 

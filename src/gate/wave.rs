@@ -171,6 +171,66 @@ mod tests {
         assert!(!user.is_cancelled());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_panicking_worker_stops_the_process_tree_of_its_sister_and_keeps_its_log() {
+        let dir = std::env::temp_dir().join(format!(
+            "dokimasia-unit-{}-{:x}-panic-tree",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pids, log) = (dir.join("tree.pids"), dir.join("sister.log"));
+        let probe = crate::gate::tests::probe_exe();
+        let sister = Spec {
+            argv: vec![
+                probe.into(),
+                "tree".into(),
+                pids.clone().into(),
+                "stay".into(),
+            ],
+            cwd: dir.clone(),
+            env: EnvPolicy {
+                inherit: true,
+                ..Default::default()
+            },
+            timeout: Some(Duration::from_secs(30)),
+            output: Output::Log(log.clone()),
+        };
+        let recorded = || std::fs::read_to_string(&pids).unwrap_or_default();
+        let wave = run_wave(
+            &[sister, command("panics")],
+            &Cancel::new(),
+            |spec, stop| {
+                if spec.argv[0] != "panics" {
+                    return crate::runner::run_until(spec, stop, None);
+                }
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while recorded().lines().count() < 2 {
+                    assert!(Instant::now() < deadline, "no tree");
+                    sleep(Duration::from_millis(5));
+                }
+                panic!("injected worker panic")
+            },
+            |_, _| Ok(()),
+        );
+
+        assert_eq!(outcomes(&wave), ["Interrupted", "panicked"]);
+        assert!(log.is_file());
+        let alive = |line: &str| {
+            let (pid, created) = line.split_once(' ').unwrap();
+            crate::state::process_alive(pid.parse().unwrap(), Some(created.parse().unwrap()))
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while recorded().lines().any(alive) {
+            assert!(Instant::now() < deadline, "tree alive: {}", recorded());
+            sleep(Duration::from_millis(20));
+        }
+    }
+
     fn refuses_call(refused: usize) -> impl FnMut(&[usize], &[Member]) -> Result<(), Failure> {
         let mut calls = 0;
         move |_, _| {
