@@ -15,7 +15,8 @@ pub struct Limits {
     pub attempts: u32,
     /// Ceiling of one process; the time left to the engine can lower it.
     pub attempt_timeout: Duration,
-    /// Processes the engine may start in all, both sides together.
+    /// Probe invocations allowed in all, both sides together, including those that fail before a
+    /// process starts.
     pub max_attempts: u32,
 }
 
