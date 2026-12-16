@@ -613,12 +613,59 @@ fn run_with_limit(
 }
 
 pub(crate) fn own_usage() -> Result<ResourceSnapshot, String> {
+    #[cfg(test)]
+    match forced_counter::get() {
+        Some(forced_counter::Counter::NoCommandYet) => {
+            return Err("no command has been run yet".to_string());
+        }
+        Some(forced_counter::Counter::Failing) => return Err("the counter failed".to_string()),
+        None => {}
+    }
     confine::own_usage()
 }
 
 /// Whether a command was run, or tried, so that `own_usage` has something to read.
 pub(crate) fn counting_started() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = forced_counter::get() {
+        return matches!(forced, forced_counter::Counter::Failing);
+    }
     confine::counting_started()
+}
+
+/// What the counter of this process reports, forced on the calling thread alone: the real one
+/// is set once per process, so tests of one process would otherwise depend on each other.
+#[cfg(test)]
+pub(crate) mod forced_counter {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy)]
+    pub enum Counter {
+        NoCommandYet,
+        Failing,
+    }
+
+    thread_local! {
+        static FORCED: Cell<Option<Counter>> = const { Cell::new(None) };
+    }
+
+    pub fn get() -> Option<Counter> {
+        FORCED.with(Cell::get)
+    }
+
+    /// Holds `counter` until dropped.
+    pub struct Forced;
+
+    pub fn force(counter: Counter) -> Forced {
+        FORCED.with(|forced| forced.set(Some(counter)));
+        Forced
+    }
+
+    impl Drop for Forced {
+        fn drop(&mut self) {
+            FORCED.with(|forced| forced.set(None));
+        }
+    }
 }
 
 #[cfg(windows)]

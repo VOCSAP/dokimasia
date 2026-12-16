@@ -426,6 +426,25 @@ mod tests {
         assert_eq!(failed(true), (false, (None, true)));
     }
 
+    /// Through `Sidecar::sample`, which asks the runner whether the counting has started.
+    #[test]
+    fn a_sample_is_pending_only_while_no_command_has_started_the_counting() {
+        use crate::runner::forced_counter::{Counter, force};
+
+        let (home, subject) = bench("sampled");
+        let pid = std::process::id();
+        let created = state::process_created(pid);
+        let sampled = |counter| {
+            let _held = force(counter);
+            let mut sidecar = Sidecar::new("run", pid, created, subject.clone());
+            sidecar.sample(Instant::now());
+            publish(&home, &sidecar);
+            (sidecar.pending, published(&home, "run", pid, created))
+        };
+        assert_eq!(sampled(Counter::NoCommandYet), (true, (None, false)));
+        assert_eq!(sampled(Counter::Failing), (false, (None, true)));
+    }
+
     #[test]
     fn a_sample_with_no_measure_teaches_nothing() {
         let (home, subject) = bench("unmeasured");
