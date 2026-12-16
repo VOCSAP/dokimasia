@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::admission;
 use crate::contract::{self, Failure};
 use crate::gate_memory::{self, Observation, ProjectProfile};
-use crate::resources;
+use crate::resources::{self, ResourceSnapshot};
+use crate::runner;
 use crate::state::{self, Liveness};
 
 /// The peak counter never goes down, so this only bounds what a killed gate loses.
@@ -43,6 +44,8 @@ pub struct Sidecar {
     /// Counts the samples of this run.
     pub sequence: u64,
     pub sampled_at: String,
+    /// No command had yet started the counting when the sample was taken.
+    pub pending: bool,
     pub duration_s: f64,
     /// Highest committed memory of the gate's process tree so far; `None` with `unavailable`
     /// set when nothing was ever measured.
@@ -72,6 +75,7 @@ impl Sidecar {
             subject,
             sequence: 0,
             sampled_at: String::new(),
+            pending: false,
             duration_s: 0.0,
             peak_bytes: None,
             cpu_user_s: None,
@@ -85,7 +89,14 @@ impl Sidecar {
         self.sequence += 1;
         self.sampled_at = state::rfc3339_utc(SystemTime::now());
         self.duration_s = started.elapsed().as_secs_f64();
-        match resources::snapshot() {
+        // Asked first: a command starting meanwhile must not turn a normal miss into a failure.
+        let counted = runner::counting_started();
+        self.measure(counted, resources::snapshot());
+    }
+
+    /// Records what the counter answered; `counted` says whether a command had started it.
+    fn measure(&mut self, counted: bool, snapshot: Result<ResourceSnapshot, String>) {
+        match snapshot {
             Ok(snapshot) => {
                 self.peak_bytes = Some(snapshot.peak_memory_bytes);
                 self.cpu_user_s = Some(snapshot.cpu_user.as_secs_f64());
@@ -94,6 +105,7 @@ impl Sidecar {
             }
             Err(why) => self.unavailable = Some(why),
         }
+        self.pending = !counted && self.unavailable.is_some();
     }
 
     /// `None` when nothing was measured.
@@ -119,8 +131,8 @@ pub(crate) fn sidecar_path(home: &Path, run_id: &str) -> PathBuf {
 }
 
 /// The highest peak the gate holding the place of `run_id` has published, and whether its
-/// measure is unusable: no sample, the sample of another process, or one whose figures a later
-/// failure left behind.
+/// measure is unusable: no sample, the sample of another process, or a counter that failed once
+/// there was something to count.
 pub(crate) fn published(
     home: &Path,
     run_id: &str,
@@ -138,7 +150,7 @@ pub(crate) fn published(
     match sample {
         Some(sample) => (
             sample.peak_bytes,
-            sample.unavailable.is_some() && sample.peak_bytes.is_some(),
+            sample.unavailable.is_some() && !sample.pending,
         ),
         None => (None, true),
     }
@@ -151,8 +163,8 @@ fn publish(home: &Path, sidecar: &Sidecar) {
         .and_then(|()| contract::write_json_atomic(&sidecar_path(home, &sidecar.run_id), sidecar));
 }
 
-/// The sampling of the gate this process runs. Its sidecar goes with the place of the gate;
-/// left by a killed process, it is learned as an interrupted run.
+/// The sampling of the gate this process runs. Its sidecar goes with the place of a gate that
+/// finished; left by any other, it is learned as an interrupted run once the process is gone.
 pub struct Monitor {
     home: PathBuf,
     started: Instant,
@@ -163,10 +175,21 @@ pub struct Monitor {
 
 impl Monitor {
     pub fn start(home: &Path, run_id: &str, subject: Subject) -> Monitor {
+        Monitor::start_probed(home, run_id, subject, || {})
+    }
+
+    /// `start`, running `before_publishing` between the first sample and its publication.
+    pub(crate) fn start_probed(
+        home: &Path,
+        run_id: &str,
+        subject: Subject,
+        before_publishing: impl FnOnce(),
+    ) -> Monitor {
         let pid = std::process::id();
         let mut sidecar = Sidecar::new(run_id, pid, state::process_created(pid), subject);
         let started = Instant::now();
         sidecar.sample(started);
+        before_publishing();
         publish(home, &sidecar);
         let (stop, stopped) = mpsc::channel();
         let target = home.to_path_buf();
@@ -385,6 +408,22 @@ mod tests {
         let monitor = Monitor::start(&home, "run", subject);
         monitor.finish(Workload::Complete);
         assert!(sidecar_path(&home, "run").is_file());
+    }
+
+    #[test]
+    fn only_a_counter_failing_once_commands_ran_is_a_missing_measure() {
+        let (home, subject) = bench("counter");
+        let pid = std::process::id();
+        let created = state::process_created(pid);
+        let failed = |counted| {
+            let mut sidecar = Sidecar::new("run", pid, created, subject.clone());
+            sidecar.measure(counted, Err("no figure".to_string()));
+            publish(&home, &sidecar);
+            (sidecar.pending, published(&home, "run", pid, created))
+        };
+        // Nothing to read yet, then a counter that should have answered.
+        assert_eq!(failed(false), (true, (None, false)));
+        assert_eq!(failed(true), (false, (None, true)));
     }
 
     #[test]

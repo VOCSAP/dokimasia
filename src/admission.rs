@@ -208,6 +208,7 @@ pub struct Admission {
     holder: Holder,
     /// When `--wait` ends, for whatever the gate still has to wait for.
     deadline: Instant,
+    finished: bool,
     /// Held until the place is recorded, so no other gate counts the places without it.
     transaction: Option<Lock>,
     /// Shared between gates where places are counted; a build that takes it exclusively
@@ -219,6 +220,11 @@ pub struct Admission {
 impl Admission {
     pub fn run_id(&self) -> &str {
         &self.holder.run_id
+    }
+
+    /// Marks that the gate ran to its end and learned what it cost.
+    pub fn finished(&mut self) {
+        self.finished = true;
     }
 
     /// Records the place. Called once the run state exists, so that whoever is refused can
@@ -295,8 +301,11 @@ impl Drop for Admission {
                 let _ = fs::remove_file(&state);
             }
         }
-        // Removed with the place: a place without its sample makes the next gate refuse.
-        let _ = fs::remove_file(gate_monitor::sidecar_path(&self.home, &self.holder.run_id));
+        // Removed with the place: a place without its sample makes the next gate refuse. The
+        // sample of a gate cut short stays, for a later admission to learn.
+        if self.finished && !thread::panicking() {
+            let _ = fs::remove_file(gate_monitor::sidecar_path(&self.home, &self.holder.run_id));
+        }
         let entry = self.entry();
         if read_place(&entry).is_ok_and(|held| held.as_ref() == Some(&self.holder)) {
             let _ = fs::remove_file(entry);
@@ -635,6 +644,7 @@ impl Candidate<'_> {
                 estimate_bytes,
             },
             deadline: self.deadline,
+            finished: false,
             transaction: Some(transaction),
             _barrier: barrier,
             _repository: repository,
@@ -1403,6 +1413,7 @@ mod tests {
                 },
                 sequence: 1,
                 sampled_at: "2030-01-01T00:00:00Z".to_string(),
+                pending: peak_bytes.is_none(),
                 duration_s: 1.0,
                 peak_bytes,
                 cpu_user_s: peak_bytes.map(|_| 0.0),
@@ -1490,6 +1501,86 @@ mod tests {
             ask(&home, "known", &measured, None).unwrap();
             assert_eq!(checked(&measured).unmeasured_active, 1);
             assert_eq!(checked(&measured).reserved_bytes, 0);
+            // Never measured is not a measure that failed.
+            assert_eq!(checked(&measured).missing_snapshot_active, 0);
+        }
+
+        #[test]
+        fn a_gate_before_its_first_command_weighs_its_reservation_and_a_dead_counter_refuses() {
+            let home = home("counter");
+            let first = project(&home, "counter-a", Some(2 * GIB));
+            let second = project(&home, "counter-b", Some(2 * GIB));
+            let mut held = ask(&home, "first", &demand(&first, &roomy), None).unwrap();
+            start(&home, &mut held, None);
+
+            let early = demand(&second, &roomy);
+            drop(ask(&home, "second", &early, None).unwrap());
+            assert_eq!(checked(&early).reserved_bytes, 2 * GIB);
+            assert_eq!(checked(&early).missing_snapshot_active, 0);
+
+            let dead = Sidecar {
+                pending: false,
+                ..sample(&held, None)
+            };
+            publish(&home, "first", &dead);
+            let late = demand(&second, &roomy);
+            let refused = refusal(ask(&home, "second", &late, None));
+            assert_eq!(refused.code, ExitCode::Environment, "{}", refused.reason);
+            assert_eq!(checked(&late).missing_snapshot_active, 1);
+        }
+
+        #[test]
+        fn a_gate_that_panicked_leaves_its_sample_to_be_learned_as_partial() {
+            let home = home("panicked");
+            let known = project(&home, "panicked-a", Some(GIB));
+            let mut held = ask(&home, "first", &demand(&known, &roomy), None).unwrap();
+            let left = Sidecar {
+                subject: Subject {
+                    project_id: known.id.clone(),
+                    root: gate_memory::root_key(&known.root),
+                    plan: "plan".to_string(),
+                },
+                ..sample(&held, Some(3 * GIB))
+            };
+            publish(&home, "first", &left);
+            held.announce().unwrap();
+
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let mut held = held;
+                held.finished();
+                panic!("a gate that panics");
+            }));
+            assert!(unwound.is_err());
+            assert!(!entry(&gates(&home), "first").exists());
+            assert!(gate_monitor::sidecar_path(&home, "first").is_file());
+
+            // As read once the process is gone.
+            let dead = Sidecar {
+                process_created: left.process_created.map(|stamp| stamp + 1),
+                ..left
+            };
+            publish(&home, "first", &dead);
+            gate_monitor::reap(&home);
+            assert!(!gate_monitor::sidecar_path(&home, "first").exists());
+            let profile = gate_memory::load(&home, &known.id, &known.root)
+                .unwrap()
+                .unwrap();
+            let partial = profile.plans["plan"].partial.as_ref().unwrap();
+            assert_eq!(
+                (partial.run_id.as_str(), partial.peak_bytes),
+                ("first", 3 * GIB)
+            );
+        }
+
+        #[test]
+        fn a_gate_that_did_not_finish_keeps_its_sample() {
+            let home = home("unfinished");
+            let known = project(&home, "unfinished-a", Some(GIB));
+            let mut held = ask(&home, "first", &demand(&known, &roomy), None).unwrap();
+            start(&home, &mut held, Some(GIB));
+            drop(held);
+            assert!(!entry(&gates(&home), "first").exists());
+            assert!(gate_monitor::sidecar_path(&home, "first").is_file());
         }
 
         #[test]
@@ -1645,6 +1736,7 @@ mod tests {
             assert_eq!(written["protocol_version"], 2);
             assert_eq!(written["estimate_bytes"], 3 * GIB);
 
+            held.finished();
             drop(held);
             assert!(!entry(&gates(&home), "first").exists());
             assert!(!gate_monitor::sidecar_path(&home, "first").exists());

@@ -600,6 +600,21 @@ fn memory_notice(check: &MemoryCheck) -> Option<String> {
     Some(format!("memory budget: {notice}"))
 }
 
+/// Samples before it announces: whoever reads the place then finds its sample.
+/// `before_publishing` runs between the first sample and its publication.
+fn announce_sampled(
+    admission: &mut admission::Admission,
+    home: &Path,
+    subject: Subject,
+    before_publishing: impl FnOnce(),
+) -> Result<Option<Monitor>, Failure> {
+    let run_id = admission.run_id().to_string();
+    let monitor =
+        cfg!(windows).then(|| Monitor::start_probed(home, &run_id, subject, before_publishing));
+    admission.announce()?;
+    Ok(monitor)
+}
+
 pub fn run(
     gated: Gated,
     cwd: &Path,
@@ -696,16 +711,12 @@ pub fn run(
         RunState::for_current_process(&run_id, KIND, gated.project.clone(), started.0);
     state::write_state(&files, &run_state)
         .map_err(|e| environment(format!("cannot write run state: {e}")))?;
-    // Started first: whoever reads the place then finds its sample.
-    let monitor = cfg!(windows).then(|| {
-        let subject = Subject {
-            project_id: gated.project.id.clone(),
-            root: gate_memory::root_key(gated.root),
-            plan: fingerprint.clone(),
-        };
-        Monitor::start(&home, &run_id, subject)
-    });
-    admission.announce()?;
+    let subject = Subject {
+        project_id: gated.project.id.clone(),
+        root: gate_memory::root_key(gated.root),
+        plan: fingerprint.clone(),
+    };
+    let monitor = announce_sampled(&mut admission, &home, subject, || {})?;
     let marker = format!(
         "dokimasia gate: run {run_id} started, verdict {}",
         files.verdict().display()
@@ -842,6 +853,7 @@ pub fn run(
     }
     // After the cleanup, whose processes are part of the tree, and while the place is held.
     warnings.extend(monitor.and_then(|monitor| monitor.finish(measured)));
+    admission.finished();
 
     let report = reason.as_deref().and_then(admission::refusal_report);
     let report = match checked {
@@ -3058,6 +3070,44 @@ mod tests {
                 assert_ne!(other, later, "{what} and {also}");
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_place_is_not_read_before_the_first_sample_of_its_gate() {
+        let home = std::env::temp_dir().join(format!("dokimasia-announce-{}", std::process::id()));
+        let admit = |name: &str| {
+            let common_dir = home.join(name);
+            fs::create_dir_all(&common_dir).unwrap();
+            admission::admit(
+                &home,
+                &common_dir,
+                &admission::Claims::default(),
+                std::num::NonZeroU32::new(4).unwrap(),
+                None,
+                &Cancel::new(),
+                &mut || name.to_string(),
+            )
+        };
+        let mut held = admit("announce-first").unwrap();
+        let subject = Subject {
+            project_id: "p".to_string(),
+            root: "r".to_string(),
+            plan: "a".to_string(),
+        };
+
+        let mut probed = false;
+        let monitor = announce_sampled(&mut held, &home, subject, || {
+            // What another gate meets while no sample is published yet.
+            let refused = admit("announce-second")
+                .err()
+                .expect("admitted beside a place without its sample");
+            assert!(refused.reason.contains("[admission]"), "{}", refused.reason);
+            probed = true;
+        })
+        .unwrap();
+        assert!(probed);
+        drop(monitor);
     }
 
     #[test]

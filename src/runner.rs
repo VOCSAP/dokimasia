@@ -616,6 +616,11 @@ pub(crate) fn own_usage() -> Result<ResourceSnapshot, String> {
     confine::own_usage()
 }
 
+/// Whether a command was run, or tried, so that `own_usage` has something to read.
+pub(crate) fn counting_started() -> bool {
+    confine::counting_started()
+}
+
 #[cfg(windows)]
 mod confine {
     use std::os::windows::io::AsRawHandle;
@@ -816,6 +821,10 @@ mod confine {
         })
     }
 
+    pub fn counting_started() -> bool {
+        OWN_JOB.get().is_some()
+    }
+
     /// The job of this process also accounts for the jobs nested in it, one per command.
     pub fn own_usage() -> Result<ResourceSnapshot, String> {
         let job = match OWN_JOB.get() {
@@ -882,6 +891,10 @@ mod confine {
 
     pub fn own_usage() -> Result<ResourceSnapshot, String> {
         Err("resources are not measured on this platform".to_string())
+    }
+
+    pub fn counting_started() -> bool {
+        false
     }
 
     impl Confined {
