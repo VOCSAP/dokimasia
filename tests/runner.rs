@@ -191,6 +191,38 @@ fn missing_program_is_a_spawn_failure() {
     );
 }
 
+/// The program is found, unlike a missing one, so the logs exist when the launch fails.
+#[test]
+fn a_program_that_cannot_be_launched_leaves_no_log() {
+    let dir = scratch("unlaunchable");
+    let program = dir.join(format!("broken{}", std::env::consts::EXE_SUFFIX));
+    fs::write(&program, "not a program").unwrap();
+    let (log, out, err) = (
+        dir.join("one.log"),
+        dir.join("out.log"),
+        dir.join("err.log"),
+    );
+    let split = Output::Split {
+        stdout: out.clone(),
+        stderr: err.clone(),
+    };
+    for output in [Output::Log(log.clone()), split] {
+        let mut spec = spec(&[program.as_os_str()], &dir, None);
+        spec.output = output;
+        let result = run(&spec, &Cancel::new());
+        assert!(
+            matches!(&result.outcome, Outcome::SpawnFailed { reason } if reason.contains("spawn failed")),
+            "{:?}",
+            result.outcome
+        );
+    }
+    let left: Vec<&PathBuf> = [&log, &out, &err]
+        .into_iter()
+        .filter(|path| path.exists())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
 #[test]
 fn log_is_truncated_at_the_limit_and_the_child_still_exits() {
     let dir = scratch("truncate");

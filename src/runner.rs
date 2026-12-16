@@ -377,7 +377,8 @@ fn pump(mut source: impl Read + Send + 'static, sink: Arc<Mutex<Sink>>) -> JoinH
 
 /// Runs `spec` with every descendant confined: on Windows a kill-on-close Job Object,
 /// elsewhere a process group. Never panics on a launch problem: it becomes `SpawnFailed`.
-/// A command cancelled before its child could run never runs, and has no `pid`.
+/// A command cancelled, or past `spec.timeout`, before its child could run never runs, and has
+/// no `pid`. A command that never started leaves none of the logs this call created.
 ///
 /// On Windows the first call that attempts a launch irreversibly puts the calling process in
 /// a kill-on-close Job Object: every process the caller creates afterwards, outside this
@@ -407,6 +408,17 @@ fn new_log(path: &Path) -> Result<File, String> {
         )),
         Err(e) => Err(format!("cannot create log {}: {e}", path.display())),
     }
+}
+
+/// Removes logs created for a command that never started, naming in `reason` any that stays.
+/// Their handles must be closed: on Windows an open file keeps its name after its removal.
+fn remove_logs(created: &[&PathBuf], mut reason: String) -> String {
+    for path in created {
+        if let Err(e) = std::fs::remove_file(path) {
+            reason = format!("{reason}; {} is left behind: {e}", path.display());
+        }
+    }
+    reason
 }
 
 fn run_with_limit(
@@ -477,10 +489,7 @@ fn run_with_limit(
                 Ok(file) => file,
                 Err(reason) => {
                     drop(out);
-                    return failed(match std::fs::remove_file(stdout) {
-                        Ok(()) => reason,
-                        Err(e) => format!("{reason}; {} is left behind: {e}", stdout.display()),
-                    });
+                    return failed(remove_logs(&[stdout], reason));
                 }
             };
             (
@@ -499,17 +508,31 @@ fn run_with_limit(
         command.stdout(Stdio::null()).stderr(Stdio::null());
     }
 
-    let may_start = || !cancel.is_cancelled() && !past_deadline();
+    let timed_out =
+        || spec.timeout.is_some_and(|limit| started.elapsed() >= limit) || past_deadline();
+    let may_start = || !cancel.is_cancelled() && !timed_out();
+    // Reaching this point means this call created every log that `spec.output` names.
+    let created: Vec<&PathBuf> = match &spec.output {
+        Output::Log(path) => vec![path],
+        Output::Split { stdout, stderr } => vec![stdout, stderr],
+        Output::Discard | Output::Capture { .. } => Vec::new(),
+    };
     let mut confined = match confine::spawn(&mut command, memory_limit, may_start) {
         Ok(Some(confined)) => confined,
         Ok(None) => {
+            drop((out_sink, err_sink));
+            // This outcome has no reason to carry: a log that cannot be removed just stays.
+            remove_logs(&created, String::new());
             return unstarted(if cancel.is_cancelled() {
                 Outcome::Interrupted
             } else {
                 Outcome::TimedOut
             });
         }
-        Err(reason) => return failed(reason),
+        Err(reason) => {
+            drop((out_sink, err_sink));
+            return failed(remove_logs(&created, reason));
+        }
     };
     let pid = confined.child.id();
     let mut readers = Vec::new();
@@ -541,7 +564,7 @@ fn run_with_limit(
             confined.terminate();
             break Outcome::Interrupted;
         }
-        if spec.timeout.is_some_and(|limit| started.elapsed() >= limit) || past_deadline() {
+        if timed_out() {
             confined.terminate();
             break Outcome::TimedOut;
         }
@@ -1067,6 +1090,7 @@ mod tests {
         name: &str,
         cancel: &Cancel,
         deadline: Option<Instant>,
+        timeout: Option<Duration>,
         act: impl FnOnce() + 'static,
     ) {
         // The other tests of this process find nothing to run in the hook.
@@ -1081,8 +1105,8 @@ mod tests {
                 inherit: true,
                 ..EnvPolicy::default()
             },
-            timeout: None,
-            output: Output::Discard,
+            timeout,
+            output: Output::Log(std::env::temp_dir().join(format!("{marker}.log"))),
         };
         WHILE_SUSPENDED.set(Some(Box::new(act)));
 
@@ -1095,6 +1119,8 @@ mod tests {
             Outcome::TimedOut
         };
         assert_eq!((run.outcome, run.pid), (expected, None));
+        let log = std::env::temp_dir().join(format!("{marker}.log"));
+        assert!(!log.exists(), "{} is left", log.display());
         assert!(!std::env::temp_dir().join(marker).exists(), "it ran");
     }
 
@@ -1102,7 +1128,7 @@ mod tests {
     #[test]
     fn a_deadline_passing_while_the_child_is_suspended_never_resumes_it() {
         let deadline = Instant::now() + Duration::from_secs(2);
-        stopped_while_suspended("late", &Cancel::new(), Some(deadline), move || {
+        stopped_while_suspended("late", &Cancel::new(), Some(deadline), None, move || {
             while Instant::now() <= deadline {
                 thread::sleep(POLL);
             }
@@ -1111,10 +1137,19 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn a_timeout_elapsing_while_the_child_is_suspended_never_resumes_it() {
+        let timeout = Duration::from_secs(2);
+        stopped_while_suspended("overdue", &Cancel::new(), None, Some(timeout), move || {
+            thread::sleep(timeout)
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn a_cancellation_while_the_child_is_suspended_never_resumes_it() {
         let cancel = Cancel::new();
         let raised = cancel.clone();
-        stopped_while_suspended("cancelled", &cancel, None, move || raised.cancel());
+        stopped_while_suspended("cancelled", &cancel, None, None, move || raised.cancel());
     }
 
     #[test]

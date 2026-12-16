@@ -138,7 +138,7 @@ pub struct AttemptRecord {
     pub outcome: AttemptOutcome,
     pub exit: Option<i32>,
     pub duration_ms: u64,
-    /// The files exist unless the attempt is `SpawnFailed`.
+    /// The files exist only if the command started.
     pub stdout_log: Option<PathBuf>,
     pub stderr_log: Option<PathBuf>,
     pub red: Vec<String>,
