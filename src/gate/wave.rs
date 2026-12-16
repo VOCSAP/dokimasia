@@ -5,13 +5,9 @@ use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc;
 use std::thread::{self, Scope};
-use std::time::Duration;
 
 use crate::contract::Failure;
 use crate::runner::{Cancel, Run, Spec};
-
-/// How often the user cancellation is passed on to the workers.
-const POLL: Duration = Duration::from_millis(25);
 
 pub(super) enum Member {
     NotLaunched,
@@ -54,7 +50,7 @@ fn run_wave_on(
 ) -> Wave {
     const UNRECORDED: &str = "progress not recorded";
     // Raised for the user and for the gate alike; only the former ends the gate as interrupted.
-    let stop = Cancel::new();
+    let stop = user.child();
     let mut members: Vec<Member> = specs.iter().map(|_| Member::NotLaunched).collect();
     let mut active = Vec::new();
     let mut broken = None;
@@ -64,7 +60,7 @@ fn run_wave_on(
         // `next` is published as running and not launched yet.
         let mut announced = false;
         loop {
-            if user.is_cancelled() || broken.is_some() {
+            if broken.is_some() {
                 stop.cancel();
             }
             let launching = next < specs.len() && !stop.is_cancelled();
@@ -106,9 +102,9 @@ fn run_wave_on(
                     continue;
                 }
                 Err(_) if active.is_empty() => break,
-                Err(_) => match ended.recv_timeout(POLL) {
+                Err(_) => match ended.recv() {
                     Ok(end) => end,
-                    Err(_) => continue,
+                    Err(_) => break,
                 },
             };
             active.retain(|&running| running != at);
@@ -142,7 +138,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread::sleep;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use super::*;
     use crate::contract::ExitCode;
@@ -366,6 +362,55 @@ mod tests {
             "launched once cancelled"
         );
         assert_eq!(outcomes(&wave), ["Interrupted", "not launched"]);
+        assert!(wave.broken.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_cancellation_as_a_worker_starts_keeps_its_process_from_running() {
+        let marker = format!("dokimasia-unit-{}-wave-cancelled", std::process::id());
+        let mut second = command("cmd");
+        second.argv = ["cmd", "/c", &format!("echo ran>{marker}")]
+            .map(OsString::from)
+            .to_vec();
+        second.cwd = std::env::temp_dir();
+        second.env.inherit = true;
+        let user = Cancel::new();
+        let second_ended = AtomicBool::new(false);
+        let mut asked = 0;
+        let wave = run_wave_on(
+            |scope, job| {
+                asked += 1;
+                if asked < 2 {
+                    return start_thread(scope, job);
+                }
+                user.cancel();
+                start_thread(scope, job)?;
+                // Holds the coordinator: only the token the worker has can stop its command.
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !second_ended.load(Ordering::SeqCst) {
+                    assert!(Instant::now() < deadline, "the second never ended");
+                    sleep(Duration::from_millis(5));
+                }
+                Ok(())
+            },
+            &[command("first"), second],
+            &user,
+            |spec, stop| {
+                if spec.argv[0] == "first" {
+                    return until_stopped(stop);
+                }
+                let run = crate::runner::run(spec, stop);
+                second_ended.store(true, Ordering::SeqCst);
+                run
+            },
+            |_, _| Ok(()),
+        );
+        assert!(!std::env::temp_dir().join(marker).exists(), "it ran");
+        let Member::Ran(run) = &wave.members[1] else {
+            panic!("{:?}", outcomes(&wave));
+        };
+        assert_eq!((&run.outcome, run.pid), (&Outcome::Interrupted, None));
         assert!(wave.broken.is_none());
     }
 

@@ -161,11 +161,16 @@ pub struct Run {
 
 /// Shared cancellation flag; cancelling kills the whole process tree of a running step.
 #[derive(Debug, Clone, Default)]
-pub struct Cancel(Arc<AtomicBool>);
+pub struct Cancel(Arc<AtomicBool>, Option<Box<Cancel>>);
 
 impl Cancel {
     pub fn new() -> Self {
         Cancel::default()
+    }
+
+    /// A flag that is raised as soon as this one is, and can be raised without raising this one.
+    pub(crate) fn child(&self) -> Cancel {
+        Cancel(Arc::default(), Some(Box::new(self.clone())))
     }
 
     pub fn cancel(&self) {
@@ -173,7 +178,7 @@ impl Cancel {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.load(Ordering::SeqCst) || self.1.as_ref().is_some_and(|p| p.is_cancelled())
     }
 
     /// The flag a console Ctrl-C or Ctrl-Break raises instead of ending the process, so the
