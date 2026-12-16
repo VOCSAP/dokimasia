@@ -423,6 +423,45 @@ pub struct MemoryCheck {
     pub telemetry_status: Telemetry,
 }
 
+impl Active {
+    /// What the gate counts for: the larger of its reservation and published peak.
+    pub fn reserved(&self) -> Option<u64> {
+        self.estimate_bytes.max(self.observed_peak_bytes)
+    }
+}
+
+/// What the gates holding a place add up to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Totals {
+    pub reserved_bytes: u64,
+    pub unmeasured_active: u32,
+    pub missing_snapshot_active: u32,
+}
+
+pub fn totals(active: &[Active]) -> Totals {
+    let count = |is: fn(&Active) -> bool| active.iter().filter(|gate| is(gate)).count() as u32;
+    Totals {
+        reserved_bytes: active.iter().fold(0, |sum: u64, gate| {
+            sum.saturating_add(gate.reserved().unwrap_or(0))
+        }),
+        unmeasured_active: count(|gate| gate.estimate_bytes.is_none()),
+        missing_snapshot_active: count(|gate| gate.snapshot_missing),
+    }
+}
+
+/// `percent` of `total_bytes`.
+pub fn budget_bytes(total_bytes: u64, percent: u8) -> u64 {
+    (u128::from(total_bytes) * u128::from(percent) / 100) as u64
+}
+
+/// A memory figure for people; an unknown one never reads as zero.
+pub(crate) fn mib(bytes: Option<u64>) -> String {
+    match bytes {
+        Some(bytes) => format!("{} MiB", bytes >> 20),
+        None => "unknown".to_string(),
+    }
+}
+
 /// Admits when the reservations plus the candidate fit the budget, and the candidate alone
 /// fits the available memory. Nothing is compared without a budget, or for a project that
 /// was never measured. `profile_fingerprint` and `wait_ms` are left to the caller.
@@ -432,26 +471,22 @@ pub fn decide(
     active: &[Active],
     memory: Result<PhysicalMemory, String>,
 ) -> (Decision, MemoryCheck) {
-    let share = |total: u64, percent: u8| (u128::from(total) * u128::from(percent) / 100) as u64;
     let seen = memory.as_ref().ok().copied();
-    let count = |is: fn(&Active) -> bool| active.iter().filter(|gate| is(gate)).count() as u32;
-    let missing = count(|gate| gate.snapshot_missing);
+    let held = totals(active);
+    let missing = held.missing_snapshot_active;
     let mut check = MemoryCheck {
         enabled: percent.is_some(),
         profile_fingerprint: None,
         estimate_bytes: estimate.bytes,
         estimate_quality: estimate.quality,
-        reserved_bytes: active.iter().fold(0, |sum: u64, gate| {
-            let held = gate.estimate_bytes.max(gate.observed_peak_bytes);
-            sum.saturating_add(held.unwrap_or(0))
-        }),
-        unmeasured_active: count(|gate| gate.estimate_bytes.is_none()),
+        reserved_bytes: held.reserved_bytes,
+        unmeasured_active: held.unmeasured_active,
         missing_snapshot_active: missing,
         physical_total_bytes: seen.map(|memory| memory.total_bytes),
         physical_available_bytes: seen.map(|memory| memory.available_bytes),
         budget_bytes: seen
             .zip(percent)
-            .map(|(memory, percent)| share(memory.total_bytes, percent)),
+            .map(|(memory, percent)| budget_bytes(memory.total_bytes, percent)),
         budget_check: Check::SkippedDisabled,
         physical_check: Check::SkippedDisabled,
         wait_ms: 0,
@@ -471,7 +506,7 @@ pub fn decide(
     };
     let why = match memory {
         Ok(memory) if missing == 0 => {
-            let budget = share(memory.total_bytes, percent);
+            let budget = budget_bytes(memory.total_bytes, percent);
             let fits = check
                 .reserved_bytes
                 .checked_add(needed)
@@ -523,6 +558,27 @@ pub struct ResourceReport {
     pub measurement_complete: bool,
     /// Every planned phase ran to its end.
     pub workload_complete: bool,
+    /// The sample of a running gate is too old, or dated in the future: its figures may be
+    /// out of date.
+    pub stale: bool,
+    /// What was reserved for the gate when it was admitted.
+    pub estimate_bytes: Option<u64>,
+    pub estimate_quality: Option<Quality>,
+    /// How far the peak went past the reservation; `None` while either is unknown.
+    pub over_estimate_bytes: Option<u64>,
+}
+
+impl ResourceReport {
+    /// The report of a gate admitted with `estimate_bytes` of `quality` reserved.
+    pub fn against(mut self, estimate_bytes: Option<u64>, quality: Option<Quality>) -> Self {
+        self.estimate_bytes = estimate_bytes;
+        self.estimate_quality = quality;
+        self.over_estimate_bytes = self
+            .peak_memory_bytes
+            .zip(estimate_bytes)
+            .map(|(peak, estimate)| peak.saturating_sub(estimate));
+        self
+    }
 }
 
 #[cfg(test)]

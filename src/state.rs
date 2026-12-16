@@ -166,6 +166,13 @@ pub fn rfc3339_utc(time: SystemTime) -> String {
     format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
 }
 
+/// Milliseconds since the Unix epoch.
+pub fn unix_ms(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
 /// `<UTC yyyymmddThhmmss>-<kind>-<4 hex>`.
 pub fn new_run_id(kind: &str, now: SystemTime) -> String {
     let nanos = now

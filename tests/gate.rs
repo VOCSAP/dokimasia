@@ -2403,9 +2403,9 @@ fn a_status_of_a_wide_group_counts_the_steps_it_cannot_show() {
 
     assert_eq!(status.stdout.len(), 20, "{:?}", status.stdout);
     let shown = status.stdout.iter().filter(|l| l.starts_with("RUN "));
-    assert_eq!(shown.count(), 16, "{:?}", status.stdout);
+    assert_eq!(shown.count(), 15, "{:?}", status.stdout);
     assert!(
-        has_line(&status, "... 6 more running"),
+        has_line(&status, "... 7 more running"),
         "{:?}",
         status.stdout
     );
@@ -3331,6 +3331,11 @@ mod admission {
                 "minimum" => {
                     if value.as_f64().is_some_and(|n| n < rule.as_f64().unwrap()) {
                         return refused("minimum");
+                    }
+                }
+                "maximum" => {
+                    if value.as_f64().is_some_and(|n| n > rule.as_f64().unwrap()) {
+                        return refused("maximum");
                     }
                 }
                 "required" => {
@@ -4300,5 +4305,199 @@ mod memory {
         let reason = ran.envelope["reason"].as_str().unwrap();
         assert!(reason.contains("memory profile"), "{reason}");
         assert_eq!(run_files(&bench.home), 0);
+    }
+
+    fn conforms_as(target: &str, envelope: &Value) {
+        let schema = dokimasia::schema::schema_for(target).unwrap();
+        admission::check(&schema, &schema, envelope).unwrap_or_else(|why| panic!("{why}"));
+    }
+
+    fn view(bench: &Bench) -> Ran {
+        let ran = bench.run(&["gate", "status"]);
+        assert_eq!(ran.envelope["schema"], "dokimasia.gate-status/1");
+        assert!(ran.stdout.len() <= 20, "{:?}", ran.stdout);
+        conforms_as("gate-status", &ran.envelope);
+        ran
+    }
+
+    #[test]
+    fn a_running_gate_reads_the_same_from_the_home_view_its_status_and_doctor() {
+        let bench = Bench::new("view", &one_step());
+        budget(&bench.home, 90);
+        // Looking creates nothing; an export takes the publication lock and so its folder.
+        assert_eq!(bench.bare(&["gate", "status"]).0, 0);
+        assert!(!bench.home.join("admission").exists());
+        let empty = view(&bench);
+        assert_eq!(empty.code, 0, "{}", empty.envelope);
+        assert_eq!(empty.envelope["result"]["active_count"], 0);
+        assert_eq!(empty.envelope["result"]["reserved_bytes"], 0);
+
+        measured(&bench, share(6));
+        let release = bench.repo.with_extension("release");
+        bench.configure(&format!(
+            "[gate]\nsteps = [{}]\n",
+            step("hold", &["wait-file", release.to_str().unwrap(), "60"])
+        ));
+        let export = bench.home.with_file_name("held.json");
+        let args = ["--json", export.to_str().unwrap(), "gate", "--no-lot"];
+        let holder = Holder::over(&bench, &args, release);
+        status_while(&bench, &holder.run_id, "hold");
+
+        // The peak is there with the first sample taken once a command ran.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let running = loop {
+            let ran = view(&bench);
+            if ran.envelope["result"]["gates"][0]["observed_peak_bytes"].is_u64() {
+                break ran;
+            }
+            assert!(Instant::now() < deadline, "{}", ran.envelope);
+            sleep(Duration::from_millis(100));
+        };
+        assert_eq!(running.code, 5, "{}", running.envelope);
+        let state = &running.envelope["result"];
+        assert_eq!(state["active_count"], 1, "{state}");
+        assert_eq!(state["reserved_bytes"], share(6), "{state}");
+        assert_eq!(state["budget_percent"], 90, "{state}");
+        let gate = &state["gates"][0];
+        assert_eq!(gate["run_id"], holder.run_id.as_str(), "{state}");
+        assert_eq!(gate["owner_state"], "alive", "{state}");
+        assert_eq!(gate["estimate_bytes"], share(6), "{state}");
+        assert_eq!(gate["resources"]["stale"], false, "{state}");
+        assert!(
+            running.stdout.iter().any(|l| l.starts_with(&holder.run_id)),
+            "{:?}",
+            running.stdout
+        );
+
+        let status = bench.run(&["gate", "status", &holder.run_id]);
+        assert_eq!(status.code, 5, "{}", status.envelope);
+        let resources = &status.envelope["resources"];
+        assert_eq!(resources["estimate_bytes"], share(6), "{resources}");
+        assert_eq!(resources["measurement_complete"], false, "{resources}");
+        assert_eq!(resources["workload_complete"], false, "{resources}");
+        assert!(resources["sample_age_ms"].is_u64(), "{resources}");
+        let admitted = &status.envelope["admission"]["memory"];
+        assert_eq!(admitted["estimate_bytes"], share(6), "{admitted}");
+        assert_eq!(admitted["budget_check"], "passed", "{admitted}");
+        assert!(
+            status
+                .stdout
+                .iter()
+                .any(|l| l.starts_with("committed memory")),
+            "{:?}",
+            status.stdout
+        );
+        conforms(&status.envelope);
+
+        let doctor = bench.run(&["doctor"]);
+        let seen = &doctor.envelope["result"]["gate_admission"];
+        for total in [
+            "active_count",
+            "reserved_bytes",
+            "unmeasured_active",
+            "missing_snapshot_active",
+            "budget_bytes",
+        ] {
+            assert_eq!(seen[total], state[total], "{total}: {seen}");
+        }
+        conforms_as("doctor", &doctor.envelope);
+
+        let (code, stderr) = bench.bare(&["--json", export.to_str().unwrap(), "gate", "status"]);
+        assert_eq!(code, 5, "{stderr}");
+        assert!(stderr.contains("[output]"), "{stderr}");
+        assert!(!export.exists());
+
+        assert_eq!(holder.release(), 0);
+        assert_eq!(view(&bench).code, 0);
+    }
+
+    #[test]
+    fn a_finished_gate_reports_what_it_took_and_an_older_verdict_still_reads() {
+        let bench = Bench::new("final-resources", &one_step());
+        let first = bench.run(&["gate", "--no-lot"]);
+        assert_eq!(first.code, 0, "{}", first.envelope);
+        let resources = &first.envelope["resources"];
+        assert_eq!(resources["availability"], "measured", "{resources}");
+        assert!(resources["peak_memory_bytes"].as_u64() > Some(0));
+        assert_eq!(resources["measurement_complete"], true, "{resources}");
+        assert_eq!(resources["workload_complete"], true, "{resources}");
+        assert_eq!(resources["estimate_bytes"], Value::Null, "{resources}");
+        assert_eq!(resources["over_estimate_bytes"], Value::Null);
+        assert!(
+            first
+                .stdout
+                .iter()
+                .any(|l| l.starts_with("committed memory")),
+            "{:?}",
+            first.stdout
+        );
+        conforms(&first.envelope);
+
+        let second = bench.run(&["gate", "--no-lot"]);
+        let resources = &second.envelope["resources"];
+        assert_eq!(
+            resources["estimate_bytes"], first.envelope["resources"]["peak_memory_bytes"],
+            "{resources}"
+        );
+        assert_eq!(resources["estimate_quality"], "complete", "{resources}");
+        assert!(resources["over_estimate_bytes"].is_u64(), "{resources}");
+
+        let id = run_id(&second);
+        let mut older = second.envelope.clone();
+        older.as_object_mut().unwrap().remove("resources");
+        older.as_object_mut().unwrap().remove("admission");
+        fs::write(bench.runs(&id, "verdict.json"), older.to_string()).unwrap();
+        let read = bench.run(&["gate", "status", &id]);
+        assert_eq!(read.code, 0, "{}", read.envelope);
+        assert_eq!(read.envelope, older);
+        conforms(&read.envelope);
+
+        bench.configure(&format!(
+            "[workspace]\ninstall = [{}]\n[gate]\nsteps = [{}]\n",
+            step("deps", &["exit", "1"]),
+            step("skipped", &["exit", "0"])
+        ));
+        let cut = bench.run(&["gate", "--no-lot"]);
+        let resources = &cut.envelope["resources"];
+        assert_eq!(resources["measurement_complete"], true, "{resources}");
+        assert_eq!(resources["workload_complete"], false, "{resources}");
+    }
+
+    #[test]
+    fn the_home_view_after_a_crash_lists_nothing_and_removes_nothing() {
+        let bench = Bench::new("view-crash", &one_step());
+        let mut holder = Holder::start(&bench);
+        status_while(&bench, &holder.run_id, "hold");
+        holder.child.kill().unwrap();
+        holder.child.wait().unwrap();
+        let place = bench
+            .home
+            .join("admission")
+            .join("gates")
+            .join(format!("{}.json", holder.run_id));
+
+        let after = view(&bench);
+        assert_eq!(after.code, 0, "{}", after.envelope);
+        assert_eq!(after.envelope["result"]["active_count"], 0);
+        assert!(place.is_file());
+        let crashed = bench.run(&["gate", "status", &holder.run_id]);
+        assert_eq!(crashed.code, 130, "{}", crashed.envelope);
+        assert_eq!(crashed.envelope["reason"], "process-disappeared");
+        conforms(&crashed.envelope);
+    }
+
+    #[test]
+    fn a_home_view_of_places_that_cannot_be_read_is_an_environment_error() {
+        let bench = Bench::new("view-broken", &one_step());
+        let gates = bench.home.join("admission").join("gates");
+        fs::create_dir_all(&gates).unwrap();
+        fs::write(
+            gates.join("r.json"),
+            r#"{"protocol_version":99,"run_id":"r"}"#,
+        )
+        .unwrap();
+        let (code, stderr) = bench.bare(&["gate", "status"]);
+        assert_eq!(code, 3, "{stderr}");
+        assert!(stderr.contains("protocol_version 99"), "{stderr}");
     }
 }

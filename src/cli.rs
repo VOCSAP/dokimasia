@@ -14,8 +14,8 @@ use crate::contract::{
 use crate::git_source::Source;
 use crate::runner::Cancel;
 use crate::{
-    admission, affected, battery, ci, doctor, gate, hook, lock, lot, mirror, mutate, schema,
-    selected_run, state, user_config,
+    admission, affected, battery, ci, doctor, gate, gate_memory, hook, lock, lot, mirror, mutate,
+    resources, schema, selected_run, state, user_config,
 };
 
 #[derive(Debug, Parser)]
@@ -167,8 +167,9 @@ pub struct AffectedArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum GateCommand {
-    /// Current state or final summary of a run.
-    Status { run_id: String },
+    /// Current state or final summary of a run; without one, the running gates of the state
+    /// directory and their memory.
+    Status { run_id: Option<String> },
 }
 
 #[derive(Debug, Subcommand)]
@@ -197,6 +198,9 @@ const CI_POLL: Duration = Duration::from_secs(30);
 const CI_GRACE_ENV: &str = "DOKIMASIA_CI_GRACE_MS";
 const CI_GRACE: Duration = Duration::from_secs(120);
 
+/// `gate status` without a run.
+const HOME_STATUS_KIND: &str = "gate-status";
+
 pub const AGENT_HELP: &str = "\
 dokimasia: deterministic verification runs; every command prints at most 20 lines.
 
@@ -205,7 +209,7 @@ Usage
   dokimasia lot check <name>                          compare the lot to its freeze
   dokimasia gate (--manifest <lot> | --files <f>... | --no-lot) [--base <sha>]
                  [--keep] [--wait <s>] [--work <dir>]  run the gate in a disposable clone
-  dokimasia gate status <run_id>                      state or final summary of a run
+  dokimasia gate status [<run_id>]                    running gates and their memory, or one run
   dokimasia mutate (--mutants <f.json> | --mutant '<file>:<anchor>=><new>') --test <./t>...
                    [--sep <s>] [--wait <s>] [--base <sha>] [--manifest <lot> | --files <f>...]
   dokimasia mirror list | mirror drop [--id <id>]     list the mutate mirrors, hand one back
@@ -220,9 +224,9 @@ Exit codes
   0  green: lot identical, all checks passed
   1  red: failing test or step, surviving mutant
   2  usage or invalid config; unknown lot
-  3  environment: toolchain, requires/pin, gh; mirror left on disk
+  3  environment: toolchain, requires/pin, gh, memory telemetry; mirror left on disk
   4  integrity: lot drift, non-conforming restore
-  5  busy: lock held, CI still running; affected --run on a gate verdict
+  5  busy: lock held, gate refused (budget, oom) or running, CI still running; affected gate
   6  nothing to read: no CI run
   130 interrupted, children killed by PID
 
@@ -349,6 +353,31 @@ fn execute(
             );
             if let Ok(home) = &home {
                 doctor::mirror_records(&mut report, mirror::list(home));
+                // A user config that does not parse says nothing of the policy to inspect.
+                let policy = match &user {
+                    doctor::UserSource::Loaded(l) => {
+                        Some((l.config.places(), l.config.memory_budget_percent()))
+                    }
+                    doctor::UserSource::Absent(_) => {
+                        let none = user_config::UserConfig::default();
+                        Some((none.places(), none.memory_budget_percent()))
+                    }
+                    _ => None,
+                };
+                if let Some((places, budget)) = policy {
+                    let now = state::unix_ms(SystemTime::now());
+                    let inspected =
+                        admission::inspect(home, places, budget, &resources::physical_memory, now);
+                    let measured = opened.as_ref().ok().and_then(Option::as_ref);
+                    let estimate = measured.filter(|_| cfg!(windows)).and_then(|o| {
+                        // A plan that cannot be built fails the config checks already.
+                        let plan = gate::plan_identity(&o.config, gate::BaselineMode::RerunFailing);
+                        let fingerprint = plan.ok()?.fingerprint();
+                        let profile = gate_memory::load(home, &o.project.id, &o.root);
+                        Some(profile.map(|p| gate_memory::estimate(p.as_ref(), &fingerprint)))
+                    });
+                    doctor::gate_admission(&mut report, inspected, estimate);
+                }
             }
             let code = if cancel.is_cancelled() {
                 ExitCode::Interrupted
@@ -374,8 +403,33 @@ fn execute(
             )
         }
         Command::Gate(args) => {
-            if let Some(GateCommand::Status { run_id }) = &args.status {
-                return gate::status(run_id, cli.json.as_deref());
+            match &args.status {
+                Some(GateCommand::Status { run_id: Some(run) }) => {
+                    return gate::status(run, cli.json.as_deref());
+                }
+                Some(GateCommand::Status { run_id: None }) => {
+                    let (state, lines, code) = gate::home_status()?;
+                    let outcome = Outcome {
+                        lines,
+                        reason: (code == ExitCode::Busy)
+                            .then(|| format!("{} gate(s) running", state.active_count)),
+                        result: state,
+                        code,
+                        warnings: vec![],
+                        cleanup: Cleanup::none(),
+                    };
+                    let run_id = run_id.to_string();
+                    return finish(
+                        cli.json.as_deref(),
+                        HOME_STATUS_KIND,
+                        run_id,
+                        None,
+                        started,
+                        outcome,
+                        None,
+                    );
+                }
+                None => {}
             }
             let request = gate_request(args)?;
             let opened = open_project(&cwd, project)?;
@@ -955,6 +1009,7 @@ fn write_failure(
             &gate::GateEnvelope {
                 envelope,
                 progress: None,
+                resources: None,
                 admission: Some(report),
             },
         ),
@@ -1021,6 +1076,10 @@ fn kind(command: &Command) -> &'static str {
     match command {
         Command::Lot(LotCommand::Freeze { .. }) => "lot-freeze",
         Command::Lot(LotCommand::Check { .. }) => "lot-check",
+        Command::Gate(GateArgs {
+            status: Some(GateCommand::Status { run_id: None }),
+            ..
+        }) => HOME_STATUS_KIND,
         Command::Gate(_) => gate::KIND,
         Command::Mutate(_) => mutate::KIND,
         Command::Mirror(MirrorCommand::Drop { .. }) => MIRROR_DROP_KIND,

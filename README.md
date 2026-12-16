@@ -11,13 +11,31 @@ One gate runs per repository, all its worktrees and projects together, whatever 
 max_parallel = 2
 ```
 
-A refused gate exits 5 and says why: `gate busy [repository]` while a gate of the same repository runs, `gate busy [capacity]` when every place is taken, `gate busy [admission]` when another gate is being admitted at that instant, `gate busy [work]` when a running gate works in the `--work` folder or in the folder the scratch provider returned, `gate busy [output]` when it holds the `--json` destination, `gate busy [older-build]` when a build that runs one gate at a time holds the state directory. A refused folder or file is neither written nor removed. With `--json`, a refusal carries the code in `admission.reason_code`, and `gate status` of a running gate names its repository in `admission.repository`. `--wait <seconds>` retries for that long. A build without this rule only excludes the other gates of its own state directory.
+A refused gate exits 5 and says why: `gate busy [repository]` while a gate of the same repository runs, `gate busy [capacity]` when every place is taken, `gate busy [admission]` when another gate is being admitted at that instant, `gate busy [work]` when a running gate works in the `--work` folder or in the folder the scratch provider returned, `gate busy [output]` when it holds the `--json` destination, `gate busy [older-build]` when a build that runs one gate at a time holds the state directory, `gate busy [budget]` and `gate busy [oom]` under a memory budget (below). A refused folder or file is neither written nor removed. With `--json`, a refusal carries the code in `admission.reason_code`, and `gate status` of a running gate names its repository in `admission.repository`. `--wait <seconds>` retries for that long. A build without this rule only excludes the other gates of its own state directory.
 
 The work folder and `--json` reservations hold between the gates of one state directory. Every other command (`mutate`, `ci`, `gate status`, ...) and the report of a failed command writes its `--json` file only where no running gate holds it, and writes nothing, saying why on stderr, when it cannot tell.
 
 `max_parallel` above 1 needs Windows, where a place is tied to its process; elsewhere it is refused, `dokimasia doctor` fails its `gate places` check, and one gate runs per state directory. The guarantees above hold for one `DOKIMASIA_HOME` only: two state directories do not see each other's work folders or `--json` files. They also assume a scratch provider that gives every gate a new folder of its own, never one it handed out before. A gate with no provider creates `work-<run id>` under its work root and holds that path from its admission, so no other gate adopts the root or the folder before it exists. A folder the provider handed out that has been replaced by another one at the same path before the gate claims it is left alone. Writing a `--json` file reserved by a running gate, or inside the state directory, is refused.
 
 Gates of different repositories still share the machine: a test that needs a fixed port or a shared cache can fail while another gate runs.
+
+## Memory budget
+
+On Windows every gate measures the committed memory of its whole process tree (the peak as the job counts it, not resident memory) and the CPU it used. It keeps, per project and plan, the peak of the last complete run, under `<DOKIMASIA_HOME>/resources/gate`. Nothing is refused by default. A budget in the user `config.toml` turns those figures into admission:
+
+```toml
+[gate]
+max_parallel = 2
+memory_budget_percent = 60
+```
+
+`memory_budget_percent` is a whole number from 1 to 100, a share of the physical memory. A gate is admitted when the memory reserved by the running gates of the state directory plus the memory expected of it fits the budget (an exact fit passes), and the memory expected of it alone fits the physical memory available now. The expected memory is the peak of the last complete run of the same plan. A plan never measured reserves the highest peak of its project, with a warning, and a project never measured skips both checks, with a warning. A running gate counts for the larger of its reservation and the peak it has published, and is never stopped for passing it. This is a heuristic about committed memory, not a guarantee against running out of memory: what a gate takes after its admission, other programs and other state directories are not counted.
+
+A refused gate exits 5. `gate busy [budget]` means the reservations and the gate together exceed the budget. `gate busy [oom]` means the gate exceeds the physical memory available, and its reason names the budget too when both fail. With `--json` the figures compared are in `admission.memory`, next to `admission.reason_code`. `--wait <seconds>` retries until running gates end, except when the gate alone exceeds the budget: no gate ending can help, so it is refused at once. A refused gate creates no run files.
+
+A budget needs Windows and a usable measure. A gate under a budget exits 3 when a running gate has no usable sample (missing, older than 5 seconds, or from a counter that failed once commands ran), when physical memory or a memory profile cannot be read, and off Windows. A gate that was never measured before is not a failure.
+
+`dokimasia gate status` without a run id lists the running gates of the state directory: reservation, peak, age of the last sample (`STALE` after 5 seconds), reserved total, budget and available memory. It exits 0 when none run, 5 when some do, 3 when the places cannot be read, and removes nothing. `dokimasia doctor` reports the same totals in `gate_admission`, and warns when a gate of the current project would be refused now. `gate status <run_id>` and the verdict carry `resources`: peak, CPU, the reservation and how far the peak went over it, with `measurement_complete` (the final figures were read) and `workload_complete` (the whole plan ran) apart. `dokimasia schema gate-status` prints the schema of the first.
 
 ## Steps run at the same time
 

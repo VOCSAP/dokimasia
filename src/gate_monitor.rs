@@ -13,13 +13,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::admission;
 use crate::contract::{self, Failure};
-use crate::gate_memory::{self, Observation, ProjectProfile};
+use crate::gate_memory::{self, Availability, Observation, ProjectProfile, ResourceReport};
 use crate::resources::{self, ResourceSnapshot};
 use crate::runner;
 use crate::state::{self, Liveness};
 
 /// The peak counter never goes down, so this only bounds what a killed gate loses.
 const INTERVAL: Duration = Duration::from_secs(1);
+
+/// A sample older than this, or dated further ahead, is not read as the state of its gate.
+/// It refuses nothing by itself and hides no reservation.
+const STALE_AFTER: Duration = Duration::from_secs(5);
 
 /// What the samples of a run are about, fixed when it starts.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -44,6 +48,8 @@ pub struct Sidecar {
     /// Counts the samples of this run.
     pub sequence: u64,
     pub sampled_at: String,
+    /// The same instant, for its age.
+    pub sampled_unix_ms: u64,
     /// No command had yet started the counting when the sample was taken.
     pub pending: bool,
     pub duration_s: f64,
@@ -75,6 +81,7 @@ impl Sidecar {
             subject,
             sequence: 0,
             sampled_at: String::new(),
+            sampled_unix_ms: 0,
             pending: false,
             duration_s: 0.0,
             peak_bytes: None,
@@ -87,7 +94,9 @@ impl Sidecar {
     /// A failed sample leaves the figures of the last good one.
     fn sample(&mut self, started: Instant) {
         self.sequence += 1;
-        self.sampled_at = state::rfc3339_utc(SystemTime::now());
+        let now = SystemTime::now();
+        self.sampled_at = state::rfc3339_utc(now);
+        self.sampled_unix_ms = state::unix_ms(now);
         self.duration_s = started.elapsed().as_secs_f64();
         // Asked first: a command starting meanwhile must not turn a normal miss into a failure.
         let counted = runner::counting_started();
@@ -106,6 +115,55 @@ impl Sidecar {
             Err(why) => self.unavailable = Some(why),
         }
         self.pending = !counted && self.unavailable.is_some();
+    }
+
+    /// `None` when the sample is dated too far ahead to have an age.
+    fn age_ms(&self, now_unix_ms: u64) -> Option<u64> {
+        let ahead = self.sampled_unix_ms.saturating_sub(now_unix_ms);
+        (u128::from(ahead) <= STALE_AFTER.as_millis())
+            .then(|| now_unix_ms.saturating_sub(self.sampled_unix_ms))
+    }
+
+    fn stale(&self, now_unix_ms: u64) -> bool {
+        self.age_ms(now_unix_ms)
+            .is_none_or(|age| u128::from(age) > STALE_AFTER.as_millis())
+    }
+
+    /// Whether the figures can be read as those of the gate now: fresh, and not left behind
+    /// by a counter that failed once there was something to count.
+    pub(crate) fn usable(&self, now_unix_ms: u64) -> bool {
+        (self.unavailable.is_none() || self.pending) && !self.stale(now_unix_ms)
+    }
+
+    fn figures(&self) -> ResourceReport {
+        ResourceReport {
+            backend: gate_memory::BACKEND.to_string(),
+            memory_metric: gate_memory::MEMORY_METRIC.to_string(),
+            availability: match self.peak_bytes {
+                Some(_) => Availability::Measured,
+                None => Availability::Unavailable,
+            },
+            peak_memory_bytes: self.peak_bytes,
+            cpu_user_s: self.cpu_user_s,
+            cpu_kernel_s: self.cpu_kernel_s,
+            sampled_at: Some(self.sampled_at.clone()),
+            sample_age_ms: None,
+            measurement_complete: false,
+            workload_complete: false,
+            stale: false,
+            estimate_bytes: None,
+            estimate_quality: None,
+            over_estimate_bytes: None,
+        }
+    }
+
+    /// What this sample says of a gate still running.
+    pub(crate) fn report(&self, now_unix_ms: u64) -> ResourceReport {
+        ResourceReport {
+            sample_age_ms: self.age_ms(now_unix_ms),
+            stale: self.stale(now_unix_ms),
+            ..self.figures()
+        }
     }
 
     /// `None` when nothing was measured.
@@ -130,30 +188,22 @@ pub(crate) fn sidecar_path(home: &Path, run_id: &str) -> PathBuf {
     folder(home).join(format!("{run_id}.json"))
 }
 
-/// The highest peak the gate holding the place of `run_id` has published, and whether its
-/// measure is unusable: no sample, the sample of another process, or a counter that failed once
-/// there was something to count.
+/// The last sample the gate holding the place of `run_id` has published, `None` where there
+/// is none or it is another process's.
 pub(crate) fn published(
     home: &Path,
     run_id: &str,
     pid: u32,
     process_created: Option<u64>,
-) -> (Option<u64>, bool) {
-    let sample = fs::read(sidecar_path(home, run_id))
+) -> Option<Sidecar> {
+    fs::read(sidecar_path(home, run_id))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Sidecar>(&bytes).ok())
         .filter(|sample| {
             sample.run_id == run_id
                 && sample.pid == pid
                 && sample.process_created == process_created
-        });
-    match sample {
-        Some(sample) => (
-            sample.peak_bytes,
-            sample.unavailable.is_some() && !sample.pending,
-        ),
-        None => (None, true),
-    }
+        })
 }
 
 /// A lost sample only ages what is read of a running gate: the run is learned from its own
@@ -214,25 +264,33 @@ impl Monitor {
     }
 
     /// Takes the final sample, publishes it and learns the run. Returns a warning for the
-    /// verdict; nothing here changes it.
-    pub fn finish(mut self, workload: Workload) -> Option<String> {
-        let mut sidecar = self.join()?;
+    /// verdict, which nothing here changes, and what the run cost.
+    pub fn finish(mut self, workload: Workload) -> (Option<String>, Option<ResourceReport>) {
+        let Some(mut sidecar) = self.join() else {
+            return (None, None);
+        };
         match workload {
             Workload::NotStarted => {
+                let report = sidecar.figures();
                 // Nothing left for a later admission to learn, should the place outlive us.
                 sidecar.peak_bytes = None;
                 publish(&self.home, &sidecar);
-                None
+                (None, Some(report))
             }
             workload => {
                 sidecar.sample(self.started);
                 publish(&self.home, &sidecar);
+                let report = ResourceReport {
+                    measurement_complete: sidecar.unavailable.is_none(),
+                    workload_complete: workload == Workload::Complete,
+                    ..sidecar.figures()
+                };
                 let incomplete = match (&sidecar.unavailable, workload) {
                     (Some(why), _) => Some(format!("the final sample failed: {why}")),
                     (None, Workload::Partial(why)) => Some(why),
                     (None, _) => None,
                 };
-                match sidecar.observation(incomplete) {
+                let warning = match sidecar.observation(incomplete) {
                     Some(observation) => admission::publication_transaction(&self.home)
                         .and_then(|_held| learn(&self.home, &sidecar.subject, observation))
                         .unwrap_or_else(|failure| {
@@ -241,7 +299,8 @@ impl Monitor {
                     None => sidecar
                         .unavailable
                         .map(|why| format!("memory profile: this run was not measured: {why}")),
-                }
+                };
+                (warning, Some(report))
             }
         }
     }
@@ -388,7 +447,7 @@ mod tests {
         let (home, subject) = bench("not-started");
         let monitor = Monitor::start(&home, "run", subject.clone());
         assert!(sidecar_path(&home, "run").is_file());
-        assert_eq!(monitor.finish(Workload::NotStarted), None);
+        assert_eq!(monitor.finish(Workload::NotStarted).0, None);
         assert_eq!(learned(&home, &subject), None);
 
         // Read once its process is gone.
@@ -419,11 +478,12 @@ mod tests {
             let mut sidecar = Sidecar::new("run", pid, created, subject.clone());
             sidecar.measure(counted, Err("no figure".to_string()));
             publish(&home, &sidecar);
-            (sidecar.pending, published(&home, "run", pid, created))
+            let read = published(&home, "run", pid, created).unwrap();
+            (read.pending, read.usable(read.sampled_unix_ms))
         };
         // Nothing to read yet, then a counter that should have answered.
-        assert_eq!(failed(false), (true, (None, false)));
-        assert_eq!(failed(true), (false, (None, true)));
+        assert_eq!(failed(false), (true, true));
+        assert_eq!(failed(true), (false, false));
     }
 
     /// Through `Sidecar::sample`, which asks the runner whether the counting has started.
@@ -439,10 +499,11 @@ mod tests {
             let mut sidecar = Sidecar::new("run", pid, created, subject.clone());
             sidecar.sample(Instant::now());
             publish(&home, &sidecar);
-            (sidecar.pending, published(&home, "run", pid, created))
+            let read = published(&home, "run", pid, created).unwrap();
+            (read.pending, read.usable(read.sampled_unix_ms))
         };
-        assert_eq!(sampled(Counter::NoCommandYet), (true, (None, false)));
-        assert_eq!(sampled(Counter::Failing), (false, (None, true)));
+        assert_eq!(sampled(Counter::NoCommandYet), (true, true));
+        assert_eq!(sampled(Counter::Failing), (false, false));
     }
 
     #[test]

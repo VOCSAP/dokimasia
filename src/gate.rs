@@ -9,14 +9,15 @@ use std::time::{Duration, Instant, SystemTime};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::admission::Publisher;
+use crate::admission::{HomeState, Publisher};
 use crate::clone::{self, git_path, plain_relative};
 use crate::config::{self, Config, Report, md5_hex};
 use crate::contract::{
     self, Cleanup, CleanupStatus, Envelope, ExitCode, Failure, Project, SUMMARY_LINES, TOOL_VERSION,
 };
 use crate::gate_memory::{
-    self, Check, MemoryCheck, PLAN_VERSION, PlanIdentity, PlanStep, Quality, ToolProbe,
+    self, Check, MemoryCheck, PLAN_VERSION, PlanIdentity, PlanStep, Quality, ResourceReport,
+    ToolProbe, mib,
 };
 use crate::gate_monitor::{Monitor, Subject, Workload};
 use crate::git_source::Source;
@@ -221,7 +222,12 @@ pub struct GateEnvelope<R> {
     pub envelope: Envelope<R>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress: Option<GateRunning>,
-    /// There for a run that admission refused, and for one still alive.
+    /// What the tree of the gate has cost: its final figures, or those of the last sample of
+    /// a run still alive. Absent where nothing was sampled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resources: Option<ResourceReport>,
+    /// There for a run that admission refused or compared under a budget, and for one still
+    /// alive.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admission: Option<AdmissionReport>,
 }
@@ -588,6 +594,46 @@ fn workload(outcome: &Result<ExitCode, Failure>, result: &GateResult) -> Workloa
     }
 }
 
+/// `None` where admission has nothing to say of the run.
+fn admission_report(
+    reason_code: Option<RefusalCode>,
+    memory: Option<MemoryCheck>,
+) -> Option<AdmissionReport> {
+    (reason_code.is_some() || memory.is_some()).then_some(AdmissionReport {
+        reason_code,
+        repository: None,
+        memory,
+    })
+}
+
+/// One line of the committed memory of a gate's tree.
+fn memory_line(resources: &ResourceReport) -> String {
+    let mut line = format!(
+        "committed memory  peak {}",
+        mib(resources.peak_memory_bytes)
+    );
+    if let Some(estimate) = resources.estimate_bytes {
+        line.push_str(&format!("  reserved {}", mib(Some(estimate))));
+        if let Some(over) = resources.over_estimate_bytes.filter(|over| *over > 0) {
+            line.push_str(&format!("  over by {}", mib(Some(over))));
+        }
+    }
+    if let (Some(user), Some(kernel)) = (resources.cpu_user_s, resources.cpu_kernel_s) {
+        line.push_str(&format!(
+            "  cpu {} user {} kernel",
+            human(user),
+            human(kernel)
+        ));
+    }
+    if let Some(age) = resources.sample_age_ms {
+        line.push_str(&format!("  sample {} old", human(age as f64 / 1000.0)));
+    }
+    if resources.stale {
+        line.push_str("  STALE");
+    }
+    line
+}
+
 /// What the user should be told about a gate admitted under a memory budget.
 fn memory_notice(check: &MemoryCheck) -> Option<String> {
     let notice = if check.budget_check == Check::SkippedFirstProject {
@@ -685,6 +731,7 @@ pub fn run(
         work_root: (request.work.is_none() && provider.is_none()).then_some(&planned_root),
         output: output.as_deref(),
         memory: Some(&memory),
+        refused: Cell::new(None),
     };
     let mut admission = admission::admit(
         &home,
@@ -695,12 +742,7 @@ pub fn run(
         cancel,
         &mut || state::new_run_id(KIND, started.0),
     )
-    .inspect_err(|failure| {
-        *refused = memory.checked.take().map(|check| AdmissionReport {
-            memory: Some(check),
-            ..admission::refusal_report(&failure.reason).unwrap_or_default()
-        });
-    })?;
+    .inspect_err(|_| *refused = admission_report(claims.refused.get(), memory.checked.take()))?;
     // The folder was looked at before it was reserved.
     if let Some(dir) = &request.work {
         check_work(dir, &source_top)?;
@@ -852,17 +894,15 @@ pub fn run(
         measured = Workload::Partial("interrupted".to_string());
     }
     // After the cleanup, whose processes are part of the tree, and while the place is held.
-    warnings.extend(monitor.and_then(|monitor| monitor.finish(measured)));
+    let (notice, resources) = monitor
+        .map(|monitor| monitor.finish(measured))
+        .unwrap_or_default();
+    warnings.extend(notice);
     admission.finished();
+    let (estimate_bytes, quality) = admission.estimate();
+    let resources = resources.map(|report| report.against(estimate_bytes, quality));
 
-    let report = reason.as_deref().and_then(admission::refusal_report);
-    let report = match checked {
-        Some(check) => Some(AdmissionReport {
-            memory: Some(check),
-            ..report.unwrap_or_default()
-        }),
-        None => report,
-    };
+    let report = admission_report(admission.refused(), checked);
     let envelope = Envelope {
         schema: contract::schema_id(KIND),
         tool_version: TOOL_VERSION.to_string(),
@@ -881,11 +921,15 @@ pub fn run(
     let envelope = GateEnvelope {
         envelope,
         progress: None,
+        resources,
         admission: report,
     };
     state::write_verdict(&files, &envelope)
         .map_err(|e| environment(format!("cannot write the verdict: {e}")))?;
-    let lines = capped_after_marker(marker, summary(&envelope.envelope, &files));
+    let lines = capped_after_marker(
+        marker,
+        summary(&envelope.envelope, envelope.resources.as_ref(), &files),
+    );
     let mut text = lines.join("\n");
     text.push('\n');
     let summary_written = contract::write_atomic(&files.summary(), text.as_bytes());
@@ -1711,7 +1755,11 @@ fn step_text(s: &Step) -> String {
     text
 }
 
-fn summary(e: &Envelope<GateResult>, files: &RunFiles) -> Vec<String> {
+fn summary(
+    e: &Envelope<GateResult>,
+    resources: Option<&ResourceReport>,
+    files: &RunFiles,
+) -> Vec<String> {
     let r = &e.result;
     let label = match e.verdict {
         contract::Verdict::Green => "GREEN",
@@ -1768,6 +1816,7 @@ fn summary(e: &Envelope<GateResult>, files: &RunFiles) -> Vec<String> {
         lines.push(text);
     }
     lines.extend(failure_lines(r));
+    lines.extend(resources.map(memory_line));
     if let Some(reason) = &e.reason {
         lines.push(format!("error  {reason}"));
     }
@@ -1859,7 +1908,12 @@ fn exit_code(code: u64) -> ExitCode {
 }
 
 /// A truncation hides finished steps first, and counts the running ones it cannot show.
-fn running_lines(head: String, running: Option<&GateRunning>, verdict: String) -> Vec<String> {
+fn running_lines(
+    head: String,
+    running: Option<&GateRunning>,
+    resources: Option<&ResourceReport>,
+    verdict: String,
+) -> Vec<String> {
     let mut lines = vec![head];
     let mut tail = Vec::new();
     if let Some(running) = running {
@@ -1873,8 +1927,10 @@ fn running_lines(head: String, running: Option<&GateRunning>, verdict: String) -
                 .iter()
                 .map(|step| format!("RUN {} {}", step.name, human(step.elapsed_s as f64))),
         );
-        // The head, the verdict, the budget and the line standing for the finished steps.
+        // The head, the verdict, the memory, the budget and the line standing for the
+        // finished steps.
         let others = 2
+            + usize::from(resources.is_some())
             + usize::from(running.budget_left_s.is_some())
             + usize::from(!running.steps.is_empty());
         let room = SUMMARY_LINES - others;
@@ -1887,10 +1943,94 @@ fn running_lines(head: String, running: Option<&GateRunning>, verdict: String) -
             tail.push(format!("budget {} left of timeout_min", human(left as f64)));
         }
     }
+    // Ahead of the running steps, which stay next to the budget and the verdict.
+    if let Some(resources) = resources {
+        tail.insert(0, memory_line(resources));
+    }
     tail.push(verdict);
     let kept = tail.len();
     lines.extend(tail);
     contract::cap_keeping_tail(contract::single_lines(lines), kept)
+}
+
+/// The gates of a state directory, within the summary cap.
+pub(crate) fn home_lines(state: &HomeState) -> Vec<String> {
+    let budget = match state.budget_percent {
+        Some(percent) => format!("budget {} ({percent}%)", mib(state.budget_bytes)),
+        None => "no budget".to_string(),
+    };
+    let mut lines = vec![
+        format!(
+            "dokimasia gate status  {} of {} places taken in this state directory",
+            state.active_count, state.max_parallel
+        ),
+        format!(
+            "committed memory  reserved {}, {budget}; physical available {}",
+            mib(Some(state.reserved_bytes)),
+            mib(state.physical_available_bytes)
+        ),
+        format!(
+            "without estimate {}, without usable sample {}, unknown owner {}",
+            state.unmeasured_active, state.missing_snapshot_active, state.unknown_owner_count
+        ),
+    ];
+    let room = SUMMARY_LINES - lines.len();
+    let shown = if state.gates.len() > room {
+        room - 1
+    } else {
+        state.gates.len()
+    };
+    lines.extend(state.gates.iter().take(shown).map(|gate| {
+        let owner = match gate.owner_state {
+            admission::OwnerState::Alive => "alive",
+            admission::OwnerState::Unknown => "owner unknown",
+        };
+        let sample = match &gate.resources {
+            None => "no sample".to_string(),
+            Some(report) => {
+                let age = report.sample_age_ms.map(|age| human(age as f64 / 1000.0));
+                let stale = if report.stale { " STALE" } else { "" };
+                format!(
+                    "sample {} old{stale}",
+                    age.unwrap_or_else(|| "unknown".to_string())
+                )
+            }
+        };
+        format!(
+            "{}  pid {}  {owner}  estimate {}  peak {}  {sample}",
+            gate.run_id,
+            gate.pid,
+            mib(gate.estimate_bytes),
+            mib(gate.observed_peak_bytes)
+        )
+    }));
+    let hidden = state.gates.len() - shown;
+    if hidden > 0 {
+        lines.push(format!("... {hidden} more gates (see --json)"));
+    }
+    contract::single_lines(lines)
+}
+
+/// `gate status` without a run: the gates of the state directory and what they hold.
+pub fn home_status() -> Result<(HomeState, Vec<String>, ExitCode), Failure> {
+    let home = state::home()?;
+    let user = user_config::load(&home)?
+        .map(|loaded| loaded.config)
+        .unwrap_or_default();
+    let state = admission::inspect(
+        &home,
+        user.places(),
+        user.memory_budget_percent(),
+        &resources::physical_memory,
+        state::unix_ms(SystemTime::now()),
+    )?;
+    let code = if state.gates.is_empty() {
+        ExitCode::Green
+    } else {
+        ExitCode::Busy
+    };
+    let lines = home_lines(&state);
+    Ok((state, lines, code))
 }
 
 /// Current state or final summary of a run, read back from `runs/`; a run whose process
@@ -1917,7 +2057,9 @@ pub fn status(run_id: &str, json: Option<&Path>) -> Result<ExitCode, Failure> {
             st.pid, st.started_at
         );
         let verdict = format!("verdict  {}", files.verdict().display());
-        for line in running_lines(head, running.as_ref(), verdict) {
+        let (admitted, resources) =
+            admission::running_report(&home, run_id, state::unix_ms(SystemTime::now()));
+        for line in running_lines(head, running.as_ref(), resources.as_ref(), verdict) {
             println!("{line}");
         }
         if let Some(path) = json {
@@ -1948,7 +2090,8 @@ pub fn status(run_id: &str, json: Option<&Path>) -> Result<ExitCode, Failure> {
             let pending = GateEnvelope {
                 envelope,
                 progress: running,
-                admission: admission::running_report(&home, run_id),
+                resources,
+                admission: admitted,
             };
             admission::publish_json(path, Publisher::Other, &pending)?;
         }
@@ -2166,7 +2309,12 @@ mod tests {
             ),
             budget_left_s: Some(60),
         };
-        running_lines("head".to_string(), Some(&running), "verdict".to_string())
+        running_lines(
+            "head".to_string(),
+            Some(&running),
+            None,
+            "verdict".to_string(),
+        )
     }
 
     fn running(lines: &[String]) -> usize {
@@ -2897,7 +3045,7 @@ mod tests {
         };
         let files = RunFiles::new(Path::new("runs"), "run");
 
-        let capped = capped_after_marker("marker".into(), summary(&envelope, &files));
+        let capped = capped_after_marker("marker".into(), summary(&envelope, None, &files));
 
         assert_eq!(capped.len(), SUMMARY_LINES - 1);
         assert!(
@@ -3119,6 +3267,61 @@ mod tests {
                 .unwrap()
                 .fingerprint(),
             fingerprint_as(&gate_step("a", ""), BaselineMode::None)
+        );
+    }
+
+    #[test]
+    fn a_home_view_too_long_counts_the_gates_it_hides_and_never_reads_unknown_as_zero() {
+        let gate = |index: usize| admission::ActiveGate {
+            run_id: format!("run-{index}"),
+            pid: 1,
+            owner_state: admission::OwnerState::Alive,
+            repository: PathBuf::from("/path/to/project"),
+            project_id: None,
+            profile_fingerprint: None,
+            estimate_bytes: None,
+            estimate_quality: None,
+            observed_peak_bytes: None,
+            reserved_bytes: None,
+            resources: None,
+        };
+        let state = HomeState {
+            scope: "home".to_string(),
+            max_parallel: 40,
+            active_count: 40,
+            unknown_owner_count: 0,
+            reserved_bytes: 0,
+            unmeasured_active: 40,
+            missing_snapshot_active: 40,
+            budget_percent: None,
+            budget_bytes: None,
+            physical_total_bytes: None,
+            physical_available_bytes: None,
+            backend: "windows_job".to_string(),
+            memory_metric: "windows_job_commit".to_string(),
+            telemetry_status: gate_memory::Telemetry::Unavailable,
+            gates: (0..40).map(gate).collect(),
+        };
+
+        let lines = home_lines(&state);
+        assert_eq!(lines.len(), SUMMARY_LINES, "{lines:?}");
+        let shown = lines.iter().filter(|line| line.starts_with("run-")).count();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(&format!("{} more", 40 - shown))),
+            "{lines:?}"
+        );
+        assert!(lines[0].contains("40 of 40"), "{lines:?}");
+        let first = lines
+            .iter()
+            .find(|line| line.starts_with("run-0 "))
+            .unwrap();
+        assert!(first.contains("estimate unknown"), "{first}");
+        assert!(first.contains("peak unknown"), "{first}");
+        assert!(
+            lines.iter().any(|line| line.contains("available unknown")),
+            "{lines:?}"
         );
     }
 }

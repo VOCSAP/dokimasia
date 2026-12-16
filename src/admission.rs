@@ -3,14 +3,14 @@
 //! same work directory or `--json` file, and every other writer of a `--json` file goes
 //! through `publish`, which writes nowhere a gate holds.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::num::NonZeroU32;
 use std::path::{self, Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -19,12 +19,15 @@ use sha2::{Digest, Sha256};
 
 use crate::config;
 use crate::contract::{self, ExitCode, Failure};
-use crate::gate_memory::{self, Active, Check, Decision, MemoryCheck, Reason};
-use crate::gate_monitor;
+use crate::gate_memory::{
+    self, Active, Check, Decision, Estimate, MemoryCheck, Quality, Reason, ResourceReport,
+    Telemetry, mib,
+};
+use crate::gate_monitor::{self, Sidecar};
 use crate::lock::{self, Lock};
 use crate::resources::PhysicalMemory;
 use crate::runner::Cancel;
-use crate::state::{self, RunFiles};
+use crate::state::{self, Liveness, RunFiles};
 use crate::temp;
 
 const POLL: Duration = Duration::from_millis(200);
@@ -131,13 +134,196 @@ pub fn refusal_report(reason: &str) -> Option<AdmissionReport> {
     })
 }
 
-/// The report of the running gate `run_id`, once its place is recorded.
-pub fn running_report(home: &Path, run_id: &str) -> Option<AdmissionReport> {
-    let holder = read_place(&entry(&gates(home), run_id)).ok().flatten()?;
-    Some(AdmissionReport {
+/// What the running gate `run_id` was admitted with and what it has published, once its place
+/// is recorded.
+pub fn running_report(
+    home: &Path,
+    run_id: &str,
+    now_unix_ms: u64,
+) -> (Option<AdmissionReport>, Option<ResourceReport>) {
+    let Some(holder) = read_place(&entry(&gates(home), run_id)).ok().flatten() else {
+        return (None, None);
+    };
+    let resources = sample_of(home, &holder).map(|sample| {
+        sample
+            .report(now_unix_ms)
+            .against(holder.estimate_bytes, holder.estimate_quality)
+    });
+    let admission = AdmissionReport {
         reason_code: None,
         repository: Some(holder.common_dir),
-        memory: None,
+        memory: holder.memory,
+    };
+    (Some(admission), resources)
+}
+
+/// The sample of the gate holding `holder`: of its process, and of the profile it was admitted
+/// on.
+fn sample_of(home: &Path, holder: &Holder) -> Option<Sidecar> {
+    gate_monitor::published(home, &holder.run_id, holder.pid, holder.process_created).filter(
+        |sample| {
+            let of = |recorded: &Option<String>, sampled: &str| {
+                recorded.as_deref().is_none_or(|value| value == sampled)
+            };
+            of(&holder.project_id, &sample.subject.project_id)
+                && of(&holder.plan, &sample.subject.plan)
+        },
+    )
+}
+
+/// What a place and its sample count for against the budget.
+fn active(holder: &Holder, sample: Option<&Sidecar>, now_unix_ms: u64) -> Active {
+    Active {
+        estimate_bytes: holder.estimate_bytes,
+        observed_peak_bytes: sample.and_then(|sample| sample.peak_bytes),
+        snapshot_missing: !sample.is_some_and(|sample| sample.usable(now_unix_ms)),
+    }
+}
+
+/// The gates of one state directory, as one reading of its places and samples found them.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct HomeState {
+    /// Always `home`: the gates of other state directories are not seen.
+    pub scope: String,
+    pub max_parallel: u32,
+    pub active_count: u32,
+    /// Places whose owner cannot be told alive or gone.
+    pub unknown_owner_count: u32,
+    /// Sum of the known reservations.
+    pub reserved_bytes: u64,
+    /// Gates admitted without an estimate.
+    pub unmeasured_active: u32,
+    /// Gates whose sample is missing, stale or failed.
+    pub missing_snapshot_active: u32,
+    pub budget_percent: Option<u8>,
+    pub budget_bytes: Option<u64>,
+    pub physical_total_bytes: Option<u64>,
+    pub physical_available_bytes: Option<u64>,
+    pub backend: String,
+    pub memory_metric: String,
+    pub telemetry_status: Telemetry,
+    pub gates: Vec<ActiveGate>,
+}
+
+/// Whether the process that holds a place can be told alive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerState {
+    Alive,
+    Unknown,
+}
+
+/// A gate that holds a place.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct ActiveGate {
+    pub run_id: String,
+    pub pid: u32,
+    pub owner_state: OwnerState,
+    pub repository: PathBuf,
+    pub project_id: Option<String>,
+    pub profile_fingerprint: Option<String>,
+    pub estimate_bytes: Option<u64>,
+    pub estimate_quality: Option<Quality>,
+    pub observed_peak_bytes: Option<u64>,
+    /// The larger of the estimate and the peak; `None` while neither is known.
+    pub reserved_bytes: Option<u64>,
+    /// `None` when the gate has published no sample of its own.
+    pub resources: Option<ResourceReport>,
+}
+
+/// Reads the places of `home` and their samples under the admission transaction, removing
+/// nothing. A place that cannot be read is an error.
+pub fn inspect(
+    home: &Path,
+    places: NonZeroU32,
+    budget_percent: Option<u8>,
+    physical: &dyn Fn() -> Result<PhysicalMemory, String>,
+    now_unix_ms: u64,
+) -> Result<HomeState, Failure> {
+    let mut found = Vec::new();
+    // A home with no admission folder holds no place, and none is made to look.
+    let _transaction = if home.join("admission").exists() {
+        refuse_lock_in_source(home)?;
+        let transaction = publication_transaction(home)?;
+        if COUNTED || lock::held_exclusively(home, GATE) {
+            for path in entries(&gates(home))? {
+                let Some(holder) = read_place(&path)? else {
+                    continue;
+                };
+                let owner =
+                    match COUNTED.then(|| state::liveness(holder.pid, holder.process_created)) {
+                        Some(Liveness::Dead) => continue,
+                        Some(Liveness::Unknown) => OwnerState::Unknown,
+                        Some(Liveness::Alive) | None => OwnerState::Alive,
+                    };
+                let sample = sample_of(home, &holder);
+                found.push((holder, owner, sample));
+            }
+        }
+        Some(transaction)
+    } else {
+        None
+    };
+    found.sort_by(|a, b| a.0.run_id.cmp(&b.0.run_id));
+
+    let memory = physical().ok();
+    let counted: Vec<Active> = found
+        .iter()
+        .map(|(holder, _, sample)| active(holder, sample.as_ref(), now_unix_ms))
+        .collect();
+    let held = gate_memory::totals(&counted);
+    let count = |len: usize| u32::try_from(len).unwrap_or(u32::MAX);
+    let gates = found
+        .into_iter()
+        .zip(&counted)
+        .map(|((holder, owner_state, sample), counted)| ActiveGate {
+            run_id: holder.run_id,
+            pid: holder.pid,
+            owner_state,
+            repository: holder.common_dir,
+            project_id: holder.project_id,
+            profile_fingerprint: holder.plan,
+            estimate_bytes: holder.estimate_bytes,
+            estimate_quality: holder.estimate_quality,
+            observed_peak_bytes: counted.observed_peak_bytes,
+            reserved_bytes: counted.reserved(),
+            resources: sample.map(|sample| {
+                sample
+                    .report(now_unix_ms)
+                    .against(holder.estimate_bytes, holder.estimate_quality)
+            }),
+        })
+        .collect::<Vec<_>>();
+    let unknown = gates
+        .iter()
+        .filter(|gate| gate.owner_state == OwnerState::Unknown)
+        .count();
+    Ok(HomeState {
+        scope: "home".to_string(),
+        max_parallel: places.get(),
+        active_count: count(gates.len()),
+        unknown_owner_count: count(unknown),
+        reserved_bytes: held.reserved_bytes,
+        unmeasured_active: held.unmeasured_active,
+        missing_snapshot_active: held.missing_snapshot_active,
+        budget_percent,
+        budget_bytes: memory
+            .zip(budget_percent)
+            .map(|(memory, percent)| gate_memory::budget_bytes(memory.total_bytes, percent)),
+        physical_total_bytes: memory.map(|memory| memory.total_bytes),
+        physical_available_bytes: memory.map(|memory| memory.available_bytes),
+        backend: if COUNTED {
+            gate_memory::BACKEND.to_string()
+        } else {
+            "unsupported".to_string()
+        },
+        memory_metric: gate_memory::MEMORY_METRIC.to_string(),
+        telemetry_status: if memory.is_some() && held.missing_snapshot_active == 0 {
+            Telemetry::Ok
+        } else {
+            Telemetry::Unavailable
+        },
+        gates,
     })
 }
 
@@ -159,6 +345,12 @@ struct Holder {
     output: Option<PathBuf>,
     /// Committed memory reserved for the gate; `None` when its plan has no estimate.
     estimate_bytes: Option<u64>,
+    estimate_quality: Option<Quality>,
+    /// The profile the estimate was read from: project and plan fingerprint.
+    project_id: Option<String>,
+    plan: Option<String>,
+    /// What was compared to admit the gate, under a budget.
+    memory: Option<MemoryCheck>,
 }
 
 impl fmt::Display for Holder {
@@ -186,6 +378,8 @@ pub struct Claims<'a> {
     pub output: Option<&'a Path>,
     /// `None` reserves and compares no memory.
     pub memory: Option<&'a MemoryDemand<'a>>,
+    /// The code `admit` refused these claims with.
+    pub refused: Cell<Option<RefusalCode>>,
 }
 
 /// What the plan of a candidate gate is expected to take, and what it may.
@@ -209,6 +403,8 @@ pub struct Admission {
     /// When `--wait` ends, for whatever the gate still has to wait for.
     deadline: Instant,
     finished: bool,
+    /// The code `claim_work` refused with.
+    refused: Option<RefusalCode>,
     /// Held until the place is recorded, so no other gate counts the places without it.
     transaction: Option<Lock>,
     /// Shared between gates where places are counted; a build that takes it exclusively
@@ -225,6 +421,21 @@ impl Admission {
     /// Marks that the gate ran to its end and learned what it cost.
     pub fn finished(&mut self) {
         self.finished = true;
+    }
+
+    /// What was reserved for the gate, and how good that estimate is.
+    pub fn estimate(&self) -> (Option<u64>, Option<Quality>) {
+        (self.holder.estimate_bytes, self.holder.estimate_quality)
+    }
+
+    /// The code the gate was refused with after its admission.
+    pub fn refused(&self) -> Option<RefusalCode> {
+        self.refused
+    }
+
+    fn refuse(&mut self, code: RefusalCode, why: &str) -> Failure {
+        self.refused = Some(code);
+        code.refusal(why)
     }
 
     /// Records the place. Called once the run state exists, so that whoever is refused can
@@ -248,7 +459,7 @@ impl Admission {
             match transaction(&self.home, cancel)? {
                 Some(transaction) => break transaction,
                 None if Instant::now() >= self.deadline => {
-                    return Err(RefusalCode::Admission.refusal(BEING_ADMITTED));
+                    return Err(self.refuse(RefusalCode::Admission, BEING_ADMITTED));
                 }
                 None => thread::sleep(POLL),
             }
@@ -257,11 +468,11 @@ impl Admission {
         others.retain(|other| other.run_id != self.holder.run_id);
         let path = temp::resolved(found.path());
         if let Some((code, why)) = conflict(&others, Some(&path), None, None) {
-            return Err(code.refusal(&why));
+            return Err(self.refuse(code, &why));
         }
         if !held.is_unchanged() {
             let why = format!("{} is not the folder that was handed out", path.display());
-            return Err(RefusalCode::Work.refusal(&why));
+            return Err(self.refuse(RefusalCode::Work, &why));
         }
         let claimed = Holder {
             work: Some(path),
@@ -373,11 +584,15 @@ pub fn admit(
                 "interrupted while waiting to start a gate",
             ));
         }
+        let refused = |code: RefusalCode, why: String| {
+            claims.refused.set(Some(code));
+            Err(code.refusal(&why))
+        };
         match candidate.turn(cancel, next_run_id)? {
             Turn::Admitted(admission) => return Ok(admission),
-            Turn::Hopeless(code, why) => return Err(code.refusal(&why)),
+            Turn::Hopeless(code, why) => return refused(code, why),
             Turn::Refused(code, why) if Instant::now() >= candidate.deadline => {
-                return Err(code.refusal(&why));
+                return refused(code, why);
             }
             Turn::Refused(..) => thread::sleep(POLL),
         }
@@ -615,9 +830,9 @@ impl Candidate<'_> {
                 ),
             ));
         }
-        let estimate_bytes = match self.memory {
+        let estimate = match self.memory {
             Some(memory) => match self.reservation(memory, &live)? {
-                Ok(estimate) => estimate,
+                Ok(estimate) => Some(estimate),
                 Err(refused) => return Ok(refused),
             },
             None => None,
@@ -641,10 +856,17 @@ impl Candidate<'_> {
                 common_dir: self.common_dir.clone(),
                 work,
                 output: self.output.clone(),
-                estimate_bytes,
+                estimate_bytes: estimate.and_then(|estimate| estimate.bytes),
+                estimate_quality: estimate.map(|estimate| estimate.quality),
+                project_id: self.memory.map(|memory| memory.project_id.to_string()),
+                plan: self.memory.map(|memory| memory.plan.to_string()),
+                memory: self
+                    .memory
+                    .and_then(|memory| memory.checked.borrow().clone()),
             },
             deadline: self.deadline,
             finished: false,
+            refused: None,
             transaction: Some(transaction),
             _barrier: barrier,
             _repository: repository,
@@ -657,38 +879,25 @@ impl Candidate<'_> {
         &self,
         demand: &MemoryDemand,
         live: &[Holder],
-    ) -> Result<Result<Option<u64>, Turn>, Failure> {
+    ) -> Result<Result<Estimate, Turn>, Failure> {
         let profile = gate_memory::load(self.home, demand.project_id, demand.project_root);
         let Some(percent) = demand.budget_percent else {
             // Nothing is compared, so an unreadable profile only reserves nothing.
             let profile = profile.ok().flatten();
-            return Ok(Ok(
-                gate_memory::estimate(profile.as_ref(), demand.plan).bytes
-            ));
+            return Ok(Ok(gate_memory::estimate(profile.as_ref(), demand.plan)));
         };
         let estimate = gate_memory::estimate(profile?.as_ref(), demand.plan);
-        let active: Vec<Active> = live
+        let now = state::unix_ms(SystemTime::now());
+        let counted: Vec<Active> = live
             .iter()
-            .map(|holder| {
-                let (observed_peak_bytes, snapshot_missing) = gate_monitor::published(
-                    self.home,
-                    &holder.run_id,
-                    holder.pid,
-                    holder.process_created,
-                );
-                Active {
-                    estimate_bytes: holder.estimate_bytes,
-                    observed_peak_bytes,
-                    snapshot_missing,
-                }
-            })
+            .map(|holder| active(holder, sample_of(self.home, holder).as_ref(), now))
             .collect();
         let (decision, mut check) =
-            gate_memory::decide(Some(percent), estimate, &active, (demand.physical)());
+            gate_memory::decide(Some(percent), estimate, &counted, (demand.physical)());
         check.profile_fingerprint = Some(demand.plan.to_string());
         check.wait_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let refused = match decision {
-            Decision::Admit => Ok(estimate.bytes),
+            Decision::Admit => Ok(estimate),
             Decision::Refuse { reason, waitable } => {
                 let code = match reason {
                     Reason::Budget => RefusalCode::Budget,
@@ -716,7 +925,6 @@ impl Candidate<'_> {
 
 /// Why `check` refuses its candidate, in figures.
 fn shortfall(reason: Reason, waitable: bool, percent: u8, check: &MemoryCheck) -> String {
-    let mib = |bytes: Option<u64>| format!("{} MiB", bytes.unwrap_or_default() >> 20);
     let budget = format!(
         "the budget of {} ({percent}% of physical memory)",
         mib(check.budget_bytes)
@@ -1196,6 +1404,10 @@ mod tests {
                 work: None,
                 output: None,
                 estimate_bytes: None,
+                estimate_quality: None,
+                project_id: None,
+                plan: None,
+                memory: None,
             };
             contract::write_json_atomic(&entry(gates, run_id), &holder).unwrap();
         }
@@ -1239,6 +1451,10 @@ mod tests {
             work: None,
             output: None,
             estimate_bytes: None,
+            estimate_quality: None,
+            project_id: None,
+            plan: None,
+            memory: None,
         };
         contract::write_json_atomic(&entry(&gates, "unreadable"), &holder).unwrap();
 
@@ -1309,6 +1525,8 @@ mod tests {
     /// The admission of measured gates: a machine of 100 GiB of which a tenth is the budget.
     #[cfg(windows)]
     mod memory {
+        use std::time::SystemTime;
+
         use super::*;
         use crate::gate_memory::{self, Check, Observation, ProjectProfile, Telemetry};
         use crate::gate_monitor::{Sidecar, Subject};
@@ -1400,19 +1618,24 @@ mod tests {
             demand.checked.borrow().clone().expect("a memory check")
         }
 
-        /// The sample the monitor of `gate` would publish.
+        fn now_ms() -> u64 {
+            state::unix_ms(SystemTime::now())
+        }
+
+        /// The sample the monitor of `gate` would publish now.
         fn sample(gate: &Admission, peak_bytes: Option<u64>) -> Sidecar {
             Sidecar {
                 run_id: gate.holder.run_id.clone(),
                 pid: gate.holder.pid,
                 process_created: gate.holder.process_created,
                 subject: Subject {
-                    project_id: String::new(),
+                    project_id: gate.holder.project_id.clone().unwrap_or_default(),
                     root: String::new(),
                     plan: "plan".to_string(),
                 },
                 sequence: 1,
                 sampled_at: "2030-01-01T00:00:00Z".to_string(),
+                sampled_unix_ms: now_ms(),
                 pending: peak_bytes.is_none(),
                 duration_s: 1.0,
                 peak_bytes,
@@ -1774,6 +1997,149 @@ mod tests {
 
             write(created.map(|stamp| stamp + 1));
             assert!(places(&gates, true).unwrap().is_empty());
+        }
+
+        /// What a measured candidate meets beside a gate that published `sample`.
+        fn beside(
+            name: &str,
+            change: impl FnOnce(&mut Sidecar),
+        ) -> (Result<(), Failure>, MemoryCheck) {
+            let home = home(name);
+            let first = project(&home, &format!("{name}-a"), Some(2 * GIB));
+            let second = project(&home, &format!("{name}-b"), Some(2 * GIB));
+            let mut held = ask(&home, "first", &demand(&first, &roomy), None).unwrap();
+            start(&home, &mut held, Some(3 * GIB));
+            let mut published = sample(&held, Some(3 * GIB));
+            change(&mut published);
+            publish(&home, "first", &published);
+
+            let candidate = demand(&second, &roomy);
+            let asked = ask(&home, "second", &candidate, None).map(drop);
+            (asked, checked(&candidate))
+        }
+
+        fn assert_unusable((asked, check): (Result<(), Failure>, MemoryCheck)) {
+            let refused = asked.unwrap_err();
+            assert_eq!(refused.code, ExitCode::Environment, "{}", refused.reason);
+            assert_eq!(check.missing_snapshot_active, 1, "{check:?}");
+            assert_eq!(check.telemetry_status, Telemetry::Unavailable);
+        }
+
+        #[test]
+        fn a_counter_that_never_answers_once_commands_run_is_missing_telemetry() {
+            assert_unusable(beside("dead-counter", |sample| {
+                *sample = Sidecar {
+                    peak_bytes: None,
+                    cpu_user_s: None,
+                    cpu_kernel_s: None,
+                    unavailable: Some("QueryInformationJobObject failed".to_string()),
+                    ..sample.clone()
+                };
+            }));
+        }
+
+        #[test]
+        fn a_sample_too_old_or_dated_ahead_is_not_taken_for_fresh() {
+            for (name, sampled) in [("old", now_ms() - 60_000), ("ahead", now_ms() + 60_000)] {
+                let (asked, check) = beside(name, |sample| sample.sampled_unix_ms = sampled);
+                // Its peak still counts: only its freshness is in doubt.
+                assert_eq!(check.reserved_bytes, 3 * GIB, "{check:?}");
+                assert_unusable((asked, check));
+            }
+            let (asked, check) = beside("recent", |sample| sample.sampled_unix_ms -= 2_000);
+            assert!(asked.is_ok(), "{:?}", asked.err().map(|f| f.reason));
+            assert_eq!(check.missing_snapshot_active, 0);
+        }
+
+        #[test]
+        fn a_sample_of_another_profile_than_the_place_holds_is_not_counted_as_its_own() {
+            assert_unusable(beside("other-plan", |sample| {
+                sample.subject.plan = "another".to_string();
+            }));
+        }
+
+        #[test]
+        fn the_place_records_the_profile_it_was_admitted_on() {
+            let home = home("profile-key");
+            let known = project(&home, "profile-key-a", Some(GIB));
+            let mut held = ask(&home, "first", &demand(&known, &roomy), None).unwrap();
+            start(&home, &mut held, None);
+
+            let written = fs::read(entry(&gates(&home), "first")).unwrap();
+            let written: Value = serde_json::from_slice(&written).unwrap();
+            assert_eq!(written["project_id"], known.id.as_str());
+            assert_eq!(written["plan"], "plan");
+            assert_eq!(written["estimate_quality"], "complete");
+            assert_eq!(written["memory"]["budget_check"], "passed");
+        }
+
+        #[test]
+        fn the_home_view_counts_what_admission_counts_and_removes_nothing() {
+            let home = home("view");
+            let known = project(&home, "view-a", Some(2 * GIB));
+            let new = project(&home, "view-b", None);
+            let mut first = ask(&home, "first", &demand(&known, &roomy), None).unwrap();
+            start(&home, &mut first, Some(3 * GIB));
+            let mut second = ask(&home, "second", &demand(&new, &roomy), None).unwrap();
+            start(&home, &mut second, None);
+            let gone = Holder {
+                run_id: "gone".to_string(),
+                process_created: first.holder.process_created.map(|stamp| stamp + 1),
+                ..first.holder.clone()
+            };
+            contract::write_json_atomic(&entry(&gates(&home), "gone"), &gone).unwrap();
+
+            let places = NonZeroU32::new(4).unwrap();
+            let view = inspect(&home, places, Some(10), &roomy, now_ms()).unwrap();
+            assert!(entry(&gates(&home), "gone").is_file());
+            assert_eq!(view.scope, "home");
+            assert_eq!((view.active_count, view.max_parallel), (2, 4));
+            assert_eq!(view.reserved_bytes, 3 * GIB);
+            assert_eq!(view.unmeasured_active, 1);
+            assert_eq!(view.missing_snapshot_active, 0);
+            assert_eq!(view.budget_bytes, Some(10 * GIB));
+            assert_eq!(view.telemetry_status, Telemetry::Ok);
+            let found = |run_id: &str| view.gates.iter().find(|g| g.run_id == run_id).unwrap();
+            let measured = found("first");
+            assert_eq!(measured.project_id.as_deref(), Some(known.id.as_str()));
+            assert_eq!(measured.estimate_bytes, Some(2 * GIB));
+            assert_eq!(measured.observed_peak_bytes, Some(3 * GIB));
+            assert_eq!(measured.reserved_bytes, Some(3 * GIB));
+            let report = measured.resources.as_ref().unwrap();
+            assert!(!report.stale);
+            assert_eq!(report.over_estimate_bytes, Some(GIB));
+            let unmeasured = found("second");
+            assert_eq!(unmeasured.reserved_bytes, None);
+            assert_eq!(unmeasured.estimate_bytes, None);
+
+            let later = inspect(&home, places, None, &roomy, now_ms() + 60_000).unwrap();
+            assert_eq!(later.budget_bytes, None);
+            assert_eq!(later.missing_snapshot_active, 2);
+            assert!(
+                later
+                    .gates
+                    .iter()
+                    .all(|g| g.resources.as_ref().unwrap().stale)
+            );
+        }
+
+        #[test]
+        fn a_view_of_places_that_cannot_be_read_is_an_error() {
+            let home = home("view-unreadable");
+            let gates = gates(&home);
+            fs::create_dir_all(&gates).unwrap();
+            let unknown = entry(&gates, "r");
+            fs::write(&unknown, r#"{"protocol_version":99,"run_id":"r"}"#).unwrap();
+
+            let places = NonZeroU32::new(1).unwrap();
+            let refused = inspect(&home, places, None, &roomy, now_ms()).unwrap_err();
+            assert_eq!(refused.code, ExitCode::Environment);
+            assert!(
+                refused.reason.contains("protocol_version 99"),
+                "{}",
+                refused.reason
+            );
+            assert!(unknown.is_file());
         }
     }
 }

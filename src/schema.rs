@@ -1,6 +1,7 @@
 use schemars::{JsonSchema, Schema, schema_for};
 use serde_json::{Value, json};
 
+use crate::admission::HomeState;
 use crate::affected::AffectedResult;
 use crate::ci::CiResult;
 use crate::config::Config;
@@ -21,6 +22,7 @@ pub const TARGETS: &[&str] = &[
     "lot-check",
     "doctor",
     "gate",
+    "gate-status",
     "mutate",
     "mirror-drop",
     "mirror-list",
@@ -39,6 +41,7 @@ pub fn schema_for(target: &str) -> Result<Value, Failure> {
         "lot-check" => envelope::<LotCheckResult>(target),
         "doctor" => envelope::<Report>(target),
         "gate" => nullable_result(pinned(schema_for!(GateEnvelope<GateResult>), target)),
+        "gate-status" => nullable_result(envelope::<HomeState>(target)),
         "ci" => envelope::<CiResult>(target),
         "mutate" => envelope::<MutateResult>(target),
         "mirror-drop" => envelope::<DropResult>(target),

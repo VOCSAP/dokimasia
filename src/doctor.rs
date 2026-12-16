@@ -7,9 +7,12 @@ use std::time::Duration;
 use schemars::JsonSchema;
 use serde::Serialize;
 
+use crate::admission::HomeState;
 use crate::config::{self, Config};
 use crate::contract::{ExitCode, Failure, TOOL_VERSION};
+use crate::gate_memory::{self, Active, Decision, Estimate, Reason, mib};
 use crate::mirror::ListResult;
+use crate::resources::PhysicalMemory;
 use crate::runner;
 use crate::state::{LogKind, RunFiles};
 use crate::user_config::{self, Scratch};
@@ -23,9 +26,12 @@ pub struct Check {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct Report {
     pub checks: Vec<Check>,
+    /// The gates of the state directory, when it could be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate_admission: Option<HomeState>,
     /// A config file that does not parse is a usage error, whatever the other checks say.
     #[serde(skip)]
     pub invalid_config: bool,
@@ -132,7 +138,152 @@ pub fn run(
     }
     Report {
         checks,
+        gate_admission: None,
         invalid_config,
+    }
+}
+
+/// Adds what an admission would meet now: the places of the state directory as `inspected`,
+/// and, for a measured project, the estimate of its plan under the memory budget.
+pub fn gate_admission(
+    report: &mut Report,
+    inspected: Result<HomeState, Failure>,
+    estimate: Option<Result<Estimate, Failure>>,
+) {
+    let state = match inspected {
+        Ok(state) => state,
+        // Another gate being admitted at that instant says nothing of the installation.
+        Err(failure) if failure.code == ExitCode::Busy => {
+            report
+                .checks
+                .push(warning("gate admission", failure.reason));
+            return;
+        }
+        Err(failure) => {
+            report
+                .checks
+                .push(check("gate admission", false, failure.reason));
+            return;
+        }
+    };
+    let mut places = format!(
+        "{} of {} places taken, {} committed memory reserved",
+        state.active_count,
+        state.max_parallel,
+        mib(Some(state.reserved_bytes))
+    );
+    let unsure = state.missing_snapshot_active > 0 || state.unknown_owner_count > 0;
+    if unsure {
+        places.push_str(&format!(
+            "; {} without a usable memory sample, {} of an unknown owner",
+            state.missing_snapshot_active, state.unknown_owner_count
+        ));
+    }
+    report.checks.push(Check {
+        warn: unsure,
+        ..check("gate admission", true, places)
+    });
+    report.checks.push(memory_budget(&state));
+    if let Some(estimate) = estimate {
+        report.checks.push(memory_profile(&state, estimate));
+    }
+    report.gate_admission = Some(state);
+}
+
+fn memory_budget(state: &HomeState) -> Check {
+    const NAME: &str = "memory budget";
+    let Some(percent) = state.budget_percent else {
+        return check(
+            NAME,
+            true,
+            "off: set gate.memory_budget_percent to refuse what would not fit",
+        );
+    };
+    if state.backend != gate_memory::BACKEND {
+        return check(
+            NAME,
+            false,
+            "gate.memory_budget_percent needs Windows, where the memory of a gate is counted",
+        );
+    }
+    let full = state
+        .budget_bytes
+        .is_none_or(|budget| state.reserved_bytes >= budget);
+    let detail = format!(
+        "{percent}% = {}, {} reserved, {} of physical memory available",
+        mib(state.budget_bytes),
+        mib(Some(state.reserved_bytes)),
+        mib(state.physical_available_bytes)
+    );
+    Check {
+        warn: full,
+        ..check(NAME, true, detail)
+    }
+}
+
+/// What an admission of this project would be told now, by the same policy.
+fn memory_profile(state: &HomeState, estimate: Result<Estimate, Failure>) -> Check {
+    const NAME: &str = "memory profile";
+    let estimate = match estimate {
+        Ok(estimate) => estimate,
+        // Without a budget the profile refuses nothing.
+        Err(failure) if state.budget_percent.is_none() => return warning(NAME, failure.reason),
+        Err(failure) => return check(NAME, false, failure.reason),
+    };
+    let Some(bytes) = estimate.bytes else {
+        return match state.budget_percent {
+            Some(_) => warning(NAME, "first measurement: nothing will be compared"),
+            None => check(NAME, true, "no run of this project measured yet"),
+        };
+    };
+    let quality = serde_json::to_value(estimate.quality).unwrap_or_default();
+    let expected = format!(
+        "{} expected ({})",
+        mib(Some(bytes)),
+        quality.as_str().unwrap_or_default()
+    );
+    let Some(percent) = state.budget_percent else {
+        return check(NAME, true, expected);
+    };
+    if state.missing_snapshot_active > 0 {
+        return warning(
+            NAME,
+            format!("{expected}; a gate would be refused now: telemetry"),
+        );
+    }
+    let active: Vec<Active> = state
+        .gates
+        .iter()
+        .map(|gate| Active {
+            estimate_bytes: gate.estimate_bytes,
+            observed_peak_bytes: gate.observed_peak_bytes,
+            snapshot_missing: false,
+        })
+        .collect();
+    let memory = state
+        .physical_total_bytes
+        .zip(state.physical_available_bytes)
+        .map(|(total_bytes, available_bytes)| PhysicalMemory {
+            total_bytes,
+            available_bytes,
+        })
+        .ok_or_else(|| "physical memory is not measured".to_string());
+    match gate_memory::decide(Some(percent), estimate, &active, memory).0 {
+        Decision::Admit => check(NAME, true, expected),
+        Decision::Refuse { reason, .. } => {
+            let code = match reason {
+                Reason::Budget => "budget",
+                Reason::Oom => "oom",
+            };
+            warning(
+                NAME,
+                format!("{expected}; a gate would be refused now: {code}"),
+            )
+        }
+        Decision::Unavailable { why } => warning(
+            NAME,
+            format!("{expected}; a gate would be refused now: {why}"),
+        ),
     }
 }
 
@@ -371,6 +522,8 @@ impl Probe for SystemProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::admission::{ActiveGate, OwnerState};
+    use crate::gate_memory::{Quality, Telemetry};
     use std::collections::HashMap;
 
     struct FakeProbe {
@@ -643,5 +796,117 @@ mod tests {
         let r = run(Ok(Some(&project)), &absent(), &fake(&[], vec![]));
         assert!(!by_name(&r, "version").ok);
         assert_eq!(r.exit_code(), ExitCode::Environment);
+    }
+
+    const GIB: u64 = 1 << 30;
+
+    /// A machine of 100 GiB, a tenth of it the budget, holding one gate of `reserved` bytes.
+    fn holding(budget_percent: Option<u8>, reserved: u64) -> HomeState {
+        HomeState {
+            scope: "home".to_string(),
+            max_parallel: 2,
+            active_count: 1,
+            unknown_owner_count: 0,
+            reserved_bytes: reserved,
+            unmeasured_active: 0,
+            missing_snapshot_active: 0,
+            budget_percent,
+            budget_bytes: budget_percent.map(|_| 10 * GIB),
+            physical_total_bytes: Some(100 * GIB),
+            physical_available_bytes: Some(50 * GIB),
+            backend: "windows_job".to_string(),
+            memory_metric: "windows_job_commit".to_string(),
+            telemetry_status: Telemetry::Ok,
+            gates: vec![ActiveGate {
+                run_id: "r".to_string(),
+                pid: 1,
+                owner_state: OwnerState::Alive,
+                repository: PathBuf::from("/path/to/project"),
+                project_id: None,
+                profile_fingerprint: None,
+                estimate_bytes: Some(reserved),
+                estimate_quality: Some(Quality::Complete),
+                observed_peak_bytes: None,
+                reserved_bytes: Some(reserved),
+                resources: None,
+            }],
+        }
+    }
+
+    fn admission_report(
+        inspected: Result<HomeState, Failure>,
+        estimate: Option<Result<Estimate, Failure>>,
+    ) -> Report {
+        let mut report = run(Ok(None), &absent(), &fake(&[], vec![]));
+        report.checks.clear();
+        gate_admission(&mut report, inspected, estimate);
+        report
+    }
+
+    fn measured(bytes: u64) -> Option<Result<Estimate, Failure>> {
+        Some(Ok(Estimate {
+            bytes: Some(bytes),
+            quality: Quality::Complete,
+        }))
+    }
+
+    #[test]
+    fn a_full_budget_or_a_first_measurement_warns_and_fails_nothing() {
+        let state = holding(Some(10), 6 * GIB);
+        let fits = admission_report(Ok(state.clone()), measured(4 * GIB));
+        assert_eq!(fits.gate_admission, Some(state.clone()));
+        for name in ["gate admission", "memory budget", "memory profile"] {
+            let found = by_name(&fits, name);
+            assert!(found.ok && !found.warn, "{found:?}");
+        }
+        assert!(
+            by_name(&fits, "memory budget").detail.contains("6144 MiB"),
+            "{:?}",
+            fits.checks
+        );
+
+        let over = admission_report(Ok(state.clone()), measured(5 * GIB));
+        let profile = by_name(&over, "memory profile");
+        assert!(profile.ok && profile.warn, "{profile:?}");
+        assert!(profile.detail.contains("budget"), "{profile:?}");
+
+        let full = admission_report(Ok(holding(Some(10), 10 * GIB)), None);
+        let budget = by_name(&full, "memory budget");
+        assert!(budget.ok && budget.warn, "{budget:?}");
+
+        let unknown = Some(Ok(Estimate {
+            bytes: None,
+            quality: Quality::Unmeasured,
+        }));
+        let first = admission_report(Ok(state), unknown);
+        let profile = by_name(&first, "memory profile");
+        assert!(profile.ok && profile.warn, "{profile:?}");
+        assert!(profile.detail.contains("first measurement"), "{profile:?}");
+    }
+
+    #[test]
+    fn an_unreadable_registry_or_profile_fails_only_what_needs_it() {
+        let broken = |why: &str| Failure::new(ExitCode::Environment, why);
+        let registry = admission_report(Err(broken("protocol_version 9")), None);
+        let found = by_name(&registry, "gate admission");
+        assert!(
+            !found.ok && found.detail.contains("protocol_version 9"),
+            "{found:?}"
+        );
+        assert_eq!(registry.gate_admission, None);
+        assert_eq!(registry.exit_code(), ExitCode::Environment);
+
+        let unreadable = || Some(Err(broken("memory profile: broken")));
+        let budgeted = admission_report(Ok(holding(Some(10), GIB)), unreadable());
+        assert!(!by_name(&budgeted, "memory profile").ok);
+        let free = admission_report(Ok(holding(None, GIB)), unreadable());
+        let profile = by_name(&free, "memory profile");
+        assert!(profile.ok && profile.warn, "{profile:?}");
+        let budget = by_name(&free, "memory budget");
+        assert!(budget.ok && !budget.warn, "{budget:?}");
+        assert!(
+            budget.detail.contains("memory_budget_percent"),
+            "{budget:?}"
+        );
     }
 }

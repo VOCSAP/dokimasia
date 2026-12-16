@@ -2,6 +2,20 @@
 
 All notable changes to Dokimasia are documented in this file.
 
+## Unreleased
+
+### Added
+
+- `[gate] memory_budget_percent` in the user config: a gate is admitted only when the committed memory reserved by the running gates plus its own expected peak fits that share of the physical memory, and its expected peak fits the memory available. Windows only.
+- Every gate learns the committed memory peak and CPU of its process tree per project and plan, and reports them in `resources` of its verdict and of `gate status <run_id>`.
+- `gate busy [budget]` and `gate busy [oom]` refusals with the figures compared in `admission.memory`. A gate that alone exceeds the budget is refused at once, even with `--wait`. A measure that cannot be read exits 3.
+- `dokimasia gate status` without a run id lists the running gates, their reservations and peaks. `dokimasia doctor` reports the same in `gate_admission`, and the new `gate-status` schema describes the first.
+
+### Changed
+
+- The admission protocol is now 2. A build of an earlier protocol and this one refuse each other's running places, so upgrade once the running gates have ended.
+- A sample of a gate that panicked or did not finish stays on disk and is learned as a partial run by a later admission.
+
 ## 0.2.0 - 2026-12-16
 
 ### Added
