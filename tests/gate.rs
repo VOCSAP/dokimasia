@@ -304,6 +304,7 @@ fn member(name: &str, group: &str) -> String {
     joined(step(name, &["exit", "0"]), group)
 }
 
+#[cfg(windows)]
 fn gate_of(steps: &[String]) -> String {
     format!("[gate]\nsteps = [{}]\n", steps.join(", "))
 }
@@ -455,6 +456,7 @@ fn each_member_of_a_group_gets_its_own_temp_dir() {
 }
 
 /// `path` with one separator, for a path a config wrote with `/`.
+#[cfg(windows)]
 fn canonical_text(path: &Path) -> String {
     path.to_string_lossy().replace('/', "\\")
 }
@@ -514,6 +516,7 @@ fn ctrl_c_stops_every_member_of_a_group_and_its_tree() {
     assert_eq!(common::survivors(&pids), Vec::<u32>::new());
 }
 
+#[cfg(windows)]
 #[test]
 fn only_the_members_of_a_group_of_several_steps_are_marked() {
     let bench = Bench::new(
