@@ -43,28 +43,48 @@ pub(super) fn run_wave(
     let mut broken = None;
     thread::scope(|scope| {
         let (done, ended) = mpsc::channel();
-        for (at, spec) in specs.iter().enumerate() {
-            if user.is_cancelled() {
-                break;
-            }
-            active.push(at);
-            if let Err(failure) = publish(&active, &members) {
-                broken = Some((UNRECORDED, failure));
-                active.pop();
-                break;
-            }
-            let (done, stop, execute) = (done.clone(), stop.clone(), &execute);
-            scope.spawn(move || {
-                let run = panic::catch_unwind(AssertUnwindSafe(|| execute(spec, &stop)));
-                let _ = done.send((at, run));
-            });
-        }
-        while !active.is_empty() {
+        let mut next = 0;
+        // `next` is published as running and not launched yet.
+        let mut announced = false;
+        loop {
             if user.is_cancelled() || broken.is_some() {
                 stop.cancel();
             }
-            let Ok((at, run)) = ended.recv_timeout(POLL) else {
-                continue;
+            let launching = next < specs.len() && !stop.is_cancelled();
+            if announced && !launching {
+                active.pop();
+                announced = false;
+            }
+            // The ends already queued are read before anything more is launched.
+            let (at, run) = match ended.try_recv() {
+                Ok(end) => end,
+                Err(_) if launching && !announced => {
+                    active.push(next);
+                    match publish(&active, &members) {
+                        Ok(()) => announced = true,
+                        Err(failure) => {
+                            broken = Some((UNRECORDED, failure));
+                            active.pop();
+                        }
+                    }
+                    continue;
+                }
+                Err(_) if launching => {
+                    let (done, stop, execute) = (done.clone(), stop.clone(), &execute);
+                    let (at, spec) = (next, &specs[next]);
+                    scope.spawn(move || {
+                        let run = panic::catch_unwind(AssertUnwindSafe(|| execute(spec, &stop)));
+                        let _ = done.send((at, run));
+                    });
+                    next += 1;
+                    announced = false;
+                    continue;
+                }
+                Err(_) if active.is_empty() => break,
+                Err(_) => match ended.recv_timeout(POLL) {
+                    Ok(end) => end,
+                    Err(_) => continue,
+                },
             };
             active.retain(|&running| running != at);
             match run {
@@ -91,8 +111,10 @@ pub(super) fn run_wave(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::ffi::OsString;
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread::sleep;
     use std::time::Instant;
@@ -278,6 +300,81 @@ mod tests {
             refuses_call(3),
         );
         assert_eq!(outcomes(&wave), ["Interrupted", "Exited { code: 0 }"]);
+        assert!(wave.broken.is_some());
+    }
+
+    /// Raises its flag as its thread ends, after all the thread ran.
+    struct AtThreadEnd(Arc<AtomicBool>);
+
+    impl Drop for AtThreadEnd {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    thread_local! {
+        static AT_THREAD_END: RefCell<Option<AtThreadEnd>> = const { RefCell::new(None) };
+    }
+
+    #[test]
+    fn a_cancellation_raised_by_a_publication_keeps_that_member_from_its_launch() {
+        let user = Cancel::new();
+        let second_ran = AtomicBool::new(false);
+        let wave = run_wave(
+            &[command("first"), command("second")],
+            &user,
+            |spec, stop| {
+                if spec.argv[0] == "second" {
+                    second_ran.store(true, Ordering::SeqCst);
+                }
+                until_stopped(stop)
+            },
+            |active, _| {
+                if active == [0, 1] {
+                    user.cancel();
+                }
+                Ok(())
+            },
+        );
+        assert!(
+            !second_ran.load(Ordering::SeqCst),
+            "launched once cancelled"
+        );
+        assert_eq!(outcomes(&wave), ["Interrupted", "not launched"]);
+        assert!(wave.broken.is_none());
+    }
+
+    #[test]
+    fn a_panic_already_queued_keeps_the_next_members_from_their_launch() {
+        let sent = Arc::new(AtomicBool::new(false));
+        let launched = AtomicBool::new(false);
+        let wave = run_wave(
+            &[command("panics"), command("second"), command("third")],
+            &Cancel::new(),
+            |spec, stop| {
+                if spec.argv[0] == "panics" {
+                    AT_THREAD_END.set(Some(AtThreadEnd(Arc::clone(&sent))));
+                    panic!("injected worker panic")
+                }
+                launched.store(true, Ordering::SeqCst);
+                until_stopped(stop)
+            },
+            |active, _| {
+                if active.contains(&1) {
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while !sent.load(Ordering::SeqCst) {
+                        assert!(Instant::now() < deadline, "the first never ended");
+                        sleep(Duration::from_millis(5));
+                    }
+                }
+                Ok(())
+            },
+        );
+        assert!(!launched.load(Ordering::SeqCst), "launched after a panic");
+        assert_eq!(
+            outcomes(&wave),
+            ["panicked", "not launched", "not launched"]
+        );
         assert!(wave.broken.is_some());
     }
 
