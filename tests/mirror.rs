@@ -137,6 +137,17 @@ impl Bench {
         overlay: &Overlay,
         body: impl FnOnce(&mut Mirror, &Path, &Report) -> R,
     ) -> Result<R, Failure> {
+        self.with_report(base, overlay, &mut Report::default(), body)
+    }
+
+    /// `with`, the report staying readable when the mirror cannot be prepared.
+    fn with_report<R>(
+        &self,
+        base: &str,
+        overlay: &Overlay,
+        report: &mut Report,
+        body: impl FnOnce(&mut Mirror, &Path, &Report) -> R,
+    ) -> Result<R, Failure> {
         let run = self.runs.fetch_add(1, Ordering::SeqCst);
         let work = self.top.join(format!("work-{run}"));
         fs::create_dir_all(&work).unwrap();
@@ -165,9 +176,8 @@ impl Bench {
             files: &files,
             cancel: &cancel,
         };
-        let mut report = Report::default();
-        let mut mirror = mirror::prepare(request, &mut report)?;
-        Ok(body(&mut mirror, &work, &report))
+        let mut mirror = mirror::prepare(request, report)?;
+        Ok(body(&mut mirror, &work, report))
     }
 
     /// One whole use of the mirror, ending clean.
@@ -206,6 +216,61 @@ fn a_clean_mirror_is_reused_without_installing_and_leaves_the_source_untouched()
     assert_eq!(bench.installs(), 1);
     assert_eq!(index(), before);
     assert_eq!(git(&bench.repo, &["status", "--porcelain=v1"]), status);
+}
+
+#[test]
+fn an_install_that_ran_and_failed_lists_its_log() {
+    let mut bench = Bench::new("failing-install");
+    bench.also_install(&[probe_exe().to_str().unwrap(), "exit", "1"]);
+    let mut report = Report::default();
+
+    let refused = bench.with_report(
+        &bench.head(),
+        &Overlay::default(),
+        &mut report,
+        |_, _, _| (),
+    );
+
+    let failure = refused.expect_err("the install fails");
+    assert!(failure.reason.ends_with("exit 1"), "{}", failure.reason);
+    assert_eq!(report.logs.len(), 1, "{:?}", report.logs);
+}
+
+#[cfg(windows)]
+#[test]
+fn an_install_that_cannot_be_launched_lists_no_log_even_one_the_system_keeps() {
+    let mut bench = Bench::new("unlaunchable-install");
+    let broken = bench.top.join("broken.exe");
+    fs::write(&broken, "not a program").unwrap();
+    bench.also_install(&[broken.to_str().unwrap()]);
+    // The logs folder of the first run, whose files everyone is then denied deleting.
+    let logs = bench.top.join("work-0").join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    let icacls = |args: &[&str]| {
+        let done = Command::new("icacls")
+            .arg(&logs)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "icacls {args:?}: {done:?}");
+    };
+    icacls(&["/deny", "*S-1-1-0:(OI)(CI)(DE,DC)"]);
+    let mut report = Report::default();
+    let refused = bench.with_report(
+        &bench.head(),
+        &Overlay::default(),
+        &mut report,
+        |_, _, _| (),
+    );
+    icacls(&["/remove:d", "*S-1-1-0"]);
+
+    let failure = refused.expect_err("the install cannot be launched");
+    assert!(
+        failure.reason.contains("is left behind"),
+        "{}",
+        failure.reason
+    );
+    assert!(report.logs.is_empty(), "{:?}", report.logs);
 }
 
 #[test]

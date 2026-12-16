@@ -1135,24 +1135,127 @@ impl Mirror<'_> {
                 output: Output::Log(log.clone()),
             };
             let run = runner::run(&spec, self.request.cancel);
+            let left = run
+                .cleanup_error
+                .map_or_else(String::new, |left| format!("; {left}"));
             let why = match run.outcome {
                 Outcome::Exited { code: 0 } => continue,
                 Outcome::Interrupted => {
-                    return Err(Failure::new(ExitCode::Interrupted, "interrupted"));
+                    return Err(Failure::new(
+                        ExitCode::Interrupted,
+                        format!("interrupted{left}"),
+                    ));
                 }
                 Outcome::Exited { code } => format!("exit {code}"),
                 Outcome::TimedOut => "timed out".to_string(),
                 Outcome::SpawnFailed { reason } => reason,
             };
+            // A command that never started wrote no log: a file the system kept is not one.
             let kept = self.request.files.log(LogKind::Install, &install.name);
-            if fs::copy(&log, &kept).is_ok() {
+            if run.pid.is_some() && fs::copy(&log, &kept).is_ok() {
                 report.logs.push(kept.to_string_lossy().into_owned());
             }
             return Err(Failure::new(
                 ExitCode::Environment,
-                format!("mirror install {:?}: {why}", install.name),
+                format!("mirror install {:?}: {why}{left}", install.name),
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+    use crate::runner::tests::{Undeletable, while_suspended};
+
+    /// Cancels while the first child born after `log` exists is suspended: a log is created
+    /// before its command is spawned.
+    fn cancel_at(log: PathBuf, cancel: Cancel) {
+        while_suspended(move || {
+            if log.exists() {
+                cancel.cancel();
+            } else {
+                cancel_at(log, cancel);
+            }
+        });
+    }
+
+    fn git(repo: &Path, args: &[&str]) -> String {
+        let done = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args([
+                "-c",
+                "user.name=probe",
+                "-c",
+                "user.email=probe@example.com",
+            ])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "git {args:?}: {done:?}");
+        String::from_utf8_lossy(&done.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn an_install_interrupted_before_it_could_run_names_the_log_the_system_keeps() {
+        let top = std::env::temp_dir().join(format!(
+            "dokimasia-unit-{}-install-interrupted",
+            std::process::id()
+        ));
+        let [repo, home, work] = ["source", "home", "work"].map(|name| top.join(name));
+        for dir in [&repo, &home.join("runs"), &work.join("logs")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        git(&repo, &["init", "-q"]);
+        fs::write(repo.join("a.txt"), "alpha\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "base"]);
+        let base = git(&repo, &["rev-parse", "HEAD"]);
+        let config = config::parse(
+            b"schema = 1\n[mirror]\ninstall = [{ name = \"deps\", argv = ['cmd', '/c', 'exit 0'] }]\n",
+        )
+        .unwrap();
+        let source = Source::open(&repo).unwrap();
+        let source_top = source.root().canonicalize().unwrap();
+        let env = EnvPolicy {
+            inherit: true,
+            ..EnvPolicy::default()
+        };
+        let files = RunFiles::new(&home.join("runs"), "run-0");
+        let cancel = Cancel::new();
+        let request = Request {
+            home: &home,
+            project_id: "interrupted",
+            project_root: &repo,
+            source: &source,
+            source_top: &source_top,
+            prefix: Path::new(""),
+            base: &base,
+            overlay: &Overlay::default(),
+            config: &config,
+            env: &env,
+            provider: None,
+            work: &work,
+            files: &files,
+            cancel: &cancel,
+        };
+        let log = work
+            .join("logs")
+            .join(format!("{}.log", state::file_id(LogKind::Install, "deps")));
+        let _refused = Undeletable::new(&work.join("logs"));
+        cancel_at(log.clone(), cancel.clone());
+        let mut report = Report::default();
+
+        let failure = prepare(request, &mut report).err().expect("interrupted");
+
+        assert_eq!(failure.code, ExitCode::Interrupted, "{}", failure.reason);
+        let left = format!("{} is left behind: ", log.display());
+        assert!(failure.reason.contains(&left), "{}", failure.reason);
+        assert!(report.logs.is_empty(), "{:?}", report.logs);
     }
 }
