@@ -3,10 +3,10 @@ mod common;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{probe_exe, scratch, survivors, wait_for_pids};
-use dokimasia::runner::{Cancel, EnvPolicy, LOG_LIMIT, Outcome, Output, Spec, run};
+use dokimasia::runner::{Cancel, EnvPolicy, LOG_LIMIT, Outcome, Output, Spec, run, run_until};
 
 fn spec(argv: &[&std::ffi::OsStr], cwd: &Path, log: Option<PathBuf>) -> Spec {
     Spec {
@@ -82,6 +82,43 @@ fn orphaned_grandchild_dies_when_the_root_exits() {
     );
     let pids = wait_for_pids(&pidfile, 2);
     assert_eq!(pids.len(), 2, "root and grandchild recorded");
+    assert_eq!(survivors(&pids), Vec::<u32>::new());
+}
+
+#[test]
+fn past_its_deadline_nothing_is_launched() {
+    let dir = scratch("deadline-past");
+    let (marker, log) = (dir.join("ran"), dir.join("late.log"));
+    let spec = probe_spec(
+        &["write", marker.to_str().unwrap(), "ran"],
+        &dir,
+        Some(log.clone()),
+    );
+    let result = run_until(&spec, &Cancel::new(), Some(Instant::now()));
+    assert_eq!(result.outcome, Outcome::TimedOut);
+    assert_eq!(result.pid, None);
+    assert!(!marker.exists() && !log.exists(), "something was launched");
+}
+
+#[test]
+fn a_deadline_kills_the_whole_tree_of_a_run_without_timeout() {
+    let dir = scratch("deadline");
+    let pidfile = dir.join("tree.pids");
+    let spec = probe_spec(
+        &["tree", pidfile.to_str().unwrap(), "stay"],
+        &dir,
+        Some(dir.join("tree.log")),
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let result = run_until(&spec, &Cancel::new(), Some(deadline));
+    assert_eq!(result.outcome, Outcome::TimedOut);
+    assert!(
+        result.duration < BOUNDED,
+        "the deadline did not stop the tree: {:?}",
+        result.duration
+    );
+    let pids = wait_for_pids(&pidfile, 2);
+    assert_eq!(pids.len(), 2);
     assert_eq!(survivors(&pids), Vec::<u32>::new());
 }
 

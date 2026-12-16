@@ -377,13 +377,19 @@ fn pump(mut source: impl Read + Send + 'static, sink: Arc<Mutex<Sink>>) -> JoinH
 /// a kill-on-close Job Object: every process the caller creates afterwards, outside this
 /// function too, inherits that job and dies with the caller.
 pub fn run(spec: &Spec, cancel: &Cancel) -> Run {
-    run_with_limit(spec, cancel, None)
+    run_with_limit(spec, cancel, None, None)
+}
+
+/// `run`, ended by `deadline` as well as by `spec.timeout`. Past the deadline nothing is
+/// launched and the outcome is `TimedOut`.
+pub fn run_until(spec: &Spec, cancel: &Cancel, deadline: Option<Instant>) -> Run {
+    run_with_limit(spec, cancel, None, deadline)
 }
 
 /// Runs `spec` with a hard aggregate committed-memory limit for its process tree.
 #[cfg(windows)]
 pub fn run_with_memory_limit(spec: &Spec, cancel: &Cancel, bytes: u64) -> Run {
-    run_with_limit(spec, cancel, Some(bytes))
+    run_with_limit(spec, cancel, Some(bytes), None)
 }
 
 fn new_log(path: &Path) -> Result<File, String> {
@@ -397,10 +403,16 @@ fn new_log(path: &Path) -> Result<File, String> {
     }
 }
 
-fn run_with_limit(spec: &Spec, cancel: &Cancel, memory_limit: Option<u64>) -> Run {
+fn run_with_limit(
+    spec: &Spec,
+    cancel: &Cancel,
+    memory_limit: Option<u64>,
+    deadline: Option<Instant>,
+) -> Run {
     let started = Instant::now();
-    let failed = |reason: String| Run {
-        outcome: Outcome::SpawnFailed { reason },
+    let past_deadline = || deadline.is_some_and(|at| Instant::now() >= at);
+    let unstarted = |outcome: Outcome| Run {
+        outcome,
         duration: started.elapsed(),
         log_truncated: false,
         pid: None,
@@ -410,6 +422,10 @@ fn run_with_limit(spec: &Spec, cancel: &Cancel, memory_limit: Option<u64>) -> Ru
         stderr: Vec::new(),
         capture_truncated: false,
     };
+    let failed = |reason: String| unstarted(Outcome::SpawnFailed { reason });
+    if past_deadline() {
+        return unstarted(Outcome::TimedOut);
+    }
     let Some((program, args)) = spec.argv.split_first() else {
         return failed("empty argv".to_string());
     };
@@ -511,7 +527,7 @@ fn run_with_limit(spec: &Spec, cancel: &Cancel, memory_limit: Option<u64>) -> Ru
             confined.terminate();
             break Outcome::Interrupted;
         }
-        if spec.timeout.is_some_and(|limit| started.elapsed() >= limit) {
+        if spec.timeout.is_some_and(|limit| started.elapsed() >= limit) || past_deadline() {
             confined.terminate();
             break Outcome::TimedOut;
         }
