@@ -1329,6 +1329,34 @@ fn step_cwd_through_a_junction_out_of_the_clone_is_never_started() {
 
 #[cfg(windows)]
 #[test]
+fn a_group_with_a_member_outside_the_clone_starts_none_of_its_members() {
+    let bench = Bench::new("junction-group", "");
+    let target = scratch("junction-group-target");
+    let marker = bench.home.join("inside-ran");
+    let inside = joined(
+        step("inside", &["write", marker.to_str().unwrap(), "x"]),
+        "g",
+    );
+    bench.configure(&format!(
+        "[workspace]\ninstall = [{{ name = \"link\", argv = ['cmd', '/c', 'mklink', '/J', 'escape', '{}'] }}]\n\
+         [gate]\nsteps = [{inside}, {{ name = \"outside\", argv = [{}, 'write', 'marker', 'x'], cwd = \"escape\", parallel_group = \"g\" }}]\n",
+        target.display(),
+        probe(),
+    ));
+
+    let ran = bench.run(&["gate", "--no-lot"]);
+
+    assert_eq!(ran.code, 4, "{}", ran.envelope);
+    assert_eq!(
+        statuses(&ran)[1..],
+        [("link", "pass"), ("inside", "skipped"), ("outside", "fail")]
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+    );
+    assert!(!marker.exists() && !target.join("marker").exists());
+}
+
+#[cfg(windows)]
+#[test]
 fn work_with_a_linked_entry_is_refused_before_the_lock_and_any_run_file() {
     let junction = |link: &Path, target: &Path| {
         let made = Command::new("cmd")
