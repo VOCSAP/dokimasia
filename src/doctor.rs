@@ -311,7 +311,7 @@ const PROBE_OUTPUT_LIMIT: usize = 64 * 1024;
 
 /// Runs probes through the shared runner under the project's environment policy and reads
 /// stdout only. A failed probe keeps its stdout and stderr in its toolchain log of `logs`; a
-/// green probe writes none, and without `logs` nothing is written.
+/// green probe or one that never started writes none, and without `logs` nothing is written.
 pub struct SystemProbe {
     pub logs: Option<RunFiles>,
     pub env: runner::EnvPolicy,
@@ -320,6 +320,9 @@ pub struct SystemProbe {
 
 impl SystemProbe {
     fn keep_log(&self, name: &str, run: &runner::Run) -> String {
+        if run.pid.is_none() {
+            return "log not written: command was not started".to_string();
+        }
         let Some(logs) = &self.logs else {
             return "log not written: no state directory".to_string();
         };

@@ -43,6 +43,21 @@ fn probe_reads_stdout_only_and_leaves_no_log_when_green() {
 }
 
 #[test]
+fn missing_probe_program_leaves_no_toolchain_log() {
+    let dir = scratch("unstarted");
+    let probe = system_probe(&dir, &EnvSection::default());
+    let argv = ["dokimasia-no-such-program".to_string()];
+
+    let refused = probe.output("tool", &argv, &dir).unwrap_err();
+
+    assert!(!tool_log(&probe).exists(), "{refused}");
+    assert!(
+        refused.ends_with("(log not written: command was not started)"),
+        "{refused}"
+    );
+}
+
+#[test]
 fn failed_probe_keeps_its_output_in_the_log() {
     let dir = scratch("red");
     let probe = system_probe(&dir, &EnvSection::default());
