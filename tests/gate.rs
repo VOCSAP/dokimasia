@@ -549,6 +549,25 @@ fn only_the_members_of_a_group_of_several_steps_are_marked() {
 }
 
 #[test]
+fn a_run_without_a_group_has_no_group_field_pending_or_ended() {
+    let bench = Bench::new("plain-fields", "");
+    let holder = Holder::start(&bench);
+    let pending = status_while(&bench, &holder.run_id, "hold").envelope;
+    let verdict = bench.runs(&holder.run_id, "verdict.json");
+    assert_eq!(holder.release(), 0);
+    let ended: Value = serde_json::from_slice(&fs::read(verdict).unwrap()).unwrap();
+
+    assert!(pending["progress"]["current"].is_object(), "{pending}");
+    assert_eq!(ended["result"]["steps"][1]["name"], "hold", "{ended}");
+    for envelope in [pending, ended] {
+        let text = envelope.to_string();
+        for field in ["parallel_group", "current_steps"] {
+            assert!(!text.contains(field), "{field}: {text}");
+        }
+    }
+}
+
+#[test]
 fn a_bad_group_is_refused_before_admission() {
     let bench = Bench::new("bad-group", &one_step());
     let report = |name: &str| {
@@ -568,6 +587,8 @@ fn a_bad_group_is_refused_before_admission() {
             "resumes",
         ),
         ([report("a"), report("b")].join(", "), "same report"),
+        (member("a", ""), "is empty"),
+        (member("a", "a\\tb"), "control character"),
     ] {
         bench.configure(&format!("[gate]\nsteps = [{steps}]\n"));
         let ran = bench.run(&["gate", "--no-lot"]);
