@@ -378,14 +378,20 @@ fn waves(planned: &[Planned]) -> Vec<Range<usize>> {
 }
 
 /// Equal for two report paths that name one file; `document_path` let no `..` through.
+/// Windows ignores case, and the dots and spaces a name ends in.
 fn report_key(document: &str) -> String {
-    let path: PathBuf = Path::new(document).components().collect();
-    let path = path.to_string_lossy();
-    if cfg!(windows) {
-        path.to_lowercase()
-    } else {
-        path.into_owned()
-    }
+    let components: Vec<String> = Path::new(document)
+        .components()
+        .map(|component| {
+            let name = component.as_os_str().to_string_lossy();
+            if cfg!(windows) {
+                name.trim_end_matches(['.', ' ']).to_lowercase()
+            } else {
+                name.into_owned()
+            }
+        })
+        .collect();
+    components.join("/")
 }
 
 /// The path after `--json`, which must be a new one of this run: under `{work}`.
@@ -1806,6 +1812,8 @@ mod tests {
         if cfg!(windows) {
             same.push(("{work}/out/r.json", "{work}\\out\\r.json"));
             same.push(("{work}/out/r.json", "{work}/Out/R.json"));
+            same.push(("{work}/out/r.json", "{work}/out/r.json."));
+            same.push(("{work}/out/r.json", "{work}/out/r.json "));
         }
         for (first, second) in same {
             let text = report_step("a", first, Some("g")) + &report_step("b", second, Some("g"));
