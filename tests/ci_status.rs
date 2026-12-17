@@ -632,6 +632,15 @@ fn a_commit_whose_only_run_executed_nothing_reads_as_without_a_run() {
         assert_eq!(ran.envelope["reason"], "only skipped runs", "{conclusion}");
         assert_eq!(ran.verdict()["reason"], "only skipped runs", "{conclusion}");
         assert_eq!(workflow(&ran.envelope)["run"]["conclusion"], conclusion);
+        assert_eq!(workflow(&ran.envelope)["note"], "no-run-for-head");
+        assert!(
+            ran.stdout
+                .lines()
+                .any(|l| l.starts_with(" build  run 7  ")
+                    && l.ends_with("  for HEAD, no-run-for-head")),
+            "{conclusion}: {}",
+            ran.stdout
+        );
         assert!(
             ran.stdout
                 .lines()
@@ -690,6 +699,20 @@ fn a_skipped_run_beside_a_successful_one_of_the_commit_stays_green() {
         assert_eq!(ran.code, 0, "{name}: {}", ran.envelope);
         assert_eq!(ran.envelope["reason"], Value::Null, "{name}");
         assert_eq!(workflow(&ran.envelope)["run"]["id"], 7, "{name}");
+        assert_eq!(workflow(&ran.envelope)["note"], Value::Null, "{name}");
+        assert!(
+            ran.stdout
+                .lines()
+                .any(|l| l.starts_with(" build  run 7  ") && l.ends_with("  for HEAD")),
+            "{name}: {}",
+            ran.stdout
+        );
+        if skipped_in == "docs" {
+            assert_eq!(
+                ran.envelope["result"]["workflows"][1]["note"], "no-run-for-head",
+                "{name}"
+            );
+        }
     }
 }
 

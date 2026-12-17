@@ -49,7 +49,8 @@ pub struct Workflow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Note {
-    /// No run for the commit, typically a push outside the workflow `paths:`.
+    /// No run for the commit executed anything: none exists, typically a push outside the
+    /// workflow `paths:`, or all were skipped or neutral.
     NoRunForHead,
 }
 
@@ -453,7 +454,10 @@ fn workflow(
         .position(|r| !is_inert(r.conclusion.as_deref()))
         .unwrap_or(0);
     let (run, note) = match for_head.into_iter().nth(retained) {
-        Some(run) => (Some(run), None),
+        Some(run) => {
+            let note = is_inert(run.conclusion.as_deref()).then_some(Note::NoRunForHead);
+            (Some(run), note)
+        }
         None if query.is_checkout_head => (branch_runs.first().cloned(), Some(Note::NoRunForHead)),
         None => {
             warnings.push(format!(
@@ -776,7 +780,9 @@ pub fn summary(report: &Report) -> Vec<String> {
             RunStatus::InProgress => "in_progress".to_string(),
             RunStatus::Queued => "queued".to_string(),
         };
-        let place = if run.for_head {
+        let place = if run.for_head && w.note.is_some() {
+            "for HEAD, no-run-for-head".to_string()
+        } else if run.for_head {
             "for HEAD".to_string()
         } else {
             let behind = run

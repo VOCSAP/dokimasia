@@ -50,7 +50,7 @@ The first line ends with `-> <N> tests (targeted)` or `(gate)`. Read the ` gate:
 
 ## 6. CI: after every push
 
-Right after each `git push`, run `dokimasia ci status --wait` as a background shell command. It needs a `[ci]` section (exit 2 otherwise) and an authenticated `gh`. `--timeout <min>` (default 60) is accepted only with `--wait`; `--sha <rev>` reads another commit. Exit 5 after the timeout means runs are still in progress; exit 6 means no run exists for the commit, or every one was skipped or neutral (`only skipped runs`). Each workflow is read from the latest run of the commit that was neither skipped nor neutral; one that has none counts as without a run.
+Right after each `git push`, run `dokimasia ci status --wait` as a background shell command. It needs a `[ci]` section (exit 2 otherwise) and an authenticated `gh`. `--timeout <min>` (default 60) is accepted only with `--wait`; `--sha <rev>` reads another commit. Exit 5 after the timeout means runs are still in progress; exit 6 means no run exists for the commit, or every one was skipped or neutral (`only skipped runs`). Each workflow is read from the latest run of the commit that was neither skipped nor neutral; one that has none counts as without a run and is marked `no-run-for-head`.
 
 ## 7. Exit codes and summaries
 
