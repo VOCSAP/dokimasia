@@ -1480,22 +1480,95 @@ mod tests {
         assert!(!entry(&gates, "reused-pid").exists());
     }
 
-    /// An ordinary user cannot open the System process: nothing is known of the gate that
-    /// names it, and its place is neither counted free nor removed.
+    /// A running process whose empty access list refuses a later `OpenProcess` made without
+    /// `SeDebugPrivilege`. It ends when its piped stdin closes.
+    #[cfg(windows)]
+    fn unopenable_child() -> std::process::Child {
+        use std::os::windows::io::AsRawHandle;
+        use std::process::{Command, Stdio};
+        use windows_sys::Win32::Security::{
+            ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, InitializeAcl,
+            InitializeSecurityDescriptor, SECURITY_DESCRIPTOR, SetKernelObjectSecurity,
+            SetSecurityDescriptorDacl,
+        };
+
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        // SAFETY: the descriptor and its list outlive the calls, and the handle of the child
+        // is open with full access.
+        unsafe {
+            let mut list: ACL = std::mem::zeroed();
+            let mut descriptor: SECURITY_DESCRIPTOR = std::mem::zeroed();
+            let descriptor = (&raw mut descriptor).cast();
+            let size = size_of::<ACL>() as u32;
+            assert_ne!(InitializeAcl(&mut list, size, ACL_REVISION), 0);
+            assert_ne!(InitializeSecurityDescriptor(descriptor, 1), 0);
+            assert_ne!(SetSecurityDescriptorDacl(descriptor, 1, &list, 0), 0);
+            let process = child.as_raw_handle();
+            let applied = SetKernelObjectSecurity(process, DACL_SECURITY_INFORMATION, descriptor);
+            assert_ne!(applied, 0);
+        }
+        child
+    }
+
+    /// Runs `probe` on a thread token without `SeDebugPrivilege`, which opens any process
+    /// whatever its access list says.
+    #[cfg(windows)]
+    fn without_debug_privilege<T>(probe: impl FnOnce() -> T) -> T {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Security::{
+            AdjustTokenPrivileges, ImpersonateSelf, LookupPrivilegeValueW, RevertToSelf,
+            SE_DEBUG_NAME, SecurityImpersonation, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+        // SAFETY: the token is that of this thread, closed once, and the out-pointers are live.
+        unsafe {
+            assert_ne!(ImpersonateSelf(SecurityImpersonation), 0);
+            let mut token = std::ptr::null_mut();
+            let thread = GetCurrentThread();
+            assert_ne!(
+                OpenThreadToken(thread, TOKEN_ADJUST_PRIVILEGES, 1, &mut token),
+                0
+            );
+            // Zeroed attributes disable the privilege, and the call succeeds where the
+            // token does not hold it.
+            let mut debug: TOKEN_PRIVILEGES = std::mem::zeroed();
+            debug.PrivilegeCount = 1;
+            let id = &mut debug.Privileges[0].Luid;
+            assert_ne!(
+                LookupPrivilegeValueW(std::ptr::null(), SE_DEBUG_NAME, id),
+                0
+            );
+            let none = std::ptr::null_mut();
+            assert_ne!(
+                AdjustTokenPrivileges(token, 0, &debug, 0, none, std::ptr::null_mut()),
+                0
+            );
+            CloseHandle(token);
+        }
+        let found = probe();
+        // SAFETY: takes no argument.
+        assert_ne!(unsafe { RevertToSelf() }, 0);
+        found
+    }
+
+    /// Nothing is known of a gate whose process cannot be opened: its place is neither
+    /// counted free nor removed.
     #[cfg(windows)]
     #[test]
     fn a_place_of_a_process_that_cannot_be_opened_stays_a_place() {
-        const SYSTEM: u32 = 4;
-        if state::process_created(SYSTEM).is_some() {
-            eprintln!("skipped: the System process can be opened here");
-            return;
-        }
+        let mut child = unopenable_child();
         let gates = folder("unreadable-process");
         fs::create_dir_all(&gates).unwrap();
         let holder = Holder {
             protocol_version: PROTOCOL_VERSION,
             run_id: "unreadable".to_string(),
-            pid: SYSTEM,
+            pid: child.id(),
             process_created: Some(1),
             repository: String::new(),
             common_dir: PathBuf::new(),
@@ -1509,7 +1582,11 @@ mod tests {
         };
         contract::write_json_atomic(&entry(&gates, "unreadable"), &holder).unwrap();
 
-        assert_eq!(places(&gates, true).unwrap().len(), 1);
+        let held = without_debug_privilege(|| places(&gates, true));
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        assert_eq!(held.unwrap().len(), 1);
         assert!(entry(&gates, "unreadable").exists());
     }
 
