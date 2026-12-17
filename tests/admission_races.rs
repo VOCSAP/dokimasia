@@ -265,8 +265,20 @@ fn a_gate_handed_a_folder_another_gate_works_in_leaves_what_that_gate_wrote() {
     let mut second = second_bench.spawn(&["gate", "--no-lot"]);
     announced(&mut second);
     let sentinel = given.join("repo").join("a.txt");
-    wait_for(&sentinel);
-    let written = fs::read(&sentinel).unwrap();
+    // The checkout creates the file before it writes it.
+    let limit = Instant::now() + Duration::from_secs(60);
+    let written = loop {
+        let bytes = fs::read(&sentinel).unwrap_or_default();
+        if !bytes.is_empty() {
+            break bytes;
+        }
+        assert!(
+            Instant::now() < limit,
+            "{} stayed empty",
+            sentinel.display()
+        );
+        sleep(Duration::from_millis(10));
+    };
 
     fs::write(&release, "").unwrap();
     let ended = first.wait_with_output().unwrap();
