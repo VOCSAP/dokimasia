@@ -227,8 +227,21 @@ pub struct ActiveGate {
     pub observed_peak_bytes: Option<u64>,
     /// The larger of the estimate and the peak; `None` while neither is known.
     pub reserved_bytes: Option<u64>,
-    /// `None` when the gate has published no sample of its own.
+    /// `None` when the gate has published no sample of its own, where memory is counted.
     pub resources: Option<ResourceReport>,
+    /// What the run state names as under way, comma separated; absent between and outside
+    /// those.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+}
+
+fn phase(home: &Path, run_id: &str) -> Option<String> {
+    let progress = state::read_state(&run_files(home, run_id)).ok()?.progress?;
+    let under_way = progress
+        .current_steps
+        .unwrap_or_else(|| progress.current.into_iter().collect());
+    let names: Vec<String> = under_way.into_iter().map(|step| step.name).collect();
+    (!names.is_empty()).then(|| names.join(", "))
 }
 
 /// Reads the places of `home` and their samples under the admission transaction, removing
@@ -277,7 +290,6 @@ pub fn inspect(
         .into_iter()
         .zip(&counted)
         .map(|((holder, owner_state, sample), counted)| ActiveGate {
-            run_id: holder.run_id,
             pid: holder.pid,
             owner_state,
             repository: holder.common_dir,
@@ -287,11 +299,12 @@ pub fn inspect(
             estimate_quality: holder.estimate_quality,
             observed_peak_bytes: counted.observed_peak_bytes,
             reserved_bytes: counted.reserved(),
-            resources: sample.map(|sample| {
-                sample
-                    .report(now_unix_ms)
-                    .against(holder.estimate_bytes, holder.estimate_quality)
-            }),
+            resources: sample
+                .map(|sample| sample.report(now_unix_ms))
+                .or_else(ResourceReport::uncounted)
+                .map(|report| report.against(holder.estimate_bytes, holder.estimate_quality)),
+            phase: phase(home, &holder.run_id),
+            run_id: holder.run_id,
         })
         .collect::<Vec<_>>();
     let unknown = gates
@@ -542,6 +555,8 @@ enum Turn {
     Refused(RefusalCode, String),
     /// Refused for what no gate ending can change.
     Hopeless(RefusalCode, String),
+    /// Nothing to compare until a running gate publishes a newer sample.
+    Late(Failure),
 }
 
 /// Takes a place for a gate of the repository whose shared git directory is `common_dir`,
@@ -594,7 +609,8 @@ pub fn admit(
             Turn::Refused(code, why) if Instant::now() >= candidate.deadline => {
                 return refused(code, why);
             }
-            Turn::Refused(..) => thread::sleep(POLL),
+            Turn::Late(failure) if Instant::now() >= candidate.deadline => return Err(failure),
+            Turn::Refused(..) | Turn::Late(_) => thread::sleep(POLL),
         }
     }
 }
@@ -888,12 +904,23 @@ impl Candidate<'_> {
         };
         let estimate = gate_memory::estimate(profile?.as_ref(), demand.plan);
         let now = state::unix_ms(SystemTime::now());
+        let samples: Vec<Option<Sidecar>> = live
+            .iter()
+            .map(|holder| sample_of(self.home, holder))
+            .collect();
         let counted: Vec<Active> = live
             .iter()
-            .map(|holder| active(holder, sample_of(self.home, holder).as_ref(), now))
+            .zip(&samples)
+            .map(|(holder, sample)| active(holder, sample.as_ref(), now))
             .collect();
+        let physical = (demand.physical)();
+        // Only their age can then be against the samples.
+        let renewable = physical.is_ok()
+            && samples
+                .iter()
+                .all(|sample| sample.as_ref().is_some_and(Sidecar::answered));
         let (decision, mut check) =
-            gate_memory::decide(Some(percent), estimate, &counted, (demand.physical)());
+            gate_memory::decide(Some(percent), estimate, &counted, physical);
         check.profile_fingerprint = Some(demand.plan.to_string());
         check.wait_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let refused = match decision {
@@ -911,11 +938,16 @@ impl Candidate<'_> {
                 })
             }
             Decision::Unavailable { why } => {
-                demand.checked.replace(Some(check));
-                return Err(Failure::new(
+                let failure = Failure::new(
                     ExitCode::Environment,
                     format!("memory budget: committed memory cannot be compared: {why}"),
-                ));
+                );
+                if renewable {
+                    Err(Turn::Late(failure))
+                } else {
+                    demand.checked.replace(Some(check));
+                    return Err(failure);
+                }
             }
         };
         demand.checked.replace(Some(check));
@@ -2051,6 +2083,75 @@ mod tests {
             assert_eq!(check.missing_snapshot_active, 0);
         }
 
+        /// A held gate whose last sample, taken a minute ago, is `change`d, and a candidate
+        /// that asks beside it; `attempted` runs at each attempt, once the samples are read.
+        fn beside_late(
+            name: &str,
+            change: impl FnOnce(&mut Sidecar),
+            wait: Option<u64>,
+            attempted: impl Fn(&Path, &Admission),
+        ) -> (Result<(), Failure>, MemoryCheck) {
+            let home = home(name);
+            let first = project(&home, &format!("{name}-a"), Some(2 * GIB));
+            let second = project(&home, &format!("{name}-b"), Some(2 * GIB));
+            let mut held = ask(&home, "first", &demand(&first, &roomy), None).unwrap();
+            start(&home, &mut held, Some(3 * GIB));
+            let mut published = sample(&held, Some(3 * GIB));
+            published.sampled_unix_ms -= 60_000;
+            change(&mut published);
+            publish(&home, "first", &published);
+
+            let physical = || {
+                attempted(&home, &held);
+                roomy()
+            };
+            let candidate = demand(&second, &physical);
+            let asked = ask(&home, "second", &candidate, wait).map(drop);
+            (asked, checked(&candidate))
+        }
+
+        #[test]
+        fn a_late_sample_renewed_while_waiting_admits_the_candidate() {
+            let attempts = std::cell::Cell::new(0);
+            let (asked, check) = beside_late(
+                "renewed",
+                |_| {},
+                Some(60),
+                |home, held| {
+                    attempts.set(attempts.get() + 1);
+                    if attempts.get() == 1 {
+                        publish(home, held.run_id(), &sample(held, Some(3 * GIB)));
+                    }
+                },
+            );
+            assert!(asked.is_ok(), "{:?}", asked.err().map(|f| f.reason));
+            assert_eq!(attempts.get(), 2);
+            assert_eq!(check.budget_check, Check::Passed);
+        }
+
+        #[test]
+        fn a_sample_still_late_at_the_end_of_the_wait_is_an_environment_error() {
+            let started = Instant::now();
+            let attempts = std::cell::Cell::new(0);
+            let count = |_: &Path, _: &Admission| attempts.set(attempts.get() + 1);
+            let asked = beside_late("never-renewed", |_| {}, Some(1), count);
+            assert!(started.elapsed() >= Duration::from_secs(1));
+            assert!(attempts.get() > 1, "{}", attempts.get());
+            assert!(asked.1.wait_ms >= 1000, "{:?}", asked.1);
+            assert_unusable(asked);
+        }
+
+        #[test]
+        fn telemetry_that_no_newer_sample_repairs_is_not_waited_for() {
+            let attempts = std::cell::Cell::new(0);
+            let count = |_: &Path, _: &Admission| attempts.set(attempts.get() + 1);
+            let failed = |sample: &mut Sidecar| {
+                sample.unavailable = Some("the counter failed".to_string());
+            };
+            assert_unusable(beside_late("failed-late", failed, Some(60), count));
+            assert_eq!(attempts.get(), 1);
+        }
+
         #[test]
         fn a_sample_of_another_profile_than_the_place_holds_is_not_counted_as_its_own() {
             assert_unusable(beside("other-plan", |sample| {
@@ -2089,6 +2190,26 @@ mod tests {
             };
             contract::write_json_atomic(&entry(&gates(&home), "gone"), &gone).unwrap();
 
+            let under_way = |name: &str| crate::gate::Started {
+                name: name.to_string(),
+                unix_s: 0,
+            };
+            let project = contract::Project {
+                root: String::new(),
+                id: String::new(),
+                config_md5: String::new(),
+            };
+            let mut grouped =
+                state::RunState::for_current_process("second", "gate", project, SystemTime::now());
+            grouped.progress = Some(crate::gate::Progress {
+                steps: Vec::new(),
+                current: Some(under_way("lint")),
+                current_steps: Some(vec![under_way("lint"), under_way("unit")]),
+                timeout_s: None,
+                deadline_unix_s: None,
+            });
+            state::write_state(&run_files(&home, "second"), &grouped).unwrap();
+
             let places = NonZeroU32::new(4).unwrap();
             let view = inspect(&home, places, Some(10), &roomy, now_ms()).unwrap();
             assert!(entry(&gates(&home), "gone").is_file());
@@ -2108,7 +2229,9 @@ mod tests {
             let report = measured.resources.as_ref().unwrap();
             assert!(!report.stale);
             assert_eq!(report.over_estimate_bytes, Some(GIB));
+            assert_eq!(measured.phase, None);
             let unmeasured = found("second");
+            assert_eq!(unmeasured.phase.as_deref(), Some("lint, unit"));
             assert_eq!(unmeasured.reserved_bytes, None);
             assert_eq!(unmeasured.estimate_bytes, None);
 

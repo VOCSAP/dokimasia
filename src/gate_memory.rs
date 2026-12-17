@@ -569,6 +569,27 @@ pub struct ResourceReport {
 }
 
 impl ResourceReport {
+    /// What stands for the figures of a run where nothing counts them; `None` where
+    /// something does, and a missing report says nothing was sampled.
+    pub fn uncounted() -> Option<Self> {
+        (!cfg!(windows)).then(|| ResourceReport {
+            backend: "unsupported".to_string(),
+            memory_metric: MEMORY_METRIC.to_string(),
+            availability: Availability::Unsupported,
+            peak_memory_bytes: None,
+            cpu_user_s: None,
+            cpu_kernel_s: None,
+            sampled_at: None,
+            sample_age_ms: None,
+            measurement_complete: false,
+            workload_complete: false,
+            stale: false,
+            estimate_bytes: None,
+            estimate_quality: None,
+            over_estimate_bytes: None,
+        })
+    }
+
     /// The report of a gate admitted with `estimate_bytes` of `quality` reserved.
     pub fn against(mut self, estimate_bytes: Option<u64>, quality: Option<Quality>) -> Self {
         self.estimate_bytes = estimate_bytes;

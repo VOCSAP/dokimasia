@@ -129,10 +129,15 @@ impl Sidecar {
             .is_none_or(|age| u128::from(age) > STALE_AFTER.as_millis())
     }
 
-    /// Whether the figures can be read as those of the gate now: fresh, and not left behind
-    /// by a counter that failed once there was something to count.
+    /// Whether the figures were not left behind by a counter that failed once there was
+    /// something to count.
+    pub(crate) fn answered(&self) -> bool {
+        self.unavailable.is_none() || self.pending
+    }
+
+    /// Whether the figures can be read as those of the gate now: answered, and fresh.
     pub(crate) fn usable(&self, now_unix_ms: u64) -> bool {
-        (self.unavailable.is_none() || self.pending) && !self.stale(now_unix_ms)
+        self.answered() && !self.stale(now_unix_ms)
     }
 
     fn figures(&self) -> ResourceReport {

@@ -9,7 +9,9 @@ All notable changes to Dokimasia are documented in this file.
 - `[gate] memory_budget_percent` in the user config: a gate is admitted only when the committed memory reserved by the running gates plus its own expected peak fits that share of the physical memory, and its expected peak fits the memory available. Windows only.
 - Every gate learns the committed memory peak and CPU of its process tree per project and plan, and reports them in `resources` of its verdict and of `gate status <run_id>`.
 - `gate busy [budget]` and `gate busy [oom]` refusals with the figures compared in `admission.memory`. A gate that alone exceeds the budget is refused at once, even with `--wait`. A measure that cannot be read exits 3.
-- `dokimasia gate status` without a run id lists the running gates, their reservations and peaks. `dokimasia doctor` reports the same in `gate_admission`, and the new `gate-status` schema describes the first.
+- `dokimasia gate status` without a run id lists the running gates, their reservations and peaks, with the `phase` each one is in. `dokimasia doctor` reports the same in `gate_admission`, and the new `gate-status` schema describes the first.
+- With `--wait`, a gate under a budget waits for a running gate whose last sample is too old instead of exiting 3 at once.
+- Where memory is not counted, `resources` says so with `availability` `unsupported`.
 
 ### Changed
 

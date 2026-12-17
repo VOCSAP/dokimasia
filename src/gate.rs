@@ -16,8 +16,8 @@ use crate::contract::{
     self, Cleanup, CleanupStatus, Envelope, ExitCode, Failure, Project, SUMMARY_LINES, TOOL_VERSION,
 };
 use crate::gate_memory::{
-    self, Check, MemoryCheck, PLAN_VERSION, PlanIdentity, PlanStep, Quality, ResourceReport,
-    ToolProbe, mib,
+    self, Availability, Check, MemoryCheck, PLAN_VERSION, PlanIdentity, PlanStep, Quality,
+    ResourceReport, ToolProbe, mib,
 };
 use crate::gate_monitor::{Monitor, Subject, Workload};
 use crate::git_source::Source;
@@ -223,7 +223,8 @@ pub struct GateEnvelope<R> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress: Option<GateRunning>,
     /// What the tree of the gate has cost: its final figures, or those of the last sample of
-    /// a run still alive. Absent where nothing was sampled.
+    /// a run still alive. Absent where nothing was sampled; where memory is not counted, a
+    /// run that was admitted carries it with `availability` `unsupported`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resources: Option<ResourceReport>,
     /// There for a run that admission refused or compared under a budget, and for one still
@@ -606,6 +607,11 @@ fn admission_report(
     })
 }
 
+/// The report a person is shown: one without a counter has no figure to show.
+fn shown(resources: Option<&ResourceReport>) -> Option<&ResourceReport> {
+    resources.filter(|report| report.availability != Availability::Unsupported)
+}
+
 /// One line of the committed memory of a gate's tree.
 fn memory_line(resources: &ResourceReport) -> String {
     let mut line = format!(
@@ -900,7 +906,9 @@ pub fn run(
     warnings.extend(notice);
     admission.finished();
     let (estimate_bytes, quality) = admission.estimate();
-    let resources = resources.map(|report| report.against(estimate_bytes, quality));
+    let resources = resources
+        .or_else(ResourceReport::uncounted)
+        .map(|report| report.against(estimate_bytes, quality));
 
     let report = admission_report(admission.refused(), checked);
     let envelope = Envelope {
@@ -1816,7 +1824,7 @@ fn summary(
         lines.push(text);
     }
     lines.extend(failure_lines(r));
-    lines.extend(resources.map(memory_line));
+    lines.extend(shown(resources).map(memory_line));
     if let Some(reason) = &e.reason {
         lines.push(format!("error  {reason}"));
     }
@@ -1914,6 +1922,7 @@ fn running_lines(
     resources: Option<&ResourceReport>,
     verdict: String,
 ) -> Vec<String> {
+    let resources = shown(resources);
     let mut lines = vec![head];
     let mut tail = Vec::new();
     if let Some(running) = running {
@@ -2090,7 +2099,7 @@ pub fn status(run_id: &str, json: Option<&Path>) -> Result<ExitCode, Failure> {
             let pending = GateEnvelope {
                 envelope,
                 progress: running,
-                resources,
+                resources: resources.or_else(ResourceReport::uncounted),
                 admission: admitted,
             };
             admission::publish_json(path, Publisher::Other, &pending)?;
@@ -3284,6 +3293,7 @@ mod tests {
             observed_peak_bytes: None,
             reserved_bytes: None,
             resources: None,
+            phase: None,
         };
         let state = HomeState {
             scope: "home".to_string(),

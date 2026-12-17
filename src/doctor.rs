@@ -829,6 +829,7 @@ mod tests {
                 observed_peak_bytes: None,
                 reserved_bytes: Some(reserved),
                 resources: None,
+                phase: None,
             }],
         }
     }

@@ -1031,6 +1031,32 @@ fn status_while(bench: &Bench, run_id: &str, name: &str) -> Ran {
     }
 }
 
+#[cfg(not(windows))]
+#[test]
+fn where_memory_is_not_counted_an_admitted_run_says_its_resources_are_unsupported() {
+    fn unsupported(resources: &Value) {
+        assert_eq!(resources["availability"], "unsupported", "{resources}");
+        assert_eq!(resources["peak_memory_bytes"], Value::Null, "{resources}");
+    }
+    let bench = Bench::new("uncounted", "");
+    let holder = Holder::start(&bench);
+    let live = status_while(&bench, &holder.run_id, "hold");
+    unsupported(&live.envelope["resources"]);
+    let view = bench.run(&["gate", "status"]);
+    let gate = &view.envelope["result"]["gates"][0];
+    unsupported(&gate["resources"]);
+    assert_eq!(gate["phase"], "hold", "{gate}");
+
+    let run_id = holder.run_id.clone();
+    assert_eq!(holder.release(), 0);
+    let done = bench.run(&["gate", "status", &run_id]);
+    assert_eq!(done.code, 0, "{}", done.envelope);
+    unsupported(&done.envelope["resources"]);
+    for ran in [&live, &done] {
+        assert!(!has_line(ran, "committed memory"), "{:?}", ran.stdout);
+    }
+}
+
 fn has_line(ran: &Ran, start: &str) -> bool {
     ran.stdout.iter().any(|line| line.starts_with(start))
 }
@@ -4292,6 +4318,61 @@ mod memory {
     }
 
     #[test]
+    fn ctrl_c_interrupts_a_gate_waiting_for_memory_and_leaves_no_place() {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        let bench = Bench::new("budget-ctrl-c", &one_step());
+        let other = Bench {
+            repo: Bench::new("budget-ctrl-c-other", &one_step()).repo,
+            home: bench.home.clone(),
+        };
+        budget(&bench.home, 10);
+        measured(&bench, share(6));
+        measured(&other, share(6));
+        let holder = Holder::start(&bench);
+        let held = run_files(&bench.home);
+        let signal = bench.home.join("signal.pids");
+        let json = bench.home.with_file_name("waited.json");
+        // Its own hidden console: the Ctrl-C reaches the helper and the waiting gate only.
+        let helper = Command::new(probe_exe())
+            .args(["console-events", "clear"])
+            .arg(&signal)
+            .args(["1", "c"])
+            .arg(env!("CARGO_BIN_EXE_dokimasia"))
+            .arg("--json")
+            .arg(&json)
+            .args(["gate", "--no-lot", "--wait", "60"])
+            .current_dir(&other.repo)
+            .env("DOKIMASIA_HOME", &other.home)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        sleep(Duration::from_secs(3));
+        fs::write(&signal, "0 0\n").unwrap();
+        let output = helper.wait_with_output().unwrap();
+        let code = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        assert_eq!(code, "130", "{}", String::from_utf8_lossy(&output.stderr));
+
+        let envelope: Value = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
+        // What it was waiting on when the interrupt came.
+        assert_eq!(
+            envelope["admission"]["memory"]["budget_check"], "failed",
+            "{envelope}"
+        );
+        assert_eq!(run_files(&bench.home), held);
+        let places: Vec<String> = fs::read_dir(bench.home.join("admission").join("gates"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(places, [format!("{}.json", holder.run_id)]);
+        assert_eq!(samples(&bench.home).len(), 1);
+        assert_eq!(holder.release(), 0);
+    }
+
+    #[test]
     fn a_memory_profile_that_cannot_be_read_stops_a_gate_under_a_budget() {
         let bench = Bench::new("budget-broken", &one_step());
         budget(&bench.home, 50);
@@ -4363,6 +4444,7 @@ mod memory {
         assert_eq!(gate["owner_state"], "alive", "{state}");
         assert_eq!(gate["estimate_bytes"], share(6), "{state}");
         assert_eq!(gate["resources"]["stale"], false, "{state}");
+        assert_eq!(gate["phase"], "hold", "{state}");
         assert!(
             running.stdout.iter().any(|l| l.starts_with(&holder.run_id)),
             "{:?}",
@@ -4400,6 +4482,7 @@ mod memory {
         ] {
             assert_eq!(seen[total], state[total], "{total}: {seen}");
         }
+        assert_eq!(seen["gates"][0]["phase"], "hold", "{seen}");
         conforms_as("doctor", &doctor.envelope);
 
         let (code, stderr) = bench.bare(&["--json", export.to_str().unwrap(), "gate", "status"]);
