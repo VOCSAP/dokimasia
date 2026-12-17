@@ -2,7 +2,7 @@
 
 All notable changes to Dokimasia are documented in this file.
 
-## Unreleased
+## 0.3.0 - 2026-12-17
 
 ### Added
 
@@ -24,6 +24,9 @@ All notable changes to Dokimasia are documented in this file.
 ### Fixed
 
 - `mutate` exits 3 before writing anything when the `mirrors` folder of the state directory is a symbolic link or a junction, as `mirror drop` does; `mirror list` and `doctor` still read it and warn.
+- `mirror drop --id` releases the mirror of a gone project: the remove command starts in the caller's directory when that is inside a git repository. When the mirror still cannot be removed, the output names the folder to delete by hand and the drop to run again.
+- A command whose own timeout elapsed while it was still suspended ends as timed out without running.
+- A command that never started leaves no log: gates, `doctor` toolchain probes and mirror installs no longer list an empty one, and a log the system refuses to remove is named.
 
 ## 0.2.0 - 2026-12-16
 
