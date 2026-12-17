@@ -4156,6 +4156,9 @@ mod memory {
         gate.wait().unwrap();
         assert_eq!(common::survivors(&pids), Vec::<u32>::new());
         let killed = sample["run_id"].as_str().unwrap();
+        let state = fs::read(bench.runs(killed, "state.json")).unwrap();
+        let state: Value = serde_json::from_slice(&state).unwrap();
+        let left = PathBuf::from(state["work_dir"].as_str().unwrap());
 
         bench.configure(&one_step());
         let next = bench.run(&["gate", "--no-lot"]);
@@ -4167,6 +4170,8 @@ mod memory {
         assert!(peak(&known["partial"]) >= 200 * MIB, "{after_one}");
         assert!(known["partial"]["incomplete"].is_string(), "{after_one}");
         assert_eq!(after_one["sequence"], 2, "{after_one}");
+        // The place and the run are recovered; the folder is left as it was.
+        assert!(left.join("repo").is_dir(), "{}", left.display());
 
         let last = bench.run(&["gate", "--no-lot"]);
         assert_eq!(last.code, 0, "{}", last.envelope);
@@ -4512,6 +4517,35 @@ mod memory {
 
         assert_eq!(holder.release(), 0);
         assert_eq!(view(&bench).code, 0);
+    }
+
+    #[test]
+    fn a_gate_removing_its_folder_is_still_listed_with_no_phase() {
+        let bench = Bench::new("view-cleanup", &one_step());
+        let (root, removing) = (
+            scratch("view-cleanup-root"),
+            bench.home.join("removing.pids"),
+        );
+        fs::write(
+            bench.home.join("config.toml"),
+            format!(
+                "[scratch]\ncreate = [{p}, 'scratch-create', '{}']\n\
+                 remove = [{p}, 'sign-linger', '{}', '5000']\n",
+                root.display(),
+                removing.display(),
+                p = probe()
+            ),
+        )
+        .unwrap();
+        let mut gate = bench.spawn(&["gate", "--no-lot"]);
+        assert_eq!(common::wait_for_pids(&removing, 1).len(), 1);
+
+        let seen = view(&bench);
+        assert_eq!(seen.code, 5, "{}", seen.envelope);
+        let listed = &seen.envelope["result"]["gates"][0];
+        assert!(listed["observed_peak_bytes"].is_u64(), "{listed}");
+        assert_eq!(listed.get("phase"), None, "{listed}");
+        assert_eq!(gate.wait().unwrap().code(), Some(0));
     }
 
     #[test]

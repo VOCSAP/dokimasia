@@ -839,6 +839,10 @@ fn a_planted_folder_fails_the_run(
     for file in not_written {
         assert!(!runs.join(file.replace("<id>", &run_id)).exists(), "{file}");
     }
+    // Learned before the verdict: what was measured stays measured.
+    let id = dokimasia::config::project_id(&bench.repo);
+    let learned = dokimasia::gate_memory::load(&bench.home, &id, &bench.repo).unwrap();
+    assert!(learned.is_some(), "the run was not learned");
     assert_place_given_back(&bench);
 }
 

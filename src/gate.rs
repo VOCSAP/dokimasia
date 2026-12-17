@@ -2170,6 +2170,68 @@ mod tests {
         format!("[[gate.steps]]\nname = {name:?}\nargv = [\"t\"]\n{extra}\n")
     }
 
+    /// A result whose gate steps ended `statuses`, its reruns leaving `reasons`.
+    fn ended_with(statuses: &[StepStatus], reasons: &[&str]) -> GateResult {
+        let step = |&status| Step {
+            name: "t".to_string(),
+            kind: StepKind::Gate,
+            argv: Vec::new(),
+            cwd: String::new(),
+            exit: None,
+            status,
+            duration_s: 0.0,
+            note: None,
+            parallel_group: None,
+        };
+        GateResult {
+            base: String::new(),
+            checkout_head: String::new(),
+            lot: LotInfo {
+                source: LotSource::None,
+                name: None,
+                files: 0,
+                added: Vec::new(),
+                removed: Vec::new(),
+            },
+            toolchain: Vec::new(),
+            steps: statuses.iter().map(step).collect(),
+            failures: Vec::new(),
+            baseline: Baseline {
+                mode: BaselineMode::RerunFailing,
+                regressions: 0,
+                pre_existing: 0,
+                unknown: 0,
+                not_checked: 0,
+                deps_from_lot: false,
+                comparison_valid: false,
+                reasons: reasons.iter().map(|why| why.to_string()).collect(),
+            },
+            isolation: Isolation {
+                work_dir: String::new(),
+                source_git_optional_locks: false,
+                children_cwd_in_source: 0,
+            },
+            logs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn only_a_plan_run_to_its_end_is_a_complete_workload() {
+        use StepStatus::{Fail, Pass, Skipped, Timeout};
+        let complete = |outcome, statuses: &[StepStatus], reasons: &[&str]| {
+            workload(&outcome, &ended_with(statuses, reasons)) == Workload::Complete
+        };
+        assert!(complete(Ok(ExitCode::Green), &[Pass], &[]));
+        assert!(complete(Ok(ExitCode::Red), &[Fail, Pass], &[]));
+        assert!(!complete(Ok(ExitCode::Red), &[Timeout], &[]));
+        assert!(!complete(Ok(ExitCode::Red), &[Fail, Skipped], &[]));
+        for unfinished in [attribution::SPENT, attribution::INTERRUPTED] {
+            assert!(!complete(Ok(ExitCode::Red), &[Fail], &[unfinished]));
+        }
+        assert!(!complete(Ok(ExitCode::Environment), &[Pass], &[]));
+        assert!(!complete(Err(environment("gone")), &[Pass], &[]));
+    }
+
     fn report_step(name: &str, json: &str, group: Option<&str>) -> String {
         let group = group.map_or(String::new(), |g| format!("parallel_group = {g:?}\n"));
         format!(

@@ -2266,6 +2266,47 @@ mod tests {
         }
 
         #[test]
+        fn a_place_of_an_unknown_owner_keeps_its_reservation_and_its_sample() {
+            const SYSTEM: u32 = 4;
+            if state::process_created(SYSTEM).is_some() {
+                eprintln!("skipped: the System process can be opened here");
+                return;
+            }
+            let home = home("unknown-owner");
+            let first = project(&home, "unknown-owner-a", Some(6 * GIB));
+            let second = project(&home, "unknown-owner-b", Some(6 * GIB));
+            let mut held = ask(&home, "first", &demand(&first, &roomy), None).unwrap();
+            start(&home, &mut held, Some(6 * GIB));
+            // The place and sample of a process this user cannot open.
+            let place = Holder {
+                pid: SYSTEM,
+                ..held.holder.clone()
+            };
+            contract::write_json_atomic(&entry(&gates(&home), "first"), &place).unwrap();
+            let mut published = Sidecar {
+                pid: SYSTEM,
+                ..sample(&held, Some(6 * GIB))
+            };
+            // A sample that could be learned, so only its owner keeps it.
+            published.subject.root = gate_memory::root_key(&first.root);
+            publish(&home, "first", &published);
+
+            let candidate = demand(&second, &roomy);
+            let refused = refusal(ask(&home, "second", &candidate, None));
+            assert!(
+                refused.reason.contains("gate busy [budget]"),
+                "{}",
+                refused.reason
+            );
+            assert_eq!(checked(&candidate).reserved_bytes, 6 * GIB);
+            assert!(gate_monitor::sidecar_path(&home, "first").is_file());
+            let places = NonZeroU32::new(4).unwrap();
+            let view = inspect(&home, places, Some(10), &roomy, now_ms()).unwrap();
+            assert_eq!(view.unknown_owner_count, 1);
+            assert_eq!(view.gates[0].owner_state, OwnerState::Unknown);
+        }
+
+        #[test]
         fn a_view_of_places_that_cannot_be_read_is_an_error() {
             let home = home("view-unreadable");
             let gates = gates(&home);
