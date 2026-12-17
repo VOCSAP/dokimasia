@@ -2267,24 +2267,20 @@ mod tests {
 
         #[test]
         fn a_place_of_an_unknown_owner_keeps_its_reservation_and_its_sample() {
-            const SYSTEM: u32 = 4;
-            if state::process_created(SYSTEM).is_some() {
-                eprintln!("skipped: the System process can be opened here");
-                return;
-            }
             let home = home("unknown-owner");
             let first = project(&home, "unknown-owner-a", Some(6 * GIB));
             let second = project(&home, "unknown-owner-b", Some(6 * GIB));
             let mut held = ask(&home, "first", &demand(&first, &roomy), None).unwrap();
             start(&home, &mut held, Some(6 * GIB));
-            // The place and sample of a process this user cannot open.
+            // A running process with no creation time on record cannot be told from a
+            // reused PID, at any privilege level.
             let place = Holder {
-                pid: SYSTEM,
+                process_created: None,
                 ..held.holder.clone()
             };
             contract::write_json_atomic(&entry(&gates(&home), "first"), &place).unwrap();
             let mut published = Sidecar {
-                pid: SYSTEM,
+                process_created: None,
                 ..sample(&held, Some(6 * GIB))
             };
             // A sample that could be learned, so only its owner keeps it.

@@ -3293,6 +3293,72 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn a_refusal_reports_the_memory_its_decision_read_not_a_later_one() {
+        const GIB: u64 = 1 << 30;
+        let home = std::env::temp_dir().join(format!("dokimasia-frozen-{}", std::process::id()));
+        let common_dir = home.join("git");
+        fs::create_dir_all(&common_dir).unwrap();
+        let project_id = config::project_id(&home);
+        let mut profile = ProjectProfile::new(&home);
+        profile.learn(
+            "plan",
+            Observation {
+                run_id: "earlier".to_string(),
+                observed_at: "2030-01-01T00:00:00Z".to_string(),
+                duration_s: 1.0,
+                peak_bytes: 6 * GIB,
+                cpu_user_s: 1.0,
+                cpu_kernel_s: 1.0,
+                incomplete: None,
+            },
+        );
+        profile.save(&home, &project_id).unwrap();
+        // Memory is freed right after the first read.
+        let reads = Cell::new(0);
+        let physical = || {
+            reads.set(reads.get() + 1);
+            Ok(crate::resources::PhysicalMemory {
+                total_bytes: 100 * GIB,
+                available_bytes: if reads.get() == 1 { GIB } else { 90 * GIB },
+            })
+        };
+        let memory = admission::MemoryDemand {
+            budget_percent: Some(10),
+            project_id: &project_id,
+            project_root: &home,
+            plan: "plan",
+            physical: &physical,
+            checked: RefCell::new(None),
+        };
+        let claims = admission::Claims {
+            memory: Some(&memory),
+            ..admission::Claims::default()
+        };
+
+        let refused = admission::admit(
+            &home,
+            &common_dir,
+            &claims,
+            std::num::NonZeroU32::new(4).unwrap(),
+            None,
+            &Cancel::new(),
+            &mut || "refused".to_string(),
+        );
+        assert!(refused.is_err());
+        assert_eq!(physical().unwrap().available_bytes, 90 * GIB);
+        let report = admission_report(claims.refused.get(), memory.checked.take());
+
+        let report = serde_json::to_value(report).unwrap();
+        assert_eq!(report["reason_code"], "oom", "{report}");
+        assert_eq!(
+            report["memory"]["physical_available_bytes"], GIB,
+            "{report}"
+        );
+        assert_eq!(report["memory"]["physical_check"], "failed", "{report}");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn a_place_is_not_read_before_the_first_sample_of_its_gate() {
         let home = std::env::temp_dir().join(format!("dokimasia-announce-{}", std::process::id()));
         let admit = |name: &str| {

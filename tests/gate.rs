@@ -4170,7 +4170,7 @@ mod memory {
         assert!(peak(&known["partial"]) >= 200 * MIB, "{after_one}");
         assert!(known["partial"]["incomplete"].is_string(), "{after_one}");
         assert_eq!(after_one["sequence"], 2, "{after_one}");
-        // The place and the run are recovered; the folder is left as it was.
+        // The place and the run are recovered; its folder is not removed.
         assert!(left.join("repo").is_dir(), "{}", left.display());
 
         let last = bench.run(&["gate", "--no-lot"]);
@@ -4520,31 +4520,57 @@ mod memory {
     }
 
     #[test]
+    fn a_gate_still_installing_is_already_listed() {
+        let bench = Bench::new("view-preparing", "");
+        let release = bench.repo.with_extension("release");
+        bench.configure(&format!(
+            "[workspace]\ninstall = [{}]\n{}",
+            step("deps", &["wait-file", release.to_str().unwrap(), "60"]),
+            one_step()
+        ));
+        let holder = Holder::over(&bench, &["gate", "--no-lot"], release);
+        status_while(&bench, &holder.run_id, "deps");
+
+        let seen = view(&bench);
+        assert_eq!(seen.code, 5, "{}", seen.envelope);
+        let listed = &seen.envelope["result"]["gates"][0];
+        assert_eq!(listed["run_id"], holder.run_id.as_str(), "{listed}");
+        assert_eq!(listed["phase"], "deps", "{listed}");
+        assert_eq!(holder.release(), 0);
+    }
+
+    #[test]
     fn a_gate_removing_its_folder_is_still_listed_with_no_phase() {
         let bench = Bench::new("view-cleanup", &one_step());
-        let (root, removing) = (
-            scratch("view-cleanup-root"),
-            bench.home.join("removing.pids"),
-        );
+        let root = scratch("view-cleanup-root");
+        let [removing, release, removed] =
+            ["removing", "release", "removed.log"].map(|name| bench.home.join(name));
         fs::write(
             bench.home.join("config.toml"),
             format!(
                 "[scratch]\ncreate = [{p}, 'scratch-create', '{}']\n\
-                 remove = [{p}, 'sign-linger', '{}', '5000']\n",
+                 remove = [{p}, 'scratch-remove-held', '{}', '{}', '{}']\n",
                 root.display(),
                 removing.display(),
+                release.display(),
+                removed.display(),
                 p = probe()
             ),
         )
         .unwrap();
         let mut gate = bench.spawn(&["gate", "--no-lot"]);
-        assert_eq!(common::wait_for_pids(&removing, 1).len(), 1);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !removing.exists() {
+            assert!(Instant::now() < deadline, "the removal never started");
+            sleep(Duration::from_millis(20));
+        }
 
         let seen = view(&bench);
         assert_eq!(seen.code, 5, "{}", seen.envelope);
         let listed = &seen.envelope["result"]["gates"][0];
         assert!(listed["observed_peak_bytes"].is_u64(), "{listed}");
         assert_eq!(listed.get("phase"), None, "{listed}");
+        fs::write(&release, "").unwrap();
         assert_eq!(gate.wait().unwrap().code(), Some(0));
     }
 

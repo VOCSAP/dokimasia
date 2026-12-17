@@ -487,6 +487,51 @@ mod tests {
         assert_eq!(learned(&home, &subject), None);
     }
 
+    /// Every folder under `home` and every file with its bytes, the sidecar of `run` apart.
+    fn all_but_the_sidecar(home: &Path, run: &str) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        let own = sidecar_path(home, run);
+        let mut found = Vec::new();
+        let mut folders = vec![home.to_path_buf()];
+        while let Some(dir) = folders.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path.clone());
+                    found.push((path, None));
+                } else if path != own {
+                    let bytes = fs::read(&path).unwrap();
+                    found.push((path, Some(bytes)));
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn sampling_writes_nothing_but_the_sidecar() {
+        let (home, subject) = bench("only-sidecar");
+        let files = state::RunFiles::new(&state::runs_dir(&home), "run");
+        fs::create_dir_all(files.state().parent().unwrap()).unwrap();
+        fs::write(files.state(), r#"{"progress":"as the gate left it"}"#).unwrap();
+        fs::create_dir_all(folder(&home)).unwrap();
+        let before = all_but_the_sidecar(&home, "run");
+
+        let monitor = Monitor::start(&home, "run", subject);
+        let pid = std::process::id();
+        let created = state::process_created(pid);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        // Two samples of the thread, after the one `start` takes itself.
+        while published(&home, "run", pid, created).is_none_or(|sample| sample.sequence < 3) {
+            assert!(Instant::now() < deadline, "no third sample");
+            thread::sleep(Duration::from_millis(50));
+        }
+        // Joins the thread, so no write is under way while the folders are read.
+        drop(monitor);
+
+        assert_eq!(all_but_the_sidecar(&home, "run"), before);
+    }
+
     /// Its place is still held while the verdict is written.
     #[test]
     fn the_sample_of_a_finished_gate_stays_for_whoever_reads_its_place() {
