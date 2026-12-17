@@ -980,6 +980,8 @@ fn wait_beyond_the_clock_range_is_a_usage_error() {
     assert_eq!(ran.code, 2, "{}", ran.envelope);
 }
 
+// Only Windows can refuse the rename of a file another process holds open.
+#[cfg(windows)]
 #[test]
 fn held_lock_file_cannot_be_renamed() {
     let bench = Bench::new("lock-rename", "");
