@@ -3948,6 +3948,8 @@ mod admission {
 /// What a gate learns about its memory cost.
 #[cfg(windows)]
 mod memory {
+    use std::collections::BTreeSet;
+
     use dokimasia::gate_memory::{Observation, ProjectProfile};
 
     use super::*;
@@ -3975,10 +3977,18 @@ mod memory {
         (plan, known)
     }
 
+    /// The files of `dir`, without the temporary ones an atomic write under way has there.
+    fn written(dir: &Path) -> impl Iterator<Item = PathBuf> {
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+            .map(|entry| entry.path())
+    }
+
     fn samples(home: &Path) -> Vec<PathBuf> {
-        fs::read_dir(home.join("admission").join("resources"))
-            .map(|entries| entries.map(|e| e.unwrap().path()).collect())
-            .unwrap_or_default()
+        written(&home.join("admission").join("resources")).collect()
     }
 
     fn peak(observation: &Value) -> u64 {
@@ -4212,8 +4222,8 @@ mod memory {
         profile.save(&bench.home, &id).unwrap();
     }
 
-    fn run_files(home: &Path) -> usize {
-        fs::read_dir(home.join("runs")).map_or(0, |entries| entries.count())
+    fn run_files(home: &Path) -> BTreeSet<PathBuf> {
+        written(&home.join("runs")).collect()
     }
 
     fn conforms(envelope: &Value) {
@@ -4275,7 +4285,7 @@ mod memory {
             let ran = bench.run(&["gate", "--no-lot", "--wait", "120"]);
             // Well under `--wait`: a gate ending would change nothing.
             assert!(started.elapsed() < Duration::from_secs(60), "{}", ran.code);
-            assert_eq!(run_files(&bench.home), 0);
+            assert_eq!(run_files(&bench.home), BTreeSet::new());
             assert_eq!(samples(&bench.home), Vec::<PathBuf>::new());
             ran
         };
@@ -4412,7 +4422,7 @@ mod memory {
         assert_eq!(ran.code, 3, "{}", ran.envelope);
         let reason = ran.envelope["reason"].as_str().unwrap();
         assert!(reason.contains("memory profile"), "{reason}");
-        assert_eq!(run_files(&bench.home), 0);
+        assert_eq!(run_files(&bench.home), BTreeSet::new());
     }
 
     fn conforms_as(target: &str, envelope: &Value) {
