@@ -4309,6 +4309,19 @@ mod memory {
         assert_eq!(memory["missing_snapshot_active"], 0, "{memory}");
         assert!(memory["wait_ms"].as_u64().unwrap() >= 1000, "{memory}");
         assert_eq!(run_files(&bench.home), held);
+        // One line for the whole wait, and none for a refusal nothing waits for.
+        for (args, lines) in [
+            (&["gate", "--no-lot", "--wait", "1"][..], 1),
+            (&["gate", "--no-lot"][..], 0),
+        ] {
+            let (code, stderr) = other.bare(args);
+            assert_eq!(code, 5, "{stderr}");
+            assert_eq!(
+                stderr.matches("dokimasia: waiting:").count(),
+                lines,
+                "{stderr}"
+            );
+        }
 
         assert_eq!(holder.release(), 0);
         let ran = other.run(&["gate", "--no-lot"]);
@@ -4319,6 +4332,7 @@ mod memory {
 
     #[test]
     fn ctrl_c_interrupts_a_gate_waiting_for_memory_and_leaves_no_place() {
+        use std::io::{BufRead, BufReader};
         use std::os::windows::process::CommandExt;
         use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
@@ -4335,7 +4349,7 @@ mod memory {
         let signal = bench.home.join("signal.pids");
         let json = bench.home.with_file_name("waited.json");
         // Its own hidden console: the Ctrl-C reaches the helper and the waiting gate only.
-        let helper = Command::new(probe_exe())
+        let mut helper = Command::new(probe_exe())
             .args(["console-events", "clear"])
             .arg(&signal)
             .args(["1", "c"])
@@ -4350,11 +4364,17 @@ mod memory {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        sleep(Duration::from_secs(3));
+        // The gate says so once it has compared and before it sleeps.
+        let mut heard = BufReader::new(helper.stderr.take().unwrap());
+        let mut said = String::new();
+        while !said.contains("dokimasia: waiting: budget: ") {
+            assert_ne!(heard.read_line(&mut said).unwrap(), 0, "{said}");
+        }
         fs::write(&signal, "0 0\n").unwrap();
+        heard.read_to_string(&mut said).unwrap();
         let output = helper.wait_with_output().unwrap();
         let code = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        assert_eq!(code, "130", "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(code, "130", "{said}");
 
         let envelope: Value = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
         // What it was waiting on when the interrupt came.

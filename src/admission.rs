@@ -559,6 +559,18 @@ enum Turn {
     Late(Failure),
 }
 
+impl Turn {
+    /// What a gate waits for, when that is memory.
+    fn memory_wait(&self) -> Option<String> {
+        match self {
+            Turn::Refused(RefusalCode::Budget, why) => Some(format!("budget: {why}")),
+            Turn::Refused(RefusalCode::Oom, why) => Some(format!("oom: {why}")),
+            Turn::Late(failure) => Some(format!("telemetry: {}", failure.reason)),
+            _ => None,
+        }
+    }
+}
+
 /// Takes a place for a gate of the repository whose shared git directory is `common_dir`,
 /// retrying for up to `wait` seconds, and reserves for it one of the ids `next_run_id` gives.
 pub fn admit(
@@ -592,6 +604,7 @@ pub fn admit(
         started,
         deadline,
     };
+    let mut announced = false;
     loop {
         if cancel.is_cancelled() {
             return Err(Failure::new(
@@ -610,7 +623,13 @@ pub fn admit(
                 return refused(code, why);
             }
             Turn::Late(failure) if Instant::now() >= candidate.deadline => return Err(failure),
-            Turn::Refused(..) | Turn::Late(_) => thread::sleep(POLL),
+            waited => {
+                if !announced && let Some(what) = waited.memory_wait() {
+                    eprintln!("dokimasia: waiting: {what}");
+                    announced = true;
+                }
+                thread::sleep(POLL);
+            }
         }
     }
 }

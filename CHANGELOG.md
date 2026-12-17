@@ -11,6 +11,7 @@ All notable changes to Dokimasia are documented in this file.
 - `gate busy [budget]` and `gate busy [oom]` refusals with the figures compared in `admission.memory`. A gate that alone exceeds the budget is refused at once, even with `--wait`. A measure that cannot be read exits 3.
 - `dokimasia gate status` without a run id lists the running gates, their reservations and peaks, with the `phase` each one is in. `dokimasia doctor` reports the same in `gate_admission`, and the new `gate-status` schema describes the first.
 - With `--wait`, a gate under a budget waits for a running gate whose last sample is too old instead of exiting 3 at once.
+- A gate that waits for memory says so once on stderr, `dokimasia: waiting: budget|oom|telemetry: <reason>`.
 - Where memory is not counted, `resources` says so with `availability` `unsupported`.
 
 ### Changed

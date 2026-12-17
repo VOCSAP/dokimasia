@@ -22,7 +22,7 @@ use crate::state::{self, Liveness};
 const INTERVAL: Duration = Duration::from_secs(1);
 
 /// A sample older than this, or dated further ahead, is not read as the state of its gate.
-/// It refuses nothing by itself and hides no reservation.
+/// It hides no reservation: its peak still counts, only the comparison waits or fails.
 const STALE_AFTER: Duration = Duration::from_secs(5);
 
 /// What the samples of a run are about, fixed when it starts.
@@ -48,9 +48,11 @@ pub struct Sidecar {
     /// Counts the samples of this run.
     pub sequence: u64,
     pub sampled_at: String,
-    /// The same instant, for its age.
+    /// The same instant, for its age; 0, hence stale, for a sample written without it.
+    #[serde(default)]
     pub sampled_unix_ms: u64,
     /// No command had yet started the counting when the sample was taken.
+    #[serde(default)]
     pub pending: bool,
     pub duration_s: f64,
     /// Highest committed memory of the gate's process tree so far; `None` with `unavailable`
@@ -445,6 +447,26 @@ mod tests {
         reap(&home);
         assert_eq!(learned(&home, &subject), Some(profile));
         assert!(!sidecar_path(&home, "ended").exists());
+    }
+
+    #[test]
+    fn a_sample_without_its_instant_or_pending_flag_is_stale_and_still_reaped() {
+        let (home, subject) = bench("undated");
+        let ended = left(&subject, "ended", false, Some(2 * GIB));
+        let mut undated = serde_json::to_value(&ended).unwrap();
+        for field in ["sampled_unix_ms", "pending"] {
+            undated.as_object_mut().unwrap().remove(field).unwrap();
+        }
+        fs::create_dir_all(folder(&home)).unwrap();
+        fs::write(sidecar_path(&home, "ended"), undated.to_string()).unwrap();
+
+        let read = published(&home, "ended", ended.pid, ended.process_created).unwrap();
+        assert!(!read.usable(state::unix_ms(SystemTime::now())));
+        reap(&home);
+        assert!(!sidecar_path(&home, "ended").exists());
+        let profile = learned(&home, &subject).unwrap();
+        let partial = profile.plans["a"].partial.as_ref().unwrap();
+        assert_eq!(partial.peak_bytes, 2 * GIB);
     }
 
     #[test]
