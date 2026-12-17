@@ -543,8 +543,28 @@ fn a_mutated_file_with_a_second_name_is_refused_before_any_write() {
         ),
     );
     bench.commit("second name");
+    // A second name changes the ctime on Unix, so the restore's `git checkout -f` would rewrite
+    // the file and split the two names before the guard under test. Git for Windows ignores that
+    // change. HOME rather than XDG_CONFIG_HOME: no user setting is read after this file.
+    let git_home = bench.top.join("git-home");
+    fs::create_dir_all(&git_home).unwrap();
+    fs::write(
+        git_home.join(".gitconfig"),
+        "[core]\n\ttrustctime = false\n",
+    )
+    .unwrap();
 
-    let ran = bench.mutate(&[mutant("plant", "'x'", "'PLANT'"), killing("m02")]);
+    let battery = bench.battery(
+        "battery",
+        &[mutant("plant", "'x'", "'PLANT'"), killing("m02")],
+    );
+    let json = bench.top.join("run.envelope.json");
+    let child = bench
+        .command(&json, &["--mutants", &battery, "--test", TEST])
+        .env("HOME", &git_home)
+        .spawn()
+        .unwrap();
+    let ran = Bench::finish((child, json));
 
     assert!(!written.exists(), "the second name received the mutant");
     assert_eq!(fs::read_to_string(&second).unwrap(), SOURCE);
