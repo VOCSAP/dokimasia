@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use common::{probe_exe, scratch};
+use common::{link_folder, probe_exe, scratch};
 use serde_json::{Value, json};
 
 const SOURCE: &str = "const limit = 10;\r\nconst name = 'x';\r\n";
@@ -681,6 +681,29 @@ fn a_control_character_in_what_the_summary_prints_is_refused_before_any_mirror()
         );
         assert!(!bench.home.join("mirrors").exists());
     }
+}
+
+#[test]
+fn a_linked_mirrors_folder_is_refused_before_the_lock() {
+    let bench = Bench::new("linked-records", ASSERTS);
+    let outside = scratch("linked-records-target");
+    fs::write(outside.join("keep.txt"), "keep").unwrap();
+    fs::create_dir_all(&bench.home).unwrap();
+    let folder = bench.home.join("mirrors");
+    link_folder(&folder, &outside);
+
+    let ran = bench.mutate(&[killing("m01")]);
+
+    assert_eq!(ran.code, 3, "{}", ran.envelope);
+    let reason = ran.envelope["reason"].as_str().unwrap();
+    assert!(reason.contains(folder.to_str().unwrap()), "{reason}");
+    let left: Vec<_> = fs::read_dir(&outside)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["keep.txt"]);
+    assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+    assert_eq!(bench.installs(), 0);
 }
 
 #[test]

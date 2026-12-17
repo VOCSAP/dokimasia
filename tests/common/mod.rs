@@ -65,6 +65,22 @@ pub fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// A junction on Windows, which needs no privilege; a symbolic link elsewhere.
+pub fn link_folder(link: &Path, target: &Path) {
+    #[cfg(windows)]
+    {
+        let made = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "mklink {}", link.display());
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
 pub fn read_pids(pidfile: &Path) -> Vec<(u32, u64)> {
     fs::read_to_string(pidfile)
         .unwrap_or_default()

@@ -175,13 +175,22 @@ pub fn list_summary(result: &ListResult) -> Vec<String> {
         .collect()
 }
 
-/// Refuses a records folder that is a link: what is removed through it lies elsewhere.
+/// Refuses a records folder that is a link: what is written or removed through it lies
+/// elsewhere.
 pub fn check_folder(home: &Path) -> Result<(), Failure> {
     let folder = dir(home);
     match fs::symlink_metadata(&folder) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         _ => real_folder(&folder).map_err(refused),
     }
+}
+
+/// What a reader of the records says when their folder is a link: it reads through it.
+pub fn folder_warning(home: &Path) -> Option<String> {
+    let folder = dir(home);
+    fs::symlink_metadata(&folder)
+        .is_ok_and(|meta| temp::is_link(&meta))
+        .then(|| format!("records folder is a link: {}", folder.display()))
 }
 
 /// `mirror drop --id`: refuses an id under which nothing is recorded, before anything is
@@ -476,6 +485,7 @@ enum Built {
 /// Reuses the project's mirror when it is clean, unchanged and installed from the same
 /// inputs; otherwise hands it to the provider and builds a new one.
 pub fn prepare<'a>(request: Request<'a>, report: &mut Report) -> Result<Mirror<'a>, Failure> {
+    check_folder(request.home)?;
     real_folder(request.work).map_err(refused)?;
     for name in RUN_FOLDERS {
         let path = request.work.join(name);

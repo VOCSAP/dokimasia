@@ -287,9 +287,16 @@ fn memory_profile(state: &HomeState, estimate: Result<Estimate, Failure>) -> Che
     }
 }
 
-/// Warns about the mirrors no checkout can reach any more, or about records that cannot be
-/// listed; it fails nothing.
-pub fn mirror_records(report: &mut Report, listed: Result<ListResult, Failure>) {
+/// Warns about a records folder that is a link, about the mirrors no checkout can reach any
+/// more, or about records that cannot be listed; it fails nothing.
+pub fn mirror_records(
+    report: &mut Report,
+    listed: Result<ListResult, Failure>,
+    linked: Option<String>,
+) {
+    report
+        .checks
+        .extend(linked.map(|detail| warning("mirrors", detail)));
     let detail = match listed {
         Ok(listed) => {
             let gone = listed

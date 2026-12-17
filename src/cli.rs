@@ -352,7 +352,8 @@ fn execute(
                 &probe,
             );
             if let Ok(home) = &home {
-                doctor::mirror_records(&mut report, mirror::list(home));
+                let linked = mirror::folder_warning(home);
+                doctor::mirror_records(&mut report, mirror::list(home), linked);
                 // A user config that does not parse says nothing of the policy to inspect.
                 let policy = match &user {
                     doctor::UserSource::Loaded(l) => {
@@ -467,6 +468,13 @@ fn execute(
             let home = state::home()?;
             state::refuse_home_in_source(&home, &[&cwd])?;
             let recorded = mirror::list(&home)?;
+            let linked = mirror::folder_warning(&home);
+            // First, so that the summary cap keeps it.
+            let lines = linked
+                .iter()
+                .map(|w| format!("warning: {w}"))
+                .chain(mirror::list_summary(&recorded))
+                .collect();
             finish(
                 cli.json.as_deref(),
                 MIRROR_LIST_KIND,
@@ -474,9 +482,9 @@ fn execute(
                 None,
                 started,
                 Outcome {
-                    lines: mirror::list_summary(&recorded),
+                    lines,
                     code: ExitCode::Green,
-                    warnings: vec![],
+                    warnings: linked.into_iter().collect(),
                     cleanup: Cleanup::none(),
                     reason: None,
                     result: recorded,

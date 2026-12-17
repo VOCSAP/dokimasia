@@ -263,6 +263,8 @@ pub fn run(
     let overlay = Overlay::freeze(target.root, manifest.as_ref())?;
 
     let run_id = state::new_run_id(KIND, started.0);
+    // Before the lock, which creates and removes files in that folder.
+    mirror::check_folder(&home)?;
     let lock = lock::acquire(
         &mirror::dir(&home),
         &target.project.id,

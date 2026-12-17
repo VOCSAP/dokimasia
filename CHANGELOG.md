@@ -19,6 +19,10 @@ All notable changes to Dokimasia are documented in this file.
 - The admission protocol is now 2. A build of an earlier protocol and this one refuse each other's running places, so upgrade once the running gates have ended.
 - A sample of a gate that panicked or did not finish stays on disk and is learned as a partial run by a later admission.
 
+### Fixed
+
+- `mutate` exits 3 before writing anything when the `mirrors` folder of the state directory is a symbolic link or a junction, as `mirror drop` does; `mirror list` and `doctor` still read it and warn.
+
 ## 0.2.0 - 2026-12-16
 
 ### Added

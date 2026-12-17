@@ -8,7 +8,7 @@ use std::time::SystemTime;
 #[cfg(windows)]
 use std::time::{Duration, Instant};
 
-use common::{probe_exe, scratch};
+use common::{link_folder, probe_exe, scratch};
 use dokimasia::config::{self, Config};
 use dokimasia::contract::{ExitCode, Failure};
 use dokimasia::git_source::Source;
@@ -1604,6 +1604,55 @@ fn drop_removes_nothing_through_a_linked_mirrors_folder() {
 }
 
 #[test]
+fn prepare_writes_nothing_through_a_linked_mirrors_folder() {
+    let bench = Bench::new("linked-records");
+    let outside = scratch("linked-records-target");
+    fs::create_dir_all(&bench.home).unwrap();
+    link_folder(&mirror::dir(&bench.home), &outside);
+
+    let refused = bench.with(&bench.head(), &Overlay::default(), |_, _, _| ());
+
+    let failure = refused.expect_err("a linked records folder");
+    assert_eq!(failure.code, ExitCode::Environment, "{failure}");
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    assert_eq!(bench.installs(), 0);
+}
+
+#[test]
+fn list_and_doctor_read_a_linked_mirrors_folder_and_say_it_is_a_link() {
+    let bench = project("list-linked-folder");
+    built(&bench);
+    let folder = mirror::dir(&bench.home);
+    // Enough records that a line placed last would fall to the summary cap.
+    for n in 0..25 {
+        fs::write(folder.join(format!("p-{n:08x}.json")), "{}").unwrap();
+    }
+    let (line, code) = doctor_mirrors(&bench);
+    assert_eq!(line, None);
+    let outside = bench.top.join("outside");
+    fs::rename(&folder, &outside).unwrap();
+    link_folder(&folder, &outside);
+    let said = format!("records folder is a link: {}", folder.display());
+
+    let ran = cli(&bench, &bench.top, &["mirror", "list"]);
+    assert_eq!(ran.code, 0, "{} {}", ran.stdout, ran.stderr);
+    assert_eq!(
+        ran.stdout.lines().next(),
+        Some(format!("warning: {said}").as_str()),
+        "{}",
+        ran.stdout
+    );
+    assert_eq!(ran.envelope["warnings"], serde_json::json!([said]));
+    assert_eq!(listed(&ran).len(), 26);
+
+    let (line, code_linked) = doctor_mirrors(&bench);
+    let line = line.expect("a doctor line about the link");
+    assert!(line.starts_with("WARN mirrors "), "{line}");
+    assert!(line.ends_with(&said), "{line}");
+    assert_eq!(code_linked, code, "the line changes no exit code");
+}
+
+#[test]
 fn doctor_warns_when_the_mirror_records_cannot_be_listed() {
     let bench = project("list-broken");
     let (line, code) = doctor_mirrors(&bench);
@@ -1616,6 +1665,7 @@ fn doctor_warns_when_the_mirror_records_cannot_be_listed() {
     assert!(line.starts_with("WARN mirrors "), "{line}");
     assert!(line.contains("cannot inspect records: "), "{line}");
     assert_eq!(code_broken, code, "the line changes no exit code");
+    assert_eq!(mirror::folder_warning(&bench.home), None);
 }
 
 #[test]
