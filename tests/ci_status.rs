@@ -689,6 +689,33 @@ fn a_skipped_run_beside_a_successful_one_of_the_commit_stays_green() {
         let ran = bench.run(&["ci", "status"], true, &[]);
         assert_eq!(ran.code, 0, "{name}: {}", ran.envelope);
         assert_eq!(ran.envelope["reason"], Value::Null, "{name}");
+        assert_eq!(workflow(&ran.envelope)["run"]["id"], 7, "{name}");
+    }
+}
+
+#[test]
+fn a_skipped_run_does_not_hide_a_failed_run_of_the_same_commit() {
+    for conclusion in ["skipped", "neutral"] {
+        let bench = Bench::new(&format!("ci-hidden-failure-{conclusion}"), CONFIG);
+        let head = bench.head();
+        let runs = json!([
+            run(8, &head, "completed", conclusion, "2030-01-01T15:00:00Z"),
+            run(7, &head, "completed", "failure", "2030-01-01T14:00:00Z"),
+        ]);
+        bench.script(vec![
+            auth_ok(),
+            head_runs(&head, vec![ok(runs.to_string())]),
+            branch_runs(runs),
+            jobs("7", failing_jobs()),
+            log(
+                "7",
+                fail_log("build (windows-latest)", "Bun tests", &["b > two"]),
+            ),
+        ]);
+        let ran = bench.run(&["ci", "status"], true, &[]);
+        assert_eq!(ran.code, 1, "{conclusion}: {}", ran.envelope);
+        assert_eq!(ran.envelope["reason"], Value::Null, "{conclusion}");
+        assert_eq!(workflow(&ran.envelope)["run"]["id"], 7, "{conclusion}");
     }
 }
 

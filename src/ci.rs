@@ -284,6 +284,11 @@ fn is_green(conclusion: Option<&str>) -> bool {
     matches!(conclusion, Some("success" | "skipped" | "neutral"))
 }
 
+/// Green for a job, but no proof that a run executed anything.
+fn is_inert(conclusion: Option<&str>) -> bool {
+    matches!(conclusion, Some("skipped" | "neutral"))
+}
+
 #[derive(Debug, Deserialize)]
 struct GhJobs {
     jobs: Vec<GhJob>,
@@ -379,8 +384,7 @@ fn collect(
     }
 
     let mut runs = targets.iter().flat_map(|(_, runs)| runs).peekable();
-    let only_skipped = runs.peek().is_some()
-        && runs.all(|r| matches!(r.conclusion.as_deref(), Some("skipped" | "neutral")));
+    let only_skipped = runs.peek().is_some() && runs.all(|r| is_inert(r.conclusion.as_deref()));
     let mut workflows = Vec::new();
     for (name, for_head) in targets {
         workflows.push(workflow(query, gh, behind, name, for_head, &mut warnings)?);
@@ -388,11 +392,11 @@ fn collect(
     let head_runs: Vec<&RunInfo> = workflows
         .iter()
         .filter_map(|w| w.run.as_ref())
-        .filter(|r| r.for_head)
+        .filter(|r| r.for_head && !is_inert(r.conclusion.as_deref()))
         .collect();
-    let missing = only_skipped || workflows.is_empty() || head_runs.len() < workflows.len();
+    let missing = workflows.is_empty() || head_runs.len() < workflows.len();
     let pending = head_runs.iter().any(|r| r.status != RunStatus::Completed);
-    let code = if only_skipped || head_runs.is_empty() {
+    let code = if head_runs.is_empty() {
         ExitCode::NothingToRead
     } else if head_runs
         .iter()
@@ -444,7 +448,11 @@ fn workflow(
         )?,
         None => Vec::new(),
     };
-    let (run, note) = match for_head.into_iter().next() {
+    let retained = for_head
+        .iter()
+        .position(|r| !is_inert(r.conclusion.as_deref()))
+        .unwrap_or(0);
+    let (run, note) = match for_head.into_iter().nth(retained) {
         Some(run) => (Some(run), None),
         None if query.is_checkout_head => (branch_runs.first().cloned(), Some(Note::NoRunForHead)),
         None => {
