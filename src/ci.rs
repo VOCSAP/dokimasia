@@ -188,6 +188,8 @@ pub struct Wait {
 pub struct Report {
     pub result: CiResult,
     pub code: ExitCode,
+    /// Why there is nothing to read although runs exist.
+    pub reason: Option<&'static str>,
     pub warnings: Vec<String>,
     pending: bool,
     missing: bool,
@@ -376,6 +378,9 @@ fn collect(
         }
     }
 
+    let mut runs = targets.iter().flat_map(|(_, runs)| runs).peekable();
+    let only_skipped = runs.peek().is_some()
+        && runs.all(|r| matches!(r.conclusion.as_deref(), Some("skipped" | "neutral")));
     let mut workflows = Vec::new();
     for (name, for_head) in targets {
         workflows.push(workflow(query, gh, behind, name, for_head, &mut warnings)?);
@@ -385,9 +390,9 @@ fn collect(
         .filter_map(|w| w.run.as_ref())
         .filter(|r| r.for_head)
         .collect();
-    let missing = workflows.is_empty() || head_runs.len() < workflows.len();
+    let missing = only_skipped || workflows.is_empty() || head_runs.len() < workflows.len();
     let pending = head_runs.iter().any(|r| r.status != RunStatus::Completed);
-    let code = if head_runs.is_empty() {
+    let code = if only_skipped || head_runs.is_empty() {
         ExitCode::NothingToRead
     } else if head_runs
         .iter()
@@ -406,6 +411,7 @@ fn collect(
             workflows,
         },
         code,
+        reason: only_skipped.then_some("only skipped runs"),
         warnings,
         pending,
         missing,
@@ -742,8 +748,11 @@ pub fn summary(report: &Report) -> Vec<String> {
     } else {
         &result.branch
     };
+    let reason = report
+        .reason
+        .map_or(String::new(), |why| format!("  {why}"));
     let mut lines = vec![format!(
-        "dokimasia ci status  HEAD {} ({branch})  {verdict}",
+        "dokimasia ci status  HEAD {} ({branch})  {verdict}{reason}",
         short(&result.head)
     )];
     for w in &result.workflows {

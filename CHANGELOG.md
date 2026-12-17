@@ -18,6 +18,8 @@ All notable changes to Dokimasia are documented in this file.
 
 - The admission protocol is now 2. A build of an earlier protocol and this one refuse each other's running places, so upgrade once the running gates have ended.
 - A sample of a gate that panicked or did not finish stays on disk and is learned as a partial run by a later admission.
+- A `ci-replay-json` step whose document has no step fails with `no substeps` instead of passing.
+- `ci status` exits 6 with `only skipped runs` instead of 0 when every run of the commit was skipped or neutral, and `--wait` keeps polling for another run within the grace period.
 
 ### Fixed
 

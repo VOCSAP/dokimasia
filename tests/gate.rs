@@ -2212,6 +2212,31 @@ fn a_run_without_failures_blames_exit_codes_only_when_no_step_published_a_docume
 }
 
 #[test]
+fn a_replay_document_that_passes_without_any_step_fails_the_step() {
+    let empty = json!({ "schema_version": 1, "verdict": "pass", "complete": true,
+        "steps": [], "failures": [] })
+    .to_string();
+    let bench = Bench::replay(
+        "empty-document",
+        &replay_config(&[replay_step("0", "doc.json", &[])]),
+        &empty,
+        &[],
+    );
+    let ran = bench.run(&["gate", "--no-lot"]);
+    assert_eq!(ran.code, 1, "{}", ran.envelope);
+    assert_eq!(ran.envelope["verdict"], "red");
+    assert_eq!(statuses(&ran)[1], ("replay".into(), "fail".into()));
+    assert_eq!(ran.envelope["result"]["steps"][1]["note"], "no substeps");
+    assert!(
+        ran.stdout
+            .iter()
+            .any(|l| l.starts_with("FAIL replay") && l.ends_with("  no substeps")),
+        "{:?}",
+        ran.stdout
+    );
+}
+
+#[test]
 fn a_red_step_without_a_document_is_not_hidden_by_a_green_one() {
     let steps = [
         replay_step("0", "doc.json", &[]),

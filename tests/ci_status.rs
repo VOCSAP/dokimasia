@@ -427,6 +427,7 @@ fn green_branch_run_is_context_only_and_exits_6_without_a_run_for_head() {
     ]);
     let ran = bench.run(&["ci", "status"], true, &[]);
     assert_eq!(ran.code, 6, "{}", ran.envelope);
+    assert_eq!(ran.envelope["reason"], Value::Null);
     let w = workflow(&ran.envelope);
     assert_eq!(w["note"], "no-run-for-head");
     assert_eq!(w["run"]["for_head"], false);
@@ -607,6 +608,126 @@ fn run_for_head_appearing_during_the_grace_is_waited_for() {
     );
     assert_eq!(ran.code, 0, "{}", ran.envelope);
     assert_eq!(workflow(&ran.envelope)["run"]["for_head"], true);
+}
+
+#[test]
+fn a_commit_whose_only_run_executed_nothing_reads_as_without_a_run() {
+    for conclusion in ["skipped", "neutral"] {
+        let bench = Bench::new(&format!("ci-only-{conclusion}"), CONFIG);
+        let head = bench.head();
+        let only = json!([run(
+            7,
+            &head,
+            "completed",
+            conclusion,
+            "2030-01-01T15:00:00Z"
+        )]);
+        bench.script(vec![
+            auth_ok(),
+            head_runs(&head, vec![ok(only.to_string())]),
+            branch_runs(only),
+        ]);
+        let ran = bench.run(&["ci", "status"], true, &[]);
+        assert_eq!(ran.code, 6, "{conclusion}: {}", ran.envelope);
+        assert_eq!(ran.envelope["reason"], "only skipped runs", "{conclusion}");
+        assert_eq!(ran.verdict()["reason"], "only skipped runs", "{conclusion}");
+        assert_eq!(workflow(&ran.envelope)["run"]["conclusion"], conclusion);
+        assert!(
+            ran.stdout
+                .lines()
+                .next()
+                .unwrap()
+                .ends_with("NO RUN  only skipped runs"),
+            "{conclusion}: {}",
+            ran.stdout
+        );
+    }
+}
+
+#[test]
+fn a_skipped_run_beside_a_successful_one_of_the_commit_stays_green() {
+    let cases = [
+        (
+            "ci-skipped-beside-workflow",
+            "docs",
+            "[\"build\", \"docs\"]",
+        ),
+        ("ci-skipped-beside-run", "build", "[\"build\"]"),
+    ];
+    for (name, skipped_in, listed) in cases {
+        let config = CONFIG.replace("[\"build\"]", listed);
+        let bench = Bench::new(name, &config);
+        let head = bench.head();
+        let skipped = run(8, &head, "completed", "skipped", "2030-01-01T15:00:00Z");
+        let success = run(7, &head, "completed", "success", "2030-01-01T14:00:00Z");
+        let runs = if skipped_in == "build" {
+            vec![("build", json!([skipped, success]))]
+        } else {
+            vec![("build", json!([success])), ("docs", json!([skipped]))]
+        };
+        let mut script = vec![auth_ok()];
+        for (workflow, runs) in runs {
+            for (filter, value) in [("--commit", head.as_str()), ("--branch", "main")] {
+                script.push(entry(
+                    &[
+                        "run",
+                        "list",
+                        "--workflow",
+                        workflow,
+                        filter,
+                        value,
+                        "--limit",
+                        "20",
+                        "--json",
+                        FIELDS,
+                    ],
+                    vec![ok(runs.to_string())],
+                ));
+            }
+        }
+        bench.script(script);
+        let ran = bench.run(&["ci", "status"], true, &[]);
+        assert_eq!(ran.code, 0, "{name}: {}", ran.envelope);
+        assert_eq!(ran.envelope["reason"], Value::Null, "{name}");
+    }
+}
+
+#[test]
+fn wait_polls_past_skipped_runs_for_one_that_executes() {
+    let bench = Bench::new("ci-wait-skipped", CONFIG);
+    let head = bench.head();
+    let skipped = json!([run(
+        7,
+        &head,
+        "completed",
+        "skipped",
+        "2030-01-01T15:00:00Z"
+    )]);
+    let success = json!([run(
+        8,
+        &head,
+        "completed",
+        "success",
+        "2030-01-01T15:01:00Z"
+    )]);
+    bench.script(vec![
+        auth_ok(),
+        head_runs(
+            &head,
+            vec![ok(skipped.to_string()), ok(success.to_string())],
+        ),
+        branch_runs(skipped),
+    ]);
+    let ran = bench.run(
+        &["ci", "status", "--wait", "--timeout", "1"],
+        true,
+        &[
+            ("DOKIMASIA_CI_POLL_MS", "50"),
+            ("DOKIMASIA_CI_GRACE_MS", "600000"),
+        ],
+    );
+    assert_eq!(ran.code, 0, "{}", ran.envelope);
+    assert_eq!(workflow(&ran.envelope)["run"]["id"], 8);
 }
 
 #[test]
@@ -808,7 +929,8 @@ fn only_a_successful_current_run_fixes_the_previous_failures() {
             ),
         ]);
         let ran = bench.run(&["ci", "status"], true, &[]);
-        assert_eq!(ran.code, 0, "{conclusion}: {}", ran.envelope);
+        let code = if conclusion == "success" { 0 } else { 6 };
+        assert_eq!(ran.code, code, "{conclusion}: {}", ran.envelope);
         let w = workflow(&ran.envelope);
         assert_eq!(w["previous"]["id"], 10, "{conclusion}: {w}");
         if conclusion == "success" {

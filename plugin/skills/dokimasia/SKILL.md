@@ -50,7 +50,7 @@ The first line ends with `-> <N> tests (targeted)` or `(gate)`. Read the ` gate:
 
 ## 6. CI: after every push
 
-Right after each `git push`, run `dokimasia ci status --wait` as a background shell command. It needs a `[ci]` section (exit 2 otherwise) and an authenticated `gh`. `--timeout <min>` (default 60) is accepted only with `--wait`; `--sha <rev>` reads another commit. Exit 5 after the timeout means runs are still in progress; exit 6 means no run exists for the commit.
+Right after each `git push`, run `dokimasia ci status --wait` as a background shell command. It needs a `[ci]` section (exit 2 otherwise) and an authenticated `gh`. `--timeout <min>` (default 60) is accepted only with `--wait`; `--sha <rev>` reads another commit. Exit 5 after the timeout means runs are still in progress; exit 6 means no run exists for the commit, or every one was skipped or neutral (`only skipped runs`).
 
 ## 7. Exit codes and summaries
 
@@ -62,7 +62,7 @@ Right after each `git push`, run `dokimasia ci status --wait` as a background sh
 | 3 | environment: toolchain, version pin, gh, unreadable memory telemetry under a budget |
 | 4 | integrity: lot drift, non-conforming restore |
 | 5 | busy: gate not admitted (places, memory budget) or lock held, gates running for `gate status`, CI still running, affected on a gate verdict |
-| 6 | nothing to read: no CI run |
+| 6 | nothing to read: no CI run, or only skipped ones |
 | 130 | interrupted, children killed |
 
 Every command prints at most 20 lines; read them before opening anything else. `ci status` and `affected` end with `exit <N>   verdict <path>`; `gate` and `mutate` end with the `total` line and `verdict  <path>`. `--json <file>` writes the full result; that file must be outside the checkout.

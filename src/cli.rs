@@ -834,7 +834,7 @@ fn ci_status(
         code: report.code,
         warnings: report.warnings,
         cleanup: Cleanup::none(),
-        reason: None,
+        reason: report.reason.map(str::to_string),
         result: report.result,
     };
     Ok((outcome, query.is_checkout_head))

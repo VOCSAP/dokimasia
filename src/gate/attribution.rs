@@ -62,7 +62,12 @@ pub(super) fn read_report(
         let leaves = document.leaves();
         let red = leaves.iter().filter(|l| l.status.is_red()).count();
         let mut notes: Vec<String> = step.note.take().into_iter().collect();
-        notes.push(format!("{} substeps, {red} red", leaves.len()));
+        if leaves.is_empty() {
+            notes.push("no substeps".to_string());
+            step.status = StepStatus::Fail;
+        } else {
+            notes.push(format!("{} substeps, {red} red", leaves.len()));
+        }
         let contradicted = match code {
             0 => document.verdict != Verdict::Pass,
             1 => document.verdict == Verdict::Pass,
